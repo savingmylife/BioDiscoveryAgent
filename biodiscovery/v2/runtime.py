@@ -127,7 +127,8 @@ class RRuntime:
             if manifest["format"] != "rds":
                 raise ValueError("Use a Seurat RDS for general R execution")
             design_path = private / "design.json"
-            keys = ("unit_field", "group_field", "reference", "target", "batch_field", "paired", "independent_units")
+            keys = ("unit_field", "group_field", "reference", "target", "batch_field", "paired",
+                    "independent_units", "cell_type_field")
             write_json(design_path, {k: manifest["design"][k] for k in keys if k in manifest["design"]})
             self.exchange = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm")))
             cwd = self.exchange
@@ -151,7 +152,7 @@ class RRuntime:
                 spec.argv = limits.prlimit() + spec.argv
             setup = ('suppressPackageStartupMessages(library(SeuratObject))\n' +
                      'obj <- readRDS(' + json.dumps(data_path) + ')\nstopifnot(inherits(obj, "Seurat"))\n' +
-                     'design <- jsonlite::fromJSON(' + json.dumps(str(design_path)) + ')')
+                     'design <- jsonlite::fromJSON(' + json.dumps(str(design_path)) + ', simplifyVector = FALSE)')
         else:
             spec.argv = limits.prlimit() + spec.argv
         try:
