@@ -1,0 +1,62 @@
+"""Append-only research records scoped to one dataset and run."""
+import json
+import sqlite3
+from uuid import uuid4
+
+
+class Memory:
+    kinds = {"dataset", "analysis", "evidence", "hypothesis", "literature", "critique"}
+
+    def __init__(self, path, dataset_id, run_id):
+        self.db = sqlite3.connect(path)
+        self.db.row_factory = sqlite3.Row
+        with self.db:
+            self.db.execute("CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), dataset TEXT, run TEXT)")
+            self.db.execute("INSERT OR IGNORE INTO scope VALUES (1, ?, ?)", (dataset_id, run_id))
+            if tuple(self.db.execute("SELECT dataset, run FROM scope").fetchone()) != (dataset_id, run_id):
+                raise ValueError("Memory belongs to another dataset or run")
+            self.db.execute("""CREATE TABLE IF NOT EXISTS records (
+                id TEXT, version INTEGER, kind TEXT, body TEXT, reason TEXT,
+                created TEXT DEFAULT CURRENT_TIMESTAMP, PRIMARY KEY(id,version))""")
+
+    def save_memory(self, kind, content, refs, tags=()):
+        if kind not in self.kinds or not isinstance(content, dict):
+            raise ValueError("Invalid memory type or content")
+        key = uuid4().hex
+        body = dict(content=content, refs=list(refs), tags=list(tags), status="active")
+        with self.db:
+            self.db.execute("INSERT INTO records(id,version,kind,body) VALUES (?,1,?,?)",
+                            (key, kind, json.dumps(body, allow_nan=False)))
+        return key
+
+    def read_memory(self, key, version=None):
+        row = self.db.execute("""SELECT * FROM records WHERE id=? AND (? IS NULL OR version=?)
+                                 ORDER BY version DESC LIMIT 1""", (key, version, version)).fetchone()
+        if not row:
+            raise KeyError(key)
+        record = dict(row)
+        record.update(json.loads(record.pop("body")))
+        return record
+
+    def update_memory(self, key, patch, reason):
+        if not patch or set(patch) - {"status", "tags", "content", "refs"} or not reason.strip():
+            raise ValueError("Invalid revision")
+        old = self.read_memory(key)
+        body = {k: old[k] for k in ("content", "tags", "status", "refs")}
+        body.update(patch)
+        with self.db:
+            self.db.execute("INSERT INTO records(id,version,kind,body,reason) VALUES (?,?,?,?,?)",
+                            (key, old["version"] + 1, old["kind"], json.dumps(body, allow_nan=False), reason))
+        return self.read_memory(key)
+
+    def search_memory(self, query="", kind=None, limit=20):
+        if not 1 <= limit <= 100:
+            raise ValueError("limit outside 1..100")
+        rows = self.db.execute("""SELECT id FROM records r WHERE version=(
+            SELECT MAX(version) FROM records WHERE id=r.id) AND (? IS NULL OR kind=?)
+            AND instr(lower(id || body),lower(?))>0 ORDER BY rowid DESC LIMIT ?""",
+                               (kind, kind, query, limit))
+        return [self.read_memory(row[0]) for row in rows]
+
+    def list_memory(self, kind=None, limit=20):
+        return self.search_memory(kind=kind, limit=limit)

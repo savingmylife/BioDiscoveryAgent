@@ -1,0 +1,20 @@
+name: biodiscovery
+
+channels:
+  - conda-forge
+
+dependencies:
+  - python=3.10
+  - numpy
+  - pandas
+  - scipy
+  - statsmodels
+  - anndata
+  - h5py
+  - matplotlib
+  - jsonschema
+  - python-dotenv
+  - pip
+  - pip:
+      - anthropic
+      - gseapy==1.1.8
