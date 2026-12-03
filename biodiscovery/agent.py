@@ -14,7 +14,8 @@ from langsmith import tracing_context
 from .memory import Memory
 from .v2.model import ConfiguredModel
 from .v2.isolation import Limits
-from .v2.runtime import ApprovalRequired, RRuntime, digest, write_json
+from .v2.notebook import ResearchNotebook
+from .v2.runtime import ApprovalRequired, RRuntime, digest, execution_status, write_json
 from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, verify
 
@@ -23,10 +24,12 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
               mode="trusted", limits=None, approve=None, literature=False, background="", constraints=""):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
-    if fmt not in ("rds", "h5ad") or not dataset.is_file() or not goal.strip():
+    if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
         raise ValueError("Provide a research direction and a local .rds or .h5ad file")
     if not isinstance(design, dict) or not 3 <= budget <= 64:
         raise ValueError("Expected a design object and a model call budget between 3 and 64")
+    if json.loads(json.dumps(design, allow_nan=False)) != design:
+        raise ValueError("Design must contain JSON objects, arrays and scalar values")
     for key in ("unit_field", "group_field", "batch_field", "reference", "target"):
         if key in design and (not isinstance(design[key], str) or not design[key].strip()):
             raise ValueError(f"Invalid design field {key}")
@@ -38,45 +41,80 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
     skills = skills or Skills()
     manifest = dict(workflow="biodiscovery-v2-research-2", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
-                    model=model.name, budget=budget, execution=mode, limits=asdict(limits),
+                    model=model.name, budget=budget, execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
                         "nbformat", "anndata", "anthropic")})
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
-    write_json(output / "workflow.json", manifest)
-    for name in ("executions", "artifacts"):
-        (output / name).mkdir()
-    memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"])
-    runtime = RRuntime(output, kernel, mode=mode, limits=limits, approve=approve)
+    notebook = ResearchNotebook(output, kernel)
+    notebook.start(manifest)
     initial = dict(stage="research", calls=0, usage=[], questions=[], evidence=[], loaded={})
+    state = initial.copy()
     config = dict(configurable={"thread_id": manifest["run_id"]}, recursion_limit=2 * budget + 4)
+    runtime = memory = None
+    cleanup_error = None
+    phase = "Set up the run"
     try:
+        write_json(output / "workflow.json", manifest)
+        write_json(output / "design.json", design)
+        for name in ("executions", "artifacts"):
+            (output / name).mkdir()
+        memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+        runtime = RRuntime(output, kernel, mode=mode, limits=limits, approve=approve, notebook=notebook)
+        if mode != "trusted":
+            phase = "Initialize the R session"
+            runtime.initialize_study()
+        phase = "Run the research graph"
+        notebook.book.metadata["status"] = "RUNNING"
+        notebook.note("**RUNNING**", kind="run_running")
         with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
             graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
             try:
-                if mode != "trusted":
-                    initial["initial_observation"] = runtime.initialize_study()
                 state = graph.invoke(initial, config)
-            except ApprovalRequired as exc:
-                state = dict(initial, status="HUMAN_REQUIRED", reason=str(exc))
+            except (Exception, KeyboardInterrupt):
+                # Recover committed scheduling state for the report only.
+                try:
+                    state.update(graph.get_state(config).values)
+                except Exception:
+                    pass
+                raise
+    except ApprovalRequired as error:
+        state.update(status="HUMAN_REQUIRED", reason=str(error))
+    except (Exception, KeyboardInterrupt) as error:
+        status = "HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED"
+        detail = str(error)[:500] if isinstance(error, (ValueError, OSError)) else execution_status(error)
+        state.update(status=status, reason=f"{phase} stopped ({type(error).__name__}) · {detail}")
+    finally:
+        if runtime is not None:
+            try:
+                runtime.close()
             except (Exception, KeyboardInterrupt) as error:
-                # Never infer a committed tool result or reuse kernel memory from a graph checkpoint.
-                state = {**initial, **graph.get_state(config).values}
-                state.update(status="HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED",
-                             reason=f"Stopped ({type(error).__name__}); preserve this run for inspection")
+                cleanup_error = f"R session cleanup did not finish ({type(error).__name__})."
+                if state["status"] in {"COMPLETED", "PARTIAL", "INSUFFICIENT_DATA", "BUDGET_EXHAUSTED"}:
+                    state.update(status="FAILED", reason=cleanup_error)
+
+    try:
         evidence = {}
         for key in state.get("evidence", []):
             try:
                 evidence[key] = verify(memory, output, key)
             except (IntegrityError, OSError, ValueError, KeyError):
                 state.update(status="FAILED", reason="Evidence integrity check failed")
+        questions = {}
+        for key in state.get("questions", []):
+            try:
+                questions[key] = memory.read_memory(key)["content"]
+            except (KeyError, ValueError, OSError):
+                state.update(status="FAILED", reason="Research question record could not be read")
         accepted = state.get("review", {}).get("decision") == "accept" and state["status"] in {
             "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"}
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
-                      questions={k: memory.read_memory(k)["content"] for k in state.get("questions", [])},
+                      questions=questions,
                       accepted_proposal=state.get("proposal") if accepted else None,
-                      last_review=state.get("review"), evidence=evidence)
+                      last_review=state.get("review"), evidence=evidence,
+                      executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
+                      cleanup_error=cleanup_error)
         lines = ["# Research report", "", goal, "", f"**{report['status']}**  {report['reason']}"]
         for key, question in report["questions"].items():
             lines += ["", f"- {question['question']} ({question['status']}, {key})"]
@@ -90,15 +128,17 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
             lines += ["", f"### {key}", "", record["purpose"], "", record["scope"],
                       "", f"[{record['operation']}]({record['artifact']}) · [Source]({record['script']})",
                       "", "```json", json.dumps(record["facts"], indent=2, ensure_ascii=False), "```"]
+        lines += ["", "[Notebook and execution records](research.ipynb)"]
+        if cleanup_error and cleanup_error != state["reason"]:
+            lines += ["", cleanup_error]
         write_json(output / "report.json", report)
-        (output / "report.md").write_text("\n".join(lines) + "\n")
+        (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
         write_json(output / "usage.json", dict(model=model.name, calls=state.get("calls", 0),
                                               responses=state.get("usage", [])))
+        notebook.finish(report, cleanup_error)
         return report
     finally:
-        try:
-            runtime.close()
-        finally:
+        if memory is not None:
             memory.db.close()
 
 

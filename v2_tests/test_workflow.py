@@ -5,6 +5,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx2 as httpx
+import nbformat
 from anthropic import Anthropic
 from langgraph.checkpoint.sqlite import SqliteSaver
 from nbclient.exceptions import CellTimeoutError
@@ -67,7 +68,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["status"], "FAILED")
         self.assertIn("timed_out", report["reason"])
         self.assertIsNone(report["accepted_proposal"])
-        calc.assert_called_once_with("inspect_design", "Count observed units.")
         manifest = json.loads((self.out / "workflow.json").read_text())
         memory = Memory(self.out / "memory.sqlite", manifest["sha256"], manifest["run_id"])
         self.addCleanup(memory.db.close)
@@ -75,7 +75,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(record["version"], 2)
         self.assertEqual(memory.read_memory(record["id"], 1)["content"]["question"],
                          "Is the planned comparison identifiable?")
-        self.assertEqual(memory.list_memory("analysis")[0]["status"], "timed_out")
+        execution, = memory.list_memory("analysis")
+        self.assertEqual(execution["status"], "timed_out")
+        calc.assert_called_once_with("inspect_design", "Count observed units.",
+                                     execution_id=execution["id"], question_id=record["id"])
         self.assertEqual(len(model.turns), 5)
 
     def test_budget_reserves_review_and_refuses_unreviewed_completion(self):
@@ -95,7 +98,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["status"], "INSUFFICIENT_DATA")
         self.assertTrue(model.turns[1][2]["result"]["is_error"])
         self.assertTrue(model.turns[2][2]["result"]["is_error"])
-        self.assertFalse((self.out / "research.ipynb").exists())
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        nbformat.validate(book)
+        self.assertEqual(book.metadata.status, "INSUFFICIENT_DATA")
+        self.assertTrue(all(cell.cell_type == "markdown" for cell in book.cells))
         with SqliteSaver.from_conn_string(str(self.out / "graph.sqlite")) as saver:
             state = saver.get({"configurable": {"thread_id": report["run_id"]}})["channel_values"]
             self.assertEqual(state["status"], report["status"])

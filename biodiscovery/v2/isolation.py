@@ -52,6 +52,7 @@ def isolated_command(spec, limits, ipc, exchange, dataset, design, connection, u
            "--ro-bind", str(design), "/input/design.json", "--ro-bind", str(connection), "/connection.json",
            "--bind", str(ipc), str(ipc), "--bind", str(exchange), "/work", "--chdir", "/work"]
     env = {"PATH": f"{prefix}/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
+           "BDA_DATASET": "/input/study.rds", "BDA_DESIGN": "/input/design.json",
            "R_ENVIRON_USER": "/dev/null", "R_PROFILE_USER": "/dev/null", "R_DEFAULT_PACKAGES": "datasets,utils,grDevices,graphics,stats,methods"}
     for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         env[key] = str(limits.threads)

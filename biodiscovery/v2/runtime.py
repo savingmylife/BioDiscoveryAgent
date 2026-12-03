@@ -1,6 +1,7 @@
 """Persistent IRkernel with notebook capture and controller-owned evidence."""
 import hashlib
 import json
+import mimetypes
 import os
 import base64
 import subprocess
@@ -10,15 +11,27 @@ from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
-import nbformat
 from nbclient import NotebookClient
-from nbclient.exceptions import CellExecutionError
+from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
 from .artifacts import archive_file
+from .notebook import ResearchNotebook
 
 
 class ApprovalRequired(Exception):
     pass
+
+
+def execution_status(error):
+    if isinstance(error, CellExecutionError):
+        return "code_error"
+    if isinstance(error, CellTimeoutError):
+        return "timed_out"
+    if isinstance(error, DeadKernelError):
+        return "kernel_died"
+    if isinstance(error, KeyboardInterrupt):
+        return "interrupted"
+    return "failed"
 
 
 class BoundedClient(NotebookClient):
@@ -66,7 +79,7 @@ def export_h5ad_metadata(dataset, directory, design):
 class RRuntime:
     operations = {"inspect_design": "inspect_design()", "compare_yield": "compare_yield()"}
 
-    def __init__(self, workspace, kernel, *, limits=None, mode="trusted", approve=None):
+    def __init__(self, workspace, kernel, *, limits=None, mode="trusted", approve=None, notebook=None):
         self.limits = limits or Limits()
         if mode not in {"trusted", "isolated", "reviewed"}:
             raise ValueError("Invalid R execution mode")
@@ -78,31 +91,38 @@ class RRuntime:
         self.kernel = kernel
         self.stack = ExitStack()
         self.client = None
-        self.book = nbformat.v4.new_notebook(metadata={
-            "kernelspec": {"name": kernel, "display_name": kernel, "language": "R"}
-        })
+        self.inputs = None
+        self.closed = False
+        self.usable = True
+        self.notebook = notebook or ResearchNotebook(workspace, kernel)
+        self.book = self.notebook.book
 
     def close(self):
+        self.closed = True
         self.stack.close()
 
-    def _cell(self, source, label):
-        cell = nbformat.v4.new_code_cell(source, metadata={"purpose": label})
-        self.book.cells.append(cell)
-        script = self.root / "executions" / f"{len(self.book.cells):03d}.R"
-        with script.open("x") as stream:
-            stream.write(source + "\n")
+    def _cell(self, source, label, *, origin="controller", execution_id=None, question_id=None,
+              allow_code_error=False):
+        if self.closed or not self.usable:
+            raise RuntimeError("The R session is unavailable")
+        cell, index, script = self.notebook.begin_cell(source, label, origin, execution_id, question_id)
         try:
             self.client.output_size = 0
-            self.client.execute_cell(cell, len(self.book.cells) - 1)
+            self.client.execute_cell(cell, index)
+            cell.metadata["status"] = "completed"
+        except CellExecutionError as error:
+            cell.metadata.update(status="code_error", error=str(error.evalue)[:1500])
+            if not allow_code_error:
+                raise
+        except (Exception, KeyboardInterrupt) as error:
+            self.usable = False
+            cell.metadata.update(status=execution_status(error), error=type(error).__name__)
+            raise
         finally:
-            # Include interrupted/error cells, and publish complete notebooks atomically.
-            target = self.root / "research.ipynb"
-            tmp = target.with_suffix(".tmp")
-            nbformat.write(self.book, tmp)
-            tmp.replace(target)
-        return script
+            self.notebook.save()
+        return script, cell
 
-    def _start(self):
+    def _start(self, dataset, design_path):
         limits = self.limits
         self.client = BoundedClient(self.book, kernel_name=self.kernel, startup_timeout=30,
                                     timeout=limits.timeout, allow_errors=False, store_widget_state=False,
@@ -112,27 +132,16 @@ class RRuntime:
         spec = manager.kernel_spec
         if spec.language.lower() != "r" or not Path(spec.argv[0]).is_absolute() or spec.env or "kernel_provisioner" in spec.metadata:
             raise ValueError("Select a local R kernelspec with an absolute executable")
-        manifest = json.loads((self.root / "workflow.json").read_text())
-        dataset = Path(manifest["dataset"])
-        if digest(dataset) != manifest["sha256"]:
-            raise ValueError("Input fingerprint changed")
         private = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         env = dict(PATH="/usr/bin:/bin", HOME=str(private), TMPDIR=str(private), LANG="C.UTF-8",
                    R_ENVIRON_USER="/dev/null", R_PROFILE_USER="/dev/null",
                    OPENBLAS_NUM_THREADS=str(limits.threads), OMP_NUM_THREADS=str(limits.threads),
-                   MKL_NUM_THREADS=str(limits.threads))
+                   MKL_NUM_THREADS=str(limits.threads), BDA_DATASET=str(dataset),
+                   BDA_DESIGN=str(design_path), BDA_METADATA=str(self.root / "metadata.csv"))
         cwd = self.root
-        setup = None
         if self.mode in {"isolated", "reviewed"}:
-            if manifest["format"] != "rds":
-                raise ValueError("Use a Seurat RDS for general R execution")
-            design_path = private / "design.json"
-            keys = ("unit_field", "group_field", "reference", "target", "batch_field", "paired",
-                    "independent_units", "cell_type_field")
-            write_json(design_path, {k: manifest["design"][k] for k in keys if k in manifest["design"]})
             self.exchange = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm")))
             cwd = self.exchange
-            data_path = str(dataset)
             if self.mode == "isolated":
                 ipc = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm")))
                 manager.transport, manager.ip, manager.cache_ports = "ipc", str(ipc / "k"), False
@@ -147,16 +156,13 @@ class RRuntime:
                 bus = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
                 env.update(bus)
                 self.stack.callback(self._stop_scope)
-                data_path, design_path = "/input/study.rds", "/input/design.json"
             else:
                 spec.argv = limits.prlimit() + spec.argv
-            setup = ('suppressPackageStartupMessages(library(SeuratObject))\n' +
-                     'obj <- readRDS(' + json.dumps(data_path) + ')\nstopifnot(inherits(obj, "Seurat"))\n' +
-                     'design <- jsonlite::fromJSON(' + json.dumps(str(design_path)) + ', simplifyVector = FALSE)')
         else:
             spec.argv = limits.prlimit() + spec.argv
+        self.stack.callback(self._close_client)
         try:
-            self.stack.enter_context(self.client.setup_kernel(cwd=str(cwd), env=env))
+            self.stack.enter_context(self.client.setup_kernel(cwd=str(cwd), env=env, cleanup_kc=False))
             if self.scope:
                 self._watch_cpu()
         except Exception as exc:
@@ -164,28 +170,68 @@ class RRuntime:
                 raise ApprovalRequired(f"Isolated kernel startup failed ({type(exc).__name__}). "
                                        "Check the kernelspec and resource scope, or choose --mode reviewed.") from exc
             raise
-        self._cell('set.seed(1L)\nprint(sessionInfo())\nprint(.libPaths())\n'
-                   'print(packageVersion("IRkernel"))\nprint(R.home("bin"))', "environment")
-        if manifest["format"] == "h5ad":
-            export_h5ad_metadata(manifest["dataset"], self.root, manifest["design"])
-        loader = self._cell(setup or Path(__file__).with_name("metadata.R").read_text(), "load study")
-        self.inputs = {str(loader.relative_to(self.root)): digest(loader),
-                       "executions/001.R": digest(self.root / "executions/001.R"),
-                       "workflow.json": digest(self.root / "workflow.json")}
-        if manifest["format"] == "h5ad":
-            self.inputs["metadata.csv"] = digest(self.root / "metadata.csv")
+
+    def _close_client(self):
+        # setup_kernel's teardown starts only after the client becomes ready.
+        # Register cleanup before launch to also cover failed or interrupted startup.
+        if self.client.km is not None:
+            self.client._cleanup_kernel()
 
     def initialize_study(self):
-        """Load the input and obtain the observation from the very kernel used for later cells."""
-        self._start()
-        script = self._cell(Path(__file__).with_name("initial_observation.R").read_text(),
-                            "Initial Observation")
-        stdout = "".join(out.text for out in self.book.cells[-1].outputs
+        """Prepare the session and load inputs once, without a scientific observation."""
+        if self.inputs is not None:
+            return
+        if self.client is not None or self.closed:
+            raise RuntimeError("Cannot restart an initialized or failed R session")
+        manifest_path = self.root / "workflow.json"
+        manifest = json.loads(manifest_path.read_text())
+        dataset = Path(manifest["dataset"])
+        if digest(dataset) != manifest["sha256"]:
+            raise ValueError("Input fingerprint changed")
+        design_path = self.root / "design.json"
+        if not design_path.exists():
+            write_json(design_path, manifest["design"])
+        if json.loads(design_path.read_text()) != manifest["design"]:
+            raise ValueError("Local design differs from the run configuration")
+        if self.mode != "trusted" and manifest["format"] != "rds":
+            raise ValueError("Use a Seurat RDS for general R execution")
+        self._start(dataset, design_path)
+        seed = manifest.get("r_seed", 1)
+        environment, _ = self._cell(
+            f'set.seed({seed}L)\nprint(sessionInfo())\nprint(.libPaths())\n'
+            'print(packageVersion("IRkernel"))\nprint(packageVersion("jsonlite"))\nprint(R.home("bin"))',
+            "Record the R environment and set the random seed", origin="initialization")
+        if manifest["format"] == "h5ad":
+            export_h5ad_metadata(dataset, self.root, manifest["design"])
+        if self.mode == "trusted":
+            setup = Path(__file__).with_name("metadata.R").read_text()
+        else:
+            setup = ('suppressPackageStartupMessages(library(SeuratObject))\n'
+                     'obj <- readRDS(Sys.getenv("BDA_DATASET"))\n'
+                     'stopifnot(inherits(obj, "Seurat"))\n'
+                     'design <- jsonlite::fromJSON(Sys.getenv("BDA_DESIGN"), simplifyVector = FALSE)\n'
+                     'print(packageVersion("SeuratObject"))')
+        loader, _ = self._cell(setup, "Load the study inputs", origin="initialization")
+        inputs = [environment, loader, manifest_path, design_path]
+        if manifest["format"] == "h5ad":
+            inputs.append(self.root / "metadata.csv")
+        self.inputs = {str(path.relative_to(self.root)): digest(path) for path in inputs}
+
+    def observe_study(self):
+        """Run the optional local Seurat overview explicitly."""
+        if self.mode == "trusted":
+            raise ValueError("The optional Seurat overview requires a general RDS session")
+        self.initialize_study()
+        script, cell = self._cell(Path(__file__).with_name("initial_observation.R").read_text(),
+                                  "Optional study overview")
+        stdout = "".join(out.text for out in cell.outputs
                          if out.output_type == "stream" and out.name == "stdout")
         observation = json.loads(stdout)
-        artifact = self.root / "initial-observation.json"
+        artifact = self.root / "artifacts" / f'{cell.metadata["execution_id"]}.json'
         write_json(artifact, observation)
-        self.inputs.update({artifact.name: digest(artifact), str(script.relative_to(self.root)): digest(script)})
+        cell.metadata["artifact"] = str(artifact.relative_to(self.root))
+        self.notebook.save()
+        self.inputs.update({cell.metadata["artifact"]: digest(artifact), cell.metadata["script"]: digest(script)})
         return observation
 
     def _stop_scope(self):
@@ -215,20 +261,16 @@ class RRuntime:
         self.stack.callback(worker.join, 2)
         self.stack.callback(done.set)
 
-    def execute(self, code, purpose, files):
+    def execute(self, code, purpose, files, *, execution_id=None, question_id=None):
         if self.mode == "trusted":
             raise ApprovalRequired("Free execution requires isolation or individual approval")
         if self.mode == "reviewed" and (self.approve is None or not self.approve(code, purpose, files)):
             raise ApprovalRequired("This R cell needs human approval")
-        if self.client is None:
-            self._start()
-        error = None
-        try:
-            script = self._cell(code, purpose)
-        except CellExecutionError as exc:
-            error = str(exc.evalue)[:1500]
-            script = self.root / "executions" / f"{len(self.book.cells):03d}.R"
-        outputs = self.book.cells[-1].outputs
+        self.initialize_study()
+        _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
+                             question_id=question_id, allow_code_error=True)
+        error = cell.metadata.get("error")
+        outputs = cell.outputs
         parts, images = [], []
         for out in outputs:
             value = out.get("text") or out.get("data", {}).get("text/plain") or out.get("evalue")
@@ -256,31 +298,37 @@ class RRuntime:
             stream.write(text)
         blocks = transcript.with_suffix(".outputs.json")
         write_json(self.root / blocks, outputs)
+        for item in snapshots:
+            item.update(execution_id=cell.metadata["execution_id"],
+                        media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
         facts = dict(output=text[:6000], truncated=len(text)>6000, error=error, file_errors=issues,
                      files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         write_json(self.root / artifact, facts)
-        return dict(operation="execute_r", scope="recorded R output", purpose=purpose,
-                    artifact=str(artifact), sha256=digest(self.root / artifact), inputs=self.inputs,
-                    script=str(script.relative_to(self.root)), script_sha256=digest(script), facts=facts,
-                    files=snapshots, transcript=str(transcript), transcript_sha256=digest(self.root / transcript),
-                    output_blocks=str(blocks), output_blocks_sha256=digest(self.root / blocks))
+        cell.metadata.update(artifact=str(artifact), transcript=str(transcript), output_blocks=str(blocks),
+                             files=snapshots)
+        self.notebook.save()
+        return dict(**cell.metadata, cell_id=cell.id, visible_output=bool(outputs or snapshots),
+                    operation="execute_r", scope="recorded R output",
+                    sha256=digest(self.root / artifact), inputs=self.inputs, facts=facts,
+                    transcript_sha256=digest(self.root / transcript), output_blocks_sha256=digest(self.root / blocks))
 
-    def observe(self, operation, purpose):
+    def observe(self, operation, purpose, *, execution_id=None, question_id=None):
         expression = self.operations[operation]
-        if self.client is None:
-            self._start()
+        self.initialize_study()
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         # Only a locally generated filename and an allowlisted expression enter R code.
         source = (f'if (file.exists("{artifact.as_posix()}")) stop("Artifact already exists")\n'
                   f'jsonlite::write_json({expression}, "{artifact.as_posix()}", '
                   'auto_unbox = TRUE, null = "null", digits = NA)')
-        script = self._cell(source, purpose)
+        _, cell = self._cell(source, purpose, origin="trusted_tool", execution_id=execution_id,
+                             question_id=question_id)
         output = self.root / artifact
         facts = json.loads(output.read_text())
-        return dict(operation=operation, scope="observed cell metadata only", purpose=purpose, inputs=self.inputs,
-                    artifact=str(artifact), sha256=digest(output), script=str(script.relative_to(self.root)),
-                    script_sha256=digest(script), facts=facts)
+        cell.metadata["artifact"] = str(artifact)
+        self.notebook.save()
+        return dict(**cell.metadata, cell_id=cell.id, operation=operation, scope="observed cell metadata only",
+                    inputs=self.inputs, sha256=digest(output), facts=facts)
 
 
 # Stable import for existing metadata benchmarks and integrations.

@@ -55,7 +55,12 @@ class RIntegration(unittest.TestCase):
         self.assertEqual(digest(self.path), self.original)
         book = nbformat.read(self.out / "research.ipynb", as_version=4)
         nbformat.validate(book)
-        self.assertEqual(len(book.cells), 4)
+        code_cells = [cell for cell in book.cells if cell.cell_type == "code"]
+        self.assertEqual(len(code_cells), 4)
+        for record in report["evidence"].values():
+            cell = next(cell for cell in code_cells if cell.id == record["cell_id"])
+            self.assertEqual(cell.metadata.execution_id, record["execution_id"])
+            self.assertEqual((self.out / record["script"]).read_text(), cell.source)
 
     def test_changed_artifact_cannot_become_reviewed_fact(self):
         def tamper(ctx):

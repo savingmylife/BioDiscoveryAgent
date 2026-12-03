@@ -1,73 +1,68 @@
-# BioDiscoveryAgent — 开发准则
+# BioDiscoveryAgent 开发准则
 
 ## 项目目标
 
-BioDiscoveryAgent V2 是由用户研究方向引导的单 Agent 科研系统，不是固定生信流水线。用户提供数据、研究目标、背景和已知实验设计；模型观察实际数据，自主选择问题和分析方法，根据新证据调整研究方向并形成可复现结论。Python 负责 Agent 工程，R 优先负责生信分析。优先支持 Seurat/RDS，保留 H5AD 兼容入口。
+BioDiscoveryAgent V2 是用户研究方向引导的单 Agent 科研系统，不是固定生信流水线。用户提供目标、背景、数据、已知设计及约束。模型自主认识数据、提出问题、选择方法、解释真实结果、修正假设和决定何时停止；Controller 只负责执行、权限、预算、状态及真实记录。允许阴性结果、证据不足和放弃假设。不得硬编码候选基因、细胞类型、疾病、通路、分析顺序或强制 Skill。
 
-不预设疾病、候选基因、细胞类型、通路、分析顺序或假设数量；允许阴性结果、证据不足和放弃假设。不将工程测试通过视为科研发现能力已验证。
+Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat/RDS；H5AD 保留既有 trusted 元数据兼容路径，不声称支持完整表达分析。
 
-## 当前架构与数据流
+## 架构与关键契约
 
-- `agent.py` 创建独立 run，接收研究配置、数据、模型、计算预算及执行模式，初始化 Memory 和 RRuntime，编译并运行图，最后生成报告。
-- LangGraph 的实际图为 `START → decide → apply → decide / END`。`decide` 构造上下文并请求模型；`apply` 校验和执行工具、登记观察与证据、更新状态。Plan、ReAct/CodeAct、Critic 是运行职责，不要求各自成为独立节点。模型决定科研行动，Controller 管理执行、权限和状态；禁止嵌套模型工具循环。
-- 通用 RDS 模式在持久 IRkernel 中预先加载 Seurat 对象 `obj` 和设计列表 `design`，执行 `initial_observation.R`，将结构摘要送入模型上下文。后续使用同一 Kernel，模型直接操作已有对象，不应重新寻找数据文件或启动其他 R 进程。
-- Skill 启动只提供名称和描述，模型按需加载正文及资源；允许零个 Skill 或自由生成代码。Skill 是方法学指导和可选资源，不是固定计算接口。独立 Rscript 示例不能覆盖持久 Kernel 的对象约定。
-- R 计算返回真实数值、文本、错误、表格和图像；完整输出留在本地，模型按需读取有界结果。执行脚本、Notebook、产物和引用应可追溯。
-- `propose_finish` 提交结论，`review` 接受或要求重新分析；预算不足时保留部分结果，不自动通过评审。LangGraph 状态、R 内存、SQLite 科研记忆相互分离，图检查点不代表 R 内存可恢复。
+重构基准 `ece459f`。完整目标设计见 `docs/ARCHITECTURE.md`，当前实施范围和验收见 `docs/ROADMAP.md`。设计目标不等于已经实现。以实际源码和测试为准。
 
-## 源码导航
+- 保留单 Agent、LangGraph `START → decide → apply → decide / END`、原生 Tool Calling、持久化 IRkernel、Agent Skills、SQLite、nbformat 和执行隔离。每轮一个经校验的行动，不嵌套模型循环。Plan 和 Critic 是职责，不要求独立图节点。
+- 通用 RDS 默认只初始化计算环境、加载 `obj` 与 `design`、进行必要技术检查；不自动生成 metadata、细胞组成、分组等科研摘要。模型自行决定如何观察。`initial_observation.R` 保留为可选参考，不作为启动依赖。允许直接 `execute_r`，不要求先规划或加载 Skill。
+- Skill 启动只索引名称与描述，正文及资源按需读取；允许零个 Skill 或自主代码。使用当前 R 会话，不要求重新寻找、读取 RDS 或启动其他 R 进程。
+- Context 保留目标、约束、对象绑定、当前问题、实际近期反馈及相关科研发现；大结果按需访问。区分 LangGraph 调度状态、R 内存、SQLite 科研记录，不把检查点当作 Kernel 恢复。
+- Notebook 是主要科研审查产物：有效 run 创建后立即生成，增量保存真实代码、结果、错误、明确的研究目的与模型显式解释；不编造推理，不索取隐藏思维链。统一执行 ID、cell、产物和证据引用，提供可配置输入路径与重放说明。
+- 模型解释与程序真实记录分离，旧假设与反证保留版本。Critic 可查看既有证据并退回分析；预算耗尽不能自动批准结论。
 
-以下路径以 dev 提交 `1d36b4c` 为基准。只需阅读与当前任务相关的实现；若导航过时，以实际源码为准，涉及模块入口变化时同步更新相应导航行。
+## 源码导航（基准版本）
 
-| 路径（相对项目根目录） | 职责 / 主要入口 |
+根据当前任务直接定位，路径或接口发生变化时以源码为准，并在重要变化时更新导航。无需逐个读取全部文件。
+
+| 路径 | 职责 / 主要入口 |
 | --- | --- |
-| `biodiscovery/agent.py` | CLI、研究配置、运行初始化与报告；`main`、`run_study` |
-| `biodiscovery/v2/workflow.py` | `State`、`compile_graph`、`decide` / `apply`、模型上下文、工具调度、评审及 `verify` |
-| `biodiscovery/v2/model.py` | `ConfiguredModel.turn`、工具 schema、运行时提示词、模型协议与诊断日志 |
-| `biodiscovery/v2/runtime.py` | `RRuntime`、`initialize_study`、`execute`、`observe`、IRkernel、Notebook、H5AD 元数据导出 |
-| `biodiscovery/v2/initial_observation.R` | 已加载 Seurat 对象的结构、assay/layer、metadata 字段、降维信息 |
-| `biodiscovery/v2/metadata.R` | trusted 模式的 `inspect_design`、`compare_yield`；仅元数据 |
-| `biodiscovery/v2/skills.py` | `Skills`：发现、索引、正文及资源读取 |
-| `biodiscovery/v2/artifacts.py` | `archive_file`、`view_file`：产物归档、有界表格/文本读取及 PNG |
-| `biodiscovery/v2/isolation.py` | `Limits`、`isolated_command`：Kernel 隔离与计算资源限制 |
-| `biodiscovery/memory.py` | `Memory`：按 run 隔离的 SQLite 版本化记录 |
-| `biodiscovery/literature.py` | Europe PMC 文献检索 |
-| `skills/` | 科研 Agent 的方法学知识与可选资源，非 Codex 全局指令 |
-| `v2_tests/` | `test_workflow.py`（调度/模型接口）、`test_irkernel.py`（真实 R）、`test_cli_integration.py`（CLI/隔离/Skill） |
-| `benchmarks/v2/` | 元数据描述性基准与确定性测试驱动，不代表真实模型科研能力 |
-| `example/` | 用户研究配置示例 |
+| `biodiscovery/agent.py` | CLI、生命周期、报告；`main`、`run_study` |
+| `biodiscovery/v2/workflow.py` | State、`compile_graph`、decide/apply、上下文、调度、评审及 `verify` |
+| `biodiscovery/v2/model.py` | `ConfiguredModel.turn`、Tool Schema、运行时提示词、模型协议 |
+| `biodiscovery/v2/runtime.py` | `RRuntime.initialize_study`、`observe_study`、持久 R 执行、H5AD 元数据 |
+| `biodiscovery/v2/notebook.py` | `ResearchNotebook`，运行状态、执行 ID、增量 Notebook 与重放说明 |
+| `biodiscovery/v2/initial_observation.R` | 现有结构及元数据观察脚本；重构后不默认执行 |
+| `biodiscovery/v2/metadata.R` | trusted 元数据 `inspect_design` / `compare_yield` |
+| `biodiscovery/v2/skills.py`、`skills/` | `Skills`、索引、方法学知识及资源 |
+| `biodiscovery/v2/artifacts.py` | `archive_file`、`view_file`，产物归档与有界读取 |
+| `biodiscovery/v2/isolation.py` | `Limits`、`isolated_command`，隔离与资源限制 |
+| `biodiscovery/memory.py` | `Memory`，按 run 隔离的版本化 SQLite 科研记录 |
+| `biodiscovery/literature.py` | Europe PMC 真实检索 |
+| `v2_tests/` | `test_cli_integration.py`、`test_irkernel.py`、`test_workflow.py` |
+| `benchmarks/v2/` | 现有元数据基准及确定性驱动，不代表真实模型科研能力 |
+| `example/` | 研究配置示例，不作为固定科研逻辑 |
 
-V1 的 `discovery_v1.py`、`v1_pipeline.py`、`v1_model.py`、`global_discovery.py` 等是历史实现；除共享依赖或用户明确要求外，不读、不改、不迁移。V1 测试位于 `v1_tests/`。`outputs/` 为本地运行记录与产物，不是源码，不默认扫描。
+V1 历史实现及 `v1_tests/` 保留；非共享接口改动或用户明确要求不读、不改。`outputs/` 是运行记录和产物，不是源码，不默认扫描。现有 CLI：`python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --kernel KERNEL --use-configured-model`。
 
-## 运行接口与当前阶段
+## 科研、安全与复现边界
 
-V2 CLI：`python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --kernel KERNEL --use-configured-model`。研究 JSON 支持 `goal`、`background`、`constraints`、`design`。沿用现有模型环境变量和 `requirements-v2.txt`，不硬编码模型、凭据、服务器路径或示例数据字段。
+- 核对实验单位、重复/配对、混杂、assay/layer、效应量及多重检验。不将细胞视作独立生物学重复。真实文献来自实际检索；不虚构数值、结果或机制。同一数据的不同分析不等于独立验证。
+- 原始数据只读，保护用户修改和历史产物。无人值守自由代码必须实际隔离及受资源限制；隔离失败不自动降级。reviewed 是逐 cell 人工审批，不是沙箱；trusted 只执行固定可信计算。
+- 不向 Kernel 暴露秘密，不向模型发送可识别患者信息、完整矩阵或未经授权的内容。发送前隐私保护与日志脱敏不同；不假定提示词可完全防止泄露。不擅自安装/升级、修改全局环境、联网外传或增加费用预算。
+- 真实代码、输出、环境和来源可追溯；普通 R 错误可能留下部分状态，超时/崩溃不盲目重试。Hash 一致和 Critic 通过不是科学事实验证。
 
-CLI 的 RDS 默认 isolated，可显式选 reviewed（逐 cell 审批）；trusted 仅允许预设元数据计算，H5AD 当前走该路径。Python `run_study` 的默认 mode 仍是 trusted。默认限制为 12 次模型调用（含规划、Skill、计算、评审等），具体运行预算由用户指定；保留结束提案与评审的机会。`--literature` 显式开启文献检索。每次使用新 run 目录。
+## 当前重构纪律
 
-当前已具备通用 R 执行和工具反馈的工程基础。首要未验证能力是实际模型从已加载对象取得真实生物学观察，并据此开展后续分析。优先解决数据访问、Skill 与持久 Kernel 的适配、真实结果反馈和研究决策问题；不因现有 Skill 不足而强制改变主循环。不默认扩大为架构重构、恢复系统、完整 Benchmark 或增加框架。真实模型实验必须获用户授权。当前事实以代码及实际记录为准，不将设计目标当作已实现功能。
+本轮用户已同意较大范围的 V2 核心重构，允许按照 ROADMAP 当前阶段必要的跨模块修改、接口调整和冗余逻辑删除。不得将此解释为无限制优化或一次执行整个路线。每次用户任务及当前阶段是实施边界。
 
-## 不可破坏的科研与安全边界
-
-- 统计推断以独立实验单位为依据；核对 assay/layer、重复/配对、混杂、效应量及多重检验。无生物学重复时限制推断，不将同一数据的不同分析视为独立验证。
-- 原始数据只读，保护历史产物及用户修改。自由代码无人值守执行必须具备实际隔离和资源限制；隔离失败不得自动降级为无审批执行。reviewed 不等同于安全沙箱。
-- 不向 Kernel 暴露秘密，不向模型发送可识别患者信息、完整矩阵或未经授权的数据。真实文献来自实际检索。日志脱敏不等同于发送前隐私校验。
-- 区分真实输出及其完整性核验、科学事实、解释、假设、独立验证。哈希一致和 Critic 通过都不能证明科研结论正确；保留反证和限制，不虚构运行结果或引用。
-- 记录实际代码、参数、环境和结果；超时、崩溃或状态不确定时不得盲目重跑有副作用的代码。不得擅自安装/升级软件、修改全局环境、联网传输研究数据或启动高成本实验。
-
-## Codex 开发方式
-
-1. 当前用户任务是本次工作的边界。根据上述导航定位相关入口，核实必要接口与 Git 工作状态；不要求预先遍历项目或阅读全部文档。需要时扩大到实际调用方、依赖和相关测试。
-2. 保留既定架构和公共接口，优先复用现有实现，完成最小可靠修改。发现无关技术债或潜在架构问题时可简述，但不自动处理。用户明确要求全面审查或重构时才扩大范围。
-3. 使用精确搜索和局部读取，限制命令输出。不要默认读取大型 Notebook、JSONL、数据或历史运行目录；诊断时按具体 run、错误或执行编号读取必要片段。不重复执行没有新增信息价值的操作；不默认开启子 Agent。
-4. 运行能证明本次修改的针对性测试；涉及公共接口时补充必要集成/回归检查。不默认运行全套测试、完整 Benchmark 或真实模型实验。失败时针对根因修改；相同失败反复出现、预算/权限不足或必须改变任务目标时停止并报告。
-5. 达到验收标准即结束。简洁报告改动、涉及文件、验证命令及结果、未解决的问题；未运行的验证明确说明。只有重要设计变化、阶段交付或用户要求才更新开发记录。不擅自提交、推送、删除历史产物或重写 Git 历史。
+1. 开始时检查 Git 状态，读取当前阶段及必要架构章节，通过导航定位相关源码、调用方和测试。禁止默认通读全部代码、全部 Skill、全部历史文档和大型运行日志。
+2. 保留既定技术选型，直接解决目标契约问题；必要时简化、合并实现，不因追求抽象形式增加无关模块或依赖。发现无关问题只报告，不自行扩大任务。
+3. 精确搜索、局部读取、有界输出；不重复执行无新增信息价值的命令，不默认启动子 Agent。优先复用已验证环境，不擅自重建。
+4. 执行能证明当前阶段行为的针对性离线及真实 R 测试；接口变更补充相关回归。未经用户授权不运行真实模型实验、完整 Benchmark 或高成本真实数据分析。不虚构通过、把跳过算作通过或把 fixture 通过当成科研能力已验证。
+5. 达到当前阶段验收标准即停止。报告实际修改、涉及文件、测试命令与结果、未验证事项及阻塞。遇到反复失败、预算不足或必须改变权限/目标时停止报告，不自行扩大范围。重要阶段完成才更新简洁开发记录。不擅自提交、推送、删除历史产物或重写 Git 历史。
 
 ## 按需文档
 
-- `docs/ARCHITECTURE.md`：§2–3 架构/状态；§4 模型/预算；§5 Runtime/安全；§6 Skill；§7 数据观察；§8 Evidence/Memory；§9 Critic；§10 CLI/报告。只读与任务相关章节。
-- `docs/ROADMAP.md`：版本目标和验收范围，不是每次任务的待办清单。
-- `docs/EVALUATION.md`：评估方法及独立验收；涉及测试体系时读取。
-- `docs/development/`：仅在追查具体历史决策、环境或真实运行时读取相应记录。
+- `docs/ARCHITECTURE.md`：§2 模块职责、§3 生命周期与循环、§4 工具/上下文/预算、§5 Runtime 与安全、§6 Skill、§7 记忆与证据、§8 Notebook、§9 Critic、§10 兼容与验收。
+- `docs/ROADMAP.md`：当前工程阶段、实施范围和验收标准。不是自动执行的待办清单。
+- `docs/EVALUATION.md`：独立科研评价原则；涉及评估时读取。
+- `docs/development/`：仅在需要追溯特定历史决策、环境或运行时读取对应文件。
 
-用户最新明确决策优先于旧设计与历史记录。V2.0 不引入多 Agent、知识图谱、向量数据库、强化学习、自动 Skill 修改或全面开放式发现，除非用户重新确定项目方向。
+当前重构不引入多 Agent、向量数据库、知识图谱、自动 Skill 修改、完整跨进程恢复、Python 自由执行或全面开放式科研发现。用户最新明确决策优先于旧设计与历史记录。

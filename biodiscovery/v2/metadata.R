@@ -1,13 +1,14 @@
 # Trusted operations over cell metadata. No expression matrix is required.
-manifest <- jsonlite::fromJSON("workflow.json", simplifyVector = FALSE)
-d <- manifest$design
-if (manifest$format == "h5ad") {
-    meta <- read.csv("metadata.csv", check.names = FALSE, colClasses = "character",
+d <- jsonlite::fromJSON(Sys.getenv("BDA_DESIGN"), simplifyVector = FALSE)
+dataset <- Sys.getenv("BDA_DATASET")
+if (tolower(tools::file_ext(dataset)) == "h5ad") {
+    meta <- read.csv(Sys.getenv("BDA_METADATA"), check.names = FALSE, colClasses = "character",
                      na.strings = "", fileEncoding = "UTF-8")
 } else {
-    obj <- readRDS(manifest$dataset)
+    obj <- readRDS(dataset)
     if (inherits(obj, "Seurat")) {
         if (!requireNamespace("SeuratObject", quietly = TRUE)) stop("SeuratObject is required")
+        print(packageVersion("SeuratObject"))
         meta <- obj[[]]
     } else if (is.data.frame(obj)) {
         meta <- obj

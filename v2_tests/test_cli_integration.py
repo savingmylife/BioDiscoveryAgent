@@ -3,15 +3,20 @@ import os
 import subprocess
 import tempfile
 import unittest
+from contextlib import ExitStack
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import PropertyMock, patch
 
 import httpx2 as httpx
+import nbformat
 from anthropic import Anthropic
-from jupyter_client.kernelspec import KernelSpecManager
+from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
+from nbclient import NotebookClient
 
 from biodiscovery.agent import main, run_study
+from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.model import ConfiguredModel
+from biodiscovery.v2.runtime import RRuntime, digest, write_json
 from biodiscovery.v2.skills import Skills
 from v2_tests.test_workflow import Actions, accept, action, incomplete, question
 
@@ -19,7 +24,7 @@ from v2_tests.test_workflow import Actions, accept, action, incomplete, question
 class CliIntegration(unittest.TestCase):
     def setUp(self):
         # CLI wiring tests use empty inputs. The separate isolated test below exercises real initialization.
-        init = patch("biodiscovery.v2.runtime.RRuntime.initialize_study", return_value={"object_name":"obj"})
+        init = patch("biodiscovery.v2.runtime.RRuntime.initialize_study", return_value=None)
         self.initialize = init.start()
         self.addCleanup(init.stop)
 
@@ -66,6 +71,11 @@ class CliIntegration(unittest.TestCase):
                                        "--mode", "reviewed", "--use-configured-model"]), 1)
             approve.assert_called_once_with("dim(obj)", "Inspect", [])
             self.initialize.assert_called_once()
+            book = nbformat.read(root / "run" / "research.ipynb", as_version=4)
+            nbformat.validate(book)
+            self.assertEqual(book.metadata.status, "HUMAN_REQUIRED")
+            self.assertTrue(any(c.metadata.kind == "execution_refused" for c in book.cells))
+            self.assertTrue(all(c.cell_type == "markdown" for c in book.cells))
             self.assertEqual(json.loads((root/"run"/"report.json").read_text())["status"], "HUMAN_REQUIRED")
 
     def test_skill_body_persists_and_resources_are_bounded_to_the_loaded_skill(self):
@@ -83,16 +93,251 @@ class CliIntegration(unittest.TestCase):
                              incomplete, accept])
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
                 main([str(data), str(root/"run"), "--research-goal", "Assess design", "--use-configured-model"])
-            self.assertIn(resource, json.loads(model.turns[1][2]["result"]["content"])["resources"])
+            loaded = json.loads(model.turns[1][2]["result"]["content"])
+            self.assertIn(resource, loaded["resources"])
+            self.assertEqual(loaded["body"], skills.resource(name, "SKILL.md", limit=8000)["text"])
             self.assertTrue(json.loads(model.turns[2][2]["result"]["content"])["text"])
             self.assertTrue(model.turns[3][2]["result"]["is_error"])
-            self.assertIn("## Procedure", model.turns[3][0]["guides"][name])
+            retained = model.turns[3][0]["guides"][name]
+            self.assertTrue(retained.startswith(loaded["body"][:300]))
+            self.assertTrue(retained.endswith(loaded["body"][-300:]))
             skill = root / "sample"
             skill.mkdir()
             (skill/"SKILL.md").write_text("---\nname: sample\ndescription: Test guide\n---\nContent")
             (skill/"external").symlink_to(data)
             with self.assertRaises(OSError):
                 Skills(root).resource("sample", "external")
+
+
+class LaunchFailureIntegration(unittest.TestCase):
+    def test_failed_start_and_unavailable_isolation_keep_a_valid_notebook(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "study.rds"
+            data.touch()
+            model = Actions([])
+            for mode, message, expected in (
+                ("reviewed", OSError("fixture launch failed"), "FAILED"),
+                ("isolated", RuntimeError("fixture isolation unavailable"), "HUMAN_REQUIRED"),
+            ):
+                with self.subTest(mode=mode):
+                    run = root / mode
+
+                    def fail(*args, **kwargs):
+                        book = nbformat.read(run / "research.ipynb", as_version=4)
+                        nbformat.validate(book)
+                        self.assertEqual(book.metadata.status, "INITIALIZING")
+                        self.assertIn("Check startup", book.cells[0].source)
+                        raise message
+
+                    with ExitStack() as stack:
+                        if mode == "isolated":
+                            stack.enter_context(patch(
+                                "jupyter_client.manager.KernelManager.kernel_spec", new_callable=PropertyMock,
+                                return_value=KernelSpec(argv=["/usr/bin/R"], language="R"),
+                            ))
+                            stack.enter_context(patch("biodiscovery.v2.runtime.isolated_command", side_effect=fail))
+                            launch = stack.enter_context(patch("biodiscovery.v2.runtime.BoundedClient.setup_kernel"))
+                        else:
+                            stack.enter_context(patch(
+                                "biodiscovery.v2.runtime.BoundedClient.create_kernel_manager", side_effect=fail))
+                        report = run_study(data, run, "Check startup", {}, model, mode=mode)
+                        if mode == "isolated":
+                            launch.assert_not_called()
+                    self.assertEqual(report["status"], expected)
+                    book = nbformat.read(run / "research.ipynb", as_version=4)
+                    self.assertEqual(book.metadata.status, expected)
+                    self.assertEqual(report["executions"], [])
+            self.assertEqual(model.turns, [])
+
+
+def create_seurat_fixture(data, kernel, size=10):
+    r = Path(KernelSpecManager().get_kernel_spec(kernel).argv[0])
+    subprocess.run([str(r.with_name("Rscript")), "--vanilla", "-e", """
+        n <- as.integer(commandArgs(TRUE)[2L])
+        cells <- paste0("private-cell-", seq_len(n))
+        counts <- matrix(1L, 2L, n, dimnames = list(c("feature1", "feature2"), cells))
+        obj <- SeuratObject::CreateSeuratObject(counts)
+        obj$arm <- factor(rep_len(c(rep("private-ref", 4), rep("private-tgt", 4), NA, " "), n),
+                          levels = c("private-ref", "private-tgt", " ", "unused-level"))
+        obj$sample <- rep_len(c("u1", "u1", "u2", "u3", "u1", "u4", "u4", NA, "u5", "u5"), n)
+        obj$sample <- ifelse(is.na(obj$sample), NA, paste0("private-unit-", obj$sample))
+        obj$run_batch <- rep_len(c("b1", "b1", "b2", NA, "b2", "b3", "b3", "b3", "b1", NA), n)
+        obj$annotation <- rep_len(c("private-type-T", "private-type-T", "private-type-M", NA,
+                                    "private-type-M", "private-type-T", "private-type-T",
+                                    "private-type-M", NA, "private-type-T"), n)
+        obj$score <- rep_len(c(4.25, NA_real_, NaN, 7.5), n)
+        obj$unique_label <- paste0("private-label-", seq_len(n))
+        saveRDS(obj, commandArgs(TRUE)[1L])
+    """, str(data), str(size)], check=True, capture_output=True, text=True, timeout=30)
+
+
+@unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")
+class ReviewedLifecycleIntegration(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.root = Path(tmp.name)
+        self.data = self.root / "study.rds"
+        self.run = self.root / "run"
+        self.kernel = os.environ["BDA_TEST_R_KERNEL"]
+        create_seurat_fixture(self.data, self.kernel)
+        self.original = digest(self.data)
+
+    def test_r_load_error_finalizes_before_contacting_the_model(self):
+        invalid = self.root / "invalid.rds"
+        invalid.write_text("not an RDS")
+        model = Actions([])
+        report = run_study(invalid, self.run, "Check initialization", {}, model,
+                           kernel=self.kernel, mode="reviewed")
+        self.assertEqual(model.turns, [])
+        self.assertEqual(report["status"], "FAILED")
+        self.assertIn("CellExecutionError", report["reason"])
+        notebook = nbformat.read(self.run / "research.ipynb", as_version=4)
+        nbformat.validate(notebook)
+        cells = [cell for cell in notebook.cells if cell.cell_type == "code"]
+        self.assertEqual([cell.metadata.status for cell in cells], ["completed", "code_error"])
+        self.assertEqual(cells[-1].outputs[-1].output_type, "error")
+        self.assertEqual(notebook.metadata.status, "FAILED")
+
+    def test_offline_sdk_first_action_and_notebook_replay_in_a_new_directory(self):
+        design = dict(unit_field="sample", group_field="arm", reference="private-ref",
+                      target="private-tgt", paired=True,
+                      sampling=dict(days=[0, 14], records=[dict(id="private-unit-z", tissue="lung")]))
+        requests = []
+        codes = [
+            'baseline <- ncol(obj); stopifnot(design$sampling$days[[2]] == 14, '
+            'design$sampling$records[[1]]$id == "private-unit-z")',
+            'cat("cell count change:", ncol(obj) - baseline); plot(1:3)',
+        ]
+        steps = iter([
+            action("execute_r", purpose="Get the object size", code=codes[0], files=[]),
+            action("execute_r", purpose="Recheck the object size", code=codes[1], files=[]),
+            lambda ctx: ("propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+                                               interpretation="The cell count stayed stable.",
+                                               limitations="Synthetic fixture.", evidence=list(ctx["evidence"]))),
+            accept,
+        ])
+
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            if len(requests) == 1:
+                pending = nbformat.read(self.run / "research.ipynb", as_version=4)
+                code = [cell for cell in pending.cells if cell.cell_type == "code"]
+                self.assertEqual([cell.metadata.origin for cell in code], ["initialization", "initialization"])
+                self.assertTrue(all(cell.metadata.status == "completed" for cell in code))
+            context = json.loads(payload["messages"][0]["content"])
+            name, arguments = next(steps)(context)
+            return httpx.Response(200, json=dict(
+                id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
+                content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=arguments)],
+                usage=dict(input_tokens=12, output_tokens=7)))
+
+        model = object.__new__(ConfiguredModel)
+        model.name = "fixture"
+        model.client = Anthropic(api_key="fixture", base_url="http://fixture.invalid",
+                                 http_client=httpx.Client(transport=httpx.MockTransport(respond)), max_retries=0)
+        self.addCleanup(model.client.close)
+        with patch("biodiscovery.agent.approve_cell", return_value=True) as approve:
+            config = self.root / "research.json"
+            write_json(config, dict(goal="Check object stability", background="Synthetic cells",
+                                    constraints="Use aggregate values", design=design))
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
+                exit_code = main([str(self.data), str(self.run), "--research", str(config), "--kernel", self.kernel,
+                                  "--mode", "reviewed", "--use-configured-model"])
+        self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
+        self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
+        first = requests[0]
+        first_context = json.loads(first["messages"][0]["content"])
+        self.assertNotIn("initial_observation", first_context)
+        self.assertNotIn("private-", json.dumps(first_context))
+        self.assertEqual(first_context["goal"], "Check object stability")
+        self.assertEqual(first_context["background"], "Synthetic cells")
+        self.assertEqual(first_context["constraints"], "Use aggregate values")
+        self.assertEqual(first_context["questions"], {})
+        self.assertEqual(first_context["guides"], {})
+        self.assertEqual(first_context["runtime"]["mode"], "reviewed")
+        self.assertIn("obj", first_context["r_session"])
+        self.assertIn("design", first_context["r_session"])
+        self.assertIn("execute_r", [tool["name"] for tool in first["tools"]])
+        self.assertEqual(json.loads((self.run / "design.json").read_text()), design)
+        self.assertEqual(digest(self.data), self.original)
+
+        path = self.run / "research.ipynb"
+        original_notebook = digest(path)
+        notebook = nbformat.read(path, as_version=4)
+        nbformat.validate(notebook)
+        cells = [cell for cell in notebook.cells if cell.cell_type == "code"]
+        self.assertEqual([cell.metadata.origin for cell in cells], ["initialization"] * 2 + ["model"] * 2)
+        self.assertEqual([cell.source for cell in cells[2:]], codes)
+        self.assertEqual([cell.metadata.execution_number for cell in cells], [1, 2, 3, 4])
+        for prior, cell in zip(cells, cells[1:]):
+            self.assertEqual(cell.metadata.previous_execution_id, prior.metadata.execution_id)
+        for cell in cells:
+            script = self.run / cell.metadata.script
+            self.assertEqual(script.read_text(), cell.source)
+            self.assertEqual(digest(script), cell.metadata.script_sha256)
+        self.assertEqual(notebook.metadata.status, "COMPLETED")
+        self.assertIn("The cell count stayed stable", notebook.cells[-1].source)
+        self.assertTrue(any(c.metadata.get("kind") == "model_proposal" for c in notebook.cells))
+        report = json.loads((self.run / "report.json").read_text())
+        key, = report["evidence"]
+        self.assertEqual(cells[-1].metadata.evidence_id, key)
+        rec = report["evidence"][key]
+        self.assertEqual(rec["execution_id"], cells[-1].metadata.execution_id)
+        self.assertEqual(rec["cell_id"], cells[-1].id)
+        self.assertEqual(rec["files"][0]["execution_id"], rec["execution_id"])
+        self.assertEqual(requests[2]["messages"][-1]["content"][0]["content"][1]["type"], "image")
+
+        replay = self.root / "replay"
+        replay.mkdir()
+        replay_input = replay / "same-input.rds"
+        replay_input.write_bytes(self.data.read_bytes())
+        self.assertEqual(digest(replay_input), self.original)
+        replay_book = nbformat.read(path, as_version=4)
+        env = dict(PATH="/usr/bin:/bin", HOME=str(replay), LANG="C.UTF-8",
+                   BDA_DATASET=str(replay_input), BDA_DESIGN=str(self.run / "design.json"))
+        NotebookClient(replay_book, kernel_name=self.kernel, timeout=30).execute(cwd=str(replay), env=env)
+        nbformat.write(replay_book, replay / "replay.ipynb")
+        replay_cell = next(cell for cell in replay_book.cells if cell.id == cells[-1].id)
+        self.assertIn("cell count change: 0", replay_cell.outputs[0]["text"])
+        self.assertTrue(any("image/png" in out.get("data", {}) for out in replay_cell.outputs))
+        self.assertEqual(digest(path), original_notebook)
+
+    def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
+        def execute(code):
+            return action("execute_r", purpose="Exercise the session", code=code, files=[])
+
+        model = Actions([
+            execute('baseline <- ncol(obj); stop("fixture failure")'),
+            execute('cat(baseline - ncol(obj))'),
+            execute('Sys.sleep(8)'),
+        ])
+        process = {}
+        start = RRuntime._start
+
+        def track(runtime, *args):
+            start(runtime, *args)
+            process.update(pid=runtime.client.km.provisioner.pid, exchange=runtime.exchange)
+
+        with patch.object(RRuntime, "_start", track):
+            report = run_study(self.data, self.run, "Check failures", {}, model, kernel=self.kernel,
+                               mode="reviewed", limits=Limits(timeout=3), approve=lambda *args: True)
+        self.assertEqual(report["status"], "FAILED")
+        self.assertIn("timed_out", report["reason"])
+        self.assertFalse(Path(f"/proc/{process['pid']}").exists())
+        self.assertFalse(process["exchange"].exists())
+        notebook = nbformat.read(self.run / "research.ipynb", as_version=4)
+        nbformat.validate(notebook)
+        errors, repair, timeout = [cell for cell in notebook.cells if cell.metadata.get("origin") == "model"]
+        self.assertEqual(errors.metadata.status, "code_error")
+        self.assertIn("fixture failure", errors.outputs[-1].evalue)
+        self.assertIn("partial assignments", model.turns[1][2]["result"]["content"])
+        self.assertEqual(repair.outputs[0].text, "0")
+        self.assertEqual(timeout.metadata.status, "timed_out")
+        self.assertEqual(timeout.metadata.execution_id, report["executions"][-1]["execution_id"])
+        self.assertEqual(len(report["evidence"]), 1)
 
 
 @unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")
@@ -103,51 +348,17 @@ class InitialObservationIntegration(unittest.TestCase):
         root = Path(tmp.name)
         data, run = root / "study.rds", root / "run"
         kernel = os.environ["BDA_TEST_R_KERNEL"]
-        r = Path(KernelSpecManager().get_kernel_spec(kernel).argv[0])
-        subprocess.run([str(r.with_name("Rscript")), "--vanilla", "-e", """
-            n <- as.integer(commandArgs(TRUE)[2L])
-            cells <- paste0("private-cell-", seq_len(n))
-            counts <- matrix(1L, 2L, n, dimnames = list(c("feature1", "feature2"), cells))
-            obj <- SeuratObject::CreateSeuratObject(counts)
-            obj$arm <- factor(rep_len(c(rep("private-ref", 4), rep("private-tgt", 4), NA, " "), n),
-                              levels = c("private-ref", "private-tgt", " ", "unused-level"))
-            obj$sample <- rep_len(c("u1", "u1", "u2", "u3", "u1", "u4", "u4", NA, "u5", "u5"), n)
-            obj$sample <- ifelse(is.na(obj$sample), NA, paste0("private-unit-", obj$sample))
-            obj$run_batch <- rep_len(c("b1", "b1", "b2", NA, "b2", "b3", "b3", "b3", "b1", NA), n)
-            obj$annotation <- rep_len(c("private-type-T", "private-type-T", "private-type-M", NA,
-                                        "private-type-M", "private-type-T", "private-type-T",
-                                        "private-type-M", NA, "private-type-T"), n)
-            obj$score <- rep_len(c(4.25, NA_real_, NaN, 7.5), n)
-            obj$unique_label <- paste0("private-label-", seq_len(n))
-            saveRDS(obj, commandArgs(TRUE)[1L])
-        """, str(data), str(size)], check=True, capture_output=True, text=True, timeout=30)
-        contexts = []
-        actions = iter((question, incomplete, accept))
+        create_seurat_fixture(data, kernel, size)
+        run.mkdir()
+        for folder in ("executions", "artifacts"):
+            (run / folder).mkdir()
+        write_json(run / "workflow.json", dict(dataset=str(data), sha256=digest(data), format="rds", design=design))
+        with ExitStack() as stack:
+            runtime = RRuntime(run, kernel, mode="reviewed")
+            stack.callback(runtime.close)
+            return runtime.observe_study()
 
-        def respond(request):
-            payload = json.loads(request.content)
-            context = json.loads(payload["messages"][0]["content"])
-            contexts.append(context)
-            name, arguments = next(actions)(context)
-            return httpx.Response(200, json=dict(
-                id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
-                content=[dict(type="tool_use", id=f"tool{len(contexts)}", name=name, input=arguments)],
-                usage=dict(input_tokens=12, output_tokens=7)))
-
-        model = object.__new__(ConfiguredModel)
-        model.name = "fixture"
-        model.client = Anthropic(api_key="fixture", base_url="http://fixture.invalid",
-                                 http_client=httpx.Client(transport=httpx.MockTransport(respond)), max_retries=0)
-        self.addCleanup(model.client.close)
-        report = run_study(data, run, "Describe the study design", design, model, kernel=kernel, mode="reviewed")
-        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
-        first_context = contexts[0]
-        self.assertNotIn("private-", json.dumps(first_context))
-        observation = first_context["initial_observation"]
-        self.assertEqual(observation, json.loads((run / "initial-observation.json").read_text()))
-        return observation
-
-    def test_first_request_includes_metadata_design_and_declared_composition(self):
+    def test_optional_overview_includes_metadata_design_and_declared_composition(self):
         observed = self.observe(dict(group_field="arm", unit_field="sample", batch_field="run_batch",
                                      reference="private-ref", target="private-tgt", independent_units=False,
                                      paired=True, cell_type_field="annotation"))
@@ -208,7 +419,8 @@ class InitialObservationIntegration(unittest.TestCase):
         self.assertEqual(composition["omitted_cells"], 8)
 
 
-@unittest.skipUnless(os.getenv("BDA_TEST_SEURAT_RDS"), "select a local Seurat object for the isolated CLI test")
+@unittest.skipUnless(os.getenv("BDA_TEST_ISOLATED") and os.getenv("BDA_TEST_R_KERNEL"),
+                     "enable the isolated test with a local Seurat kernelspec and working isolation backend")
 class IsolatedCliTest(unittest.TestCase):
     def test_repair_transcript_and_nonstandard_result_reach_critic(self):
         def cell(source):
@@ -218,7 +430,11 @@ class IsolatedCliTest(unittest.TestCase):
             return request
 
         model = Actions([
-            lambda ctx: ("execute_r", dict(purpose="Inspect the loaded binding", code='before <- ncol(obj); stop("repair this cell")', files=[])), question,
+            action("execute_r", purpose="Inspect the loaded binding", code=(
+                'stopifnot(file.access(Sys.getenv("BDA_DATASET"), 2L) != 0L, '
+                'file.access(Sys.getenv("BDA_DESIGN"), 2L) != 0L); '
+                'before <- ncol(obj); stop("repair this cell")'), files=[]),
+            question,
             cell('cat(strrep("a",6100)); cat("after-repair", before - ncol(obj)); plot(1:3)'),
             lambda ctx: ("read_execution_output", dict(execution_id=next(iter(ctx["evidence"].values()))["execution_id"],
                                                         offset=6000)),
@@ -230,18 +446,17 @@ class IsolatedCliTest(unittest.TestCase):
             accept])
         with tempfile.TemporaryDirectory() as td:
             run = Path(td)/"run"
+            data = Path(td) / "study.rds"
+            create_seurat_fixture(data, os.environ["BDA_TEST_R_KERNEL"])
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
-                main([os.environ["BDA_TEST_SEURAT_RDS"], str(run), "--research-goal", "Check object stability",
+                main([str(data), str(run), "--research-goal", "Check object stability",
                       "--kernel", os.environ["BDA_TEST_R_KERNEL"], "--memory-mb", "3584", "--use-configured-model"])
             report = json.loads((run/"report.json").read_text())
             self.assertEqual(report["status"], "COMPLETED", report["reason"])
             self.assertTrue(model.turns[1][2]["result"]["is_error"])
             self.assertIn("repair this cell", model.turns[1][2]["result"]["content"])
-            observed = json.loads((run/"initial-observation.json").read_text())
-            self.assertEqual(observed, model.turns[0][0]["initial_observation"])
-            self.assertEqual(observed["object_name"], "obj")
-            self.assertGreater(observed["dimensions"]["cells"], 0)
-            self.assertTrue(observed["assays"][0]["layers"])
+            self.assertNotIn("initial_observation", model.turns[0][0])
+            self.assertIn("obj", model.turns[0][0]["r_session"])
             self.assertEqual(model.turns[3][2]["result"]["content"][1]["type"], "image")
             self.assertIn("after-repair 0", json.loads(model.turns[4][2]["result"]["content"])["text"])
             self.assertIn('"output_type"', json.loads(model.turns[5][2]["result"]["content"])["text"])

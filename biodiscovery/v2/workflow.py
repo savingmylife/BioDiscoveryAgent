@@ -9,16 +9,14 @@ from typing import TypedDict
 
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
-from nbclient.exceptions import CellTimeoutError, DeadKernelError
 
 from .model import EXECUTE, FINISH, LITERATURE, OBSERVE, PLAN, READ, REVIEW, SKILL, SKILL_RESOURCE, OUTPUT, ConfiguredModel, ModelProtocolError, append_trace
 from ..literature import search_literature
 from .artifacts import view_file
-from .runtime import ApprovalRequired, digest, write_json
+from .runtime import ApprovalRequired, digest, execution_status, write_json
 
 
 class State(TypedDict, total=False):
-    initial_observation: dict
     stage: str
     calls: int
     usage: list
@@ -101,13 +99,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                        remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
                        guides=state["loaded"],
                        questions={k: memory.read_memory(k)["content"] for k in state["questions"]},
-                       evidence=public_facts(state), proposal=state.get("proposal"), review=state.get("review"))
-        if state.get("initial_observation"):
-            context["initial_observation"] = state["initial_observation"]
+                       evidence=public_facts(state), proposal=state.get("proposal"), review=state.get("review"),
+                       runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
+        if runtime.mode != "trusted":
             context["r_session"] = {
                 "obj": "The study's Seurat object is already loaded as the R variable obj. Analyze it directly.",
-                "design": "The R list design holds the user's actual role-to-column mappings and contrast labels.",
-                "instructions": ("Use obj and design directly in this same live R session. Start from the Initial Observation. "
+                "design": "The R list design holds the user's complete declared experimental design, including any role-to-column mappings.",
+                "instructions": ("Use obj and design directly in this same live R session. Choose what to inspect. "
                                  "Do not locate the source file, reload the RDS, start another R process, or recursively "
                                  "scan the root or system directories looking for data. Standalone Skill examples "
                                  "do not change these bindings. For exploration you can call execute_r immediately "
@@ -119,7 +117,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         recent = state.get("history", [])[-2:]
         if len(recent) == 2 and all(item.get("no_progress") or item["error"] for item in recent):
             context["feedback"] = ("Two consecutive actions returned errors or no new observable result. "
-                                   "Recheck the existing objects, Initial Observation and previous outputs. "
+                                   "Recheck the existing objects and previous outputs. "
                                    "Change the request before repeating work.")
         def audit(kind, payload):
             append_trace(root / "model_turns.jsonl", dict(turn=state["calls"] + 1, kind=kind, payload=payload))
@@ -176,6 +174,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 else:
                     key = memory.save_memory("hypothesis", body, [], ["question"])
                     update["questions"] = [*state["questions"], key]
+                runtime.notebook.note(
+                    f"**Model research question**  {body['question']}\n\n{body['status']} · {body['reason']}",
+                    kind="model_question", question_id=key,
+                )
                 result = dict(question_id=key)
             elif name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=8000)
@@ -250,38 +252,50 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                          and re.search(r"recursive\s*=\s*(?:T|TRUE)\b", code))
                     if recursive_listing and re.search(r"""['"]/(?:home|root|tmp|usr|opt|mnt|srv)?/?['"]""", code):
                         raise ValueError("Recursive system-directory discovery is unnecessary. Use obj and design "
-                                         "in the current kernel and inspect the Initial Observation.")
+                                         "in the current kernel to inspect the data.")
                 op = memory.save_memory("analysis", dict(operation=name, request=args),
                                         question_refs, ["execution_started"])
                 try:
                     if name == "execute_r":
-                        record = runtime.execute(args["code"], args["purpose"], args["files"])
+                        record = runtime.execute(args["code"], args["purpose"], args["files"],
+                                                 execution_id=op, question_id=key)
                     else:
-                        record = runtime.observe(name, args["purpose"])
+                        record = runtime.observe(name, args["purpose"], execution_id=op, question_id=key)
                 except ApprovalRequired as exc:
                     memory.update_memory(op, dict(status="needs_approval"), str(exc))
+                    runtime.notebook.note(f"**Execution requires approval**\n\n{args['purpose']}\n\n{exc}",
+                                          kind="execution_refused", execution_id=op, status="needs_approval")
                     return dict(status="HUMAN_REQUIRED", reason=str(exc),
                                 last=log_reply(call, dict(execution_id=op, reason=str(exc)), True))
-                except Exception as error:
-                    fault = ("timed_out" if isinstance(error, CellTimeoutError) else
-                             "kernel_died" if isinstance(error, DeadKernelError) else "failed")
-                    memory.update_memory(op, dict(status=fault), type(error).__name__)
-                    reason = f"R execution {fault} ({type(error).__name__}). Inspect the execution record before any new run."
-                    return dict(status="FAILED", reason=reason,
+                except (Exception, KeyboardInterrupt) as error:
+                    fault = execution_status(error)
+                    cell = runtime.notebook.executions.get(op)
+                    content = dict(operation=name, request=args, execution_id=op)
+                    if cell is not None:
+                        content.update(**cell.metadata, cell_id=cell.id)
+                    memory.update_memory(op, dict(status=fault, content=content), type(error).__name__)
+                    detail = f" {str(error)[:400]}" if isinstance(error, ValueError) else ""
+                    reason = f"R execution {fault} ({type(error).__name__}).{detail}"
+                    return dict(status="HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED", reason=reason,
                                 last=log_reply(call, dict(execution_id=op, reason=reason), True))
-                record["execution_id"] = op
                 if record["facts"].get("error") is not None:
-                    memory.update_memory(op, dict(status="code_error", content=record), "R returned an ordinary error")
+                    memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
+                                         "R returned an ordinary error")
                     result = dict(execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
                     is_error = True
+                elif name == "execute_r" and not record["visible_output"]:
+                    memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)),
+                                         "No visible output")
+                    result = dict(execution_id=op, facts=record["facts"],
+                                  note="No visible output. Variables may have changed; inspect a compact summary in this session.")
+                    no_progress = True
                 else:
                     eid = memory.save_memory("evidence", record, [op, *question_refs], ["verified"])
                     memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)), "Recorded output " + eid)
+                    runtime.notebook.executions[op].metadata["evidence_id"] = eid
+                    runtime.notebook.save()
                     update["evidence"] = [*state["evidence"], eid]
                     result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
-                    if name == "execute_r" and not record.get("files") and not record["facts"]["output"].strip():
-                        no_progress = True
-                        result["note"] = "No visible output. Variables may have changed; inspect a compact summary in this session."
                     image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
                                   and a["bytes"] <= 768 * 1024), None)
                     if image:
@@ -296,10 +310,17 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     raise ValueError("Completion requires a reviewed, evidence-backed result")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
+                runtime.notebook.note(
+                    f"**Model interpretation submitted for review**\n\n{args['interpretation']}\n\n"
+                    f"**Limitations**  {args['limitations']}\n\nEvidence  {', '.join(refs) if refs else 'none cited'}",
+                    kind="model_proposal", evidence=refs,
+                )
                 update.update(proposal=args, stage="critic")
                 result = "Submitted for final scientific review"
             else:
                 memory.save_memory("critique", args, state["proposal"]["evidence"], ["scientific_review"])
+                runtime.notebook.note(f"**Model review · {args['decision']}**\n\n{args['reason']}",
+                                      kind="model_review", evidence=state["proposal"]["evidence"])
                 update["review"] = args
                 if args["decision"] == "accept":
                     update.update(status=state["proposal"]["status"], reason=args["reason"])
