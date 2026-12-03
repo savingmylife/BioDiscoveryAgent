@@ -1,33 +1,61 @@
 ---
 name: metadata-query
-description: Filter and summarize Seurat cell metadata using arbitrary columns. Use to inspect sample representation, cell composition, cross-tabulations and numeric metadata.
-compatibility: R 4.4 or later, SeuratObject 5, Matrix and jsonlite; trusted local RDS files.
+description: Filter and summarize Seurat cell metadata in the current R session. Use to inspect sample representation, cell composition, cross-tabulations or numeric metadata for a selected set of cells.
 ---
 
-# metadata-query
+# Metadata query
 
-## Execution
+Use `execute_r` with the loaded `obj` and `design` in the current persistent R session. Read metadata with `obj[[]]` and preserve the original bindings. Choose filters, grouping and summary methods to suit the research question. Resolve design roles through the user's declarations, such as `design$unit_field` and `design$group_field`, and verify each chosen field against the actual metadata. Report unresolved mappings when they affect the result.
 
-Run from the skill directory with a fresh output directory:
+## Select cells and summarize
 
-```sh
-Rscript scripts/query_metadata.R input.rds output_dir query.json
+Use AND across filter columns and OR within each column. Exclude missing filter values and document the resulting selection. Use an empty filter list for all cells and an empty grouping vector for a pooled summary. Resolve missing grouping values explicitly and report any exclusions.
+
+The example uses the declared group field. Supply other verified fields and filter values when the question calls for them. Group labels and output should be nonidentifying. Keep summaries keyed by individual donors or cells inside R.
+
+```r
+local({
+  md <- obj[[]]
+  filters <- list()
+  group_fields <- design$group_field
+  if (is.null(group_fields)) stop("Group field is unresolved")
+  stopifnot(all(c(names(filters), group_fields) %in% names(md)))
+
+  keep <- rep(TRUE, nrow(md))
+  for (field in names(filters)) {
+    values <- filters[[field]]
+    stopifnot(length(values) > 0L, !anyNA(values))
+    x <- md[[field]]
+    keep <- keep & !is.na(x) & x %in% values
+  }
+
+  selected <- md[keep, group_fields, drop = FALSE]
+  if (!nrow(selected)) stop("No cells match the filters")
+  if (anyNA(selected)) stop("Resolve missing grouping values explicitly")
+
+  if (length(group_fields)) {
+    groups <- lapply(selected, function(x) match(x, unique(x)))
+    keys <- do.call(paste, c(unname(groups), sep = "|"))
+    counts <- as.data.frame(table(keys))
+    names(counts) <- c("key", "n_cells")
+    labels <- selected[match(as.character(counts$key), keys), , drop = FALSE]
+    summary <- cbind(labels, n_cells = counts$n_cells)
+  } else {
+    summary <- data.frame(n_cells = nrow(selected))
+  }
+  summary$fraction <- summary$n_cells / nrow(selected)
+  rownames(summary) <- NULL
+  print(utils::head(summary, 20L))
+})
 ```
 
-Create the query from actual dataset identifiers and the human-provided research direction. Example only:
+## Interpret results
 
-```json
-{"filters":{"condition":["case","control"]},"group_by":["sample","cell_type"],"numeric_columns":["nCount_RNA"]}
-```
+- Counts and fractions use selected cells as the denominator. For within-sample proportions, divide by the selected cell count within each sample. Tabulate observed combinations and treat unreported combinations as unassessed unless dataset coverage supports a zero.
+- For numeric fields, verify type, report total and finite observations and missing or non-finite counts, and summarize only finite values. Report unavailable statistics for groups with no finite values.
+- Treat the summaries as descriptive. Cells are not independent biological replicates. Differential abundance tests and independent verification require separate evidence and methods.
+- Inspect the current execution status, warnings, summaries and relevant artifact rows before interpreting results. Report empty selections or failed summaries explicitly and verify provenance before reusing a saved artifact.
 
-Filters are AND across columns and OR within a column; omit filters to select all cells. Missing filter values are excluded. Omit group_by for a pooled summary. Missing grouping values require explicit resolution. Never modify the source object.
+## Optional resources
 
-## Interpretation
-
-Group counts and fractions use selected cells as denominator. For within-sample proportions, divide each count by the sum for that sample or query each sample separately. Absent combinations are not emitted; do not infer structural zeros. Numeric summaries exclude nonfinite values and report missingness. Output group_summary.tsv and optional numeric_summary.tsv. No differential abundance tests.
-
-Read result.json and relevant TSV rows before reasoning. Do not treat descriptive summaries as independent biological evidence or prescribe a fixed next analysis.
-
-## Failure handling
-
-Inspect status and error in result.json. A nonzero exit indicates failure; dependency or output-directory errors may occur before JSON is written. Never reuse stale output. See [output contract](references/output-schema.md).
+Use `read_skill_resource` to consult [query_metadata.R](scripts/query_metadata.R) for reusable selection and aggregation logic. Its standalone outputs and failure statuses are described in the [output contract](references/output-schema.md).
