@@ -1,19 +1,25 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
 import json
+from pathlib import Path
+from uuid import uuid4
+from urllib.error import URLError
 from typing import TypedDict
 
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 from nbclient.exceptions import CellTimeoutError, DeadKernelError
 
-from .model import FINISH, OBSERVE, PLAN, REVIEW, SKILL
-from .runtime import digest
+from .model import EXECUTE, FINISH, LITERATURE, OBSERVE, PLAN, READ, REVIEW, SKILL
+from ..literature import search_literature
+from .artifacts import view_file
+from .runtime import ApprovalRequired, digest, write_json
 
 
 class State(TypedDict, total=False):
     stage: str
     calls: int
     usage: list
+    history: list
     last: dict
     call: dict
     proposal: dict
@@ -36,6 +42,7 @@ def verify(memory, root, key):
     data = record["content"]
     path = root / data["artifact"]
     sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
+    sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
     if (any(not (root / p).is_file() or digest(root / p) != h for p, h in sources.items())
             or json.loads(path.read_text()) != data["facts"]):
         raise IntegrityError("Registered computation or evidence has changed")
@@ -55,9 +62,19 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     }
     def public_facts(state):
         result = {}
+        cited = (state.get("proposal") or {}).get("evidence", [])
         for key in state["evidence"]:
-            record = verify(memory, root, key)
-            result[key] = {k: record[k] for k in ("scope", "operation", "facts")}
+            record = memory.read_memory(key)["content"]
+            facts = record["facts"]
+            brief = dict(operation=record["operation"], purpose=record["purpose"][:240],
+                         limitations=facts.get("limitations", []))
+            if record["operation"] in ("inspect_design", "compare_yield"):
+                brief["facts"] = facts
+            elif key in cited or key == state["evidence"][-1]:
+                brief["excerpt"] = json.dumps(facts, ensure_ascii=False)[:1500]
+            if record.get("files"):
+                brief["files"] = [f["name"] for f in record["files"]]
+            result[key] = brief
         return result
 
     def available(state):
@@ -67,13 +84,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             return [FINISH]
         if not state["questions"]:
             return [PLAN, SKILL, FINISH]
-        return [PLAN, SKILL, *OBSERVE, FINISH]
+        compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE, READ]
+        return [PLAN, SKILL, *compute, *([LITERATURE] if manifest.get("literature") else []), FINISH]
 
     def decide(state):
         tools = available(state)
-        context = dict(goal=manifest["goal"], design=public_design, phase=state["stage"],
+        context = dict(goal=manifest["goal"], background=manifest.get("background",""),
+                       constraints=manifest.get("constraints",""), history=state.get("history", [])[-10:], design=public_design, phase=state["stage"],
                        remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
-                       guides=state["loaded"],
+                       guides={k: skills.index[k] for k in state["loaded"]},
                        questions={k: memory.read_memory(k)["content"] for k in state["questions"]},
                        evidence=public_facts(state), proposal=state.get("proposal"), review=state.get("review"))
         try:
@@ -90,6 +109,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         schemas = {t["name"]: t["input_schema"] for t in available(dict(state, calls=state["calls"] - 1))}
         update = {}
         is_error = False
+        png = None
         try:
             if name not in schemas:
                 raise ValueError("Tool unavailable in this phase or budget")
@@ -107,26 +127,73 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 result = dict(question_id=key)
             elif name == "load_skill":
                 result = skills.load(args["name"])
-                update["loaded"] = {**state["loaded"], args["name"]: result}
-            elif name in runtime.operations:
+                update["loaded"] = {**state["loaded"], args["name"]: True}
+            elif name in ("search_literature", "read_artifact"):
+                if name == "search_literature":
+                    try:
+                        hits = search_literature(**args)
+                    except (URLError, TimeoutError, OSError) as exc:
+                        raise ValueError(f"Europe PMC lookup failed ({type(exc).__name__})") from exc
+                    result = {**hits, "records": [{**p, "abstract": (p["abstract"] or "")[:1000]}
+                                                  for p in hits["records"]]}
+                    source = Path(__file__).resolve().parents[1] / "literature.py"
+                    inputs = {}
+                    refs = []
+                else:
+                    if args["evidence_id"] not in state["evidence"]:
+                        raise ValueError("Unknown evidence ID")
+                    parent = verify(memory, root, args["evidence_id"])
+                    item = next((x for x in parent.get("files", []) if x["name"] == args["name"]), None)
+                    if not item:
+                        raise ValueError("Unknown registered file")
+                    result, png = view_file(root, item, args["offset"], args["limit"], args["columns"])
+                    source = Path(__file__).with_name("artifacts.py")
+                    inputs = {item["path"]: item["sha256"]}
+                    refs = [args["evidence_id"]]
+                location = "artifacts/" + uuid4().hex + ".json"
+                script = "executions/" + uuid4().hex + ".py"
+                (root / script).write_bytes(source.read_bytes())
+                write_json(root / location, result)
+                record = dict(operation=name, scope="retrieved bibliography" if name=="search_literature" else "artifact selection",
+                              purpose=args.get("query", args.get("name")), params=args, artifact=location,
+                              sha256=digest(root / location), script=script, script_sha256=digest(root / script),
+                              inputs=inputs, facts=result)
+                eid = memory.save_memory("evidence", record, refs, ["verified"])
+                update["evidence"] = [*state["evidence"], eid]
+                result = dict(evidence_id=eid, facts=result)
+            elif name in runtime.operations or name == "execute_r":
                 key = args["question_id"]
                 if key not in state["questions"] or memory.read_memory(key)["content"]["status"] != "investigating":
                     raise ValueError("An active research question is required")
-                # A journal entry precedes the side effect. This release never replays an interrupted run.
-                op = memory.save_memory("analysis", dict(operation=name, purpose=args["purpose"]),
+                op = memory.save_memory("analysis", dict(operation=name, request=args),
                                         [key], ["execution_started"])
                 try:
-                    record = runtime.observe(name, args["purpose"])
+                    if name == "execute_r":
+                        record = runtime.execute(args["code"], args["purpose"], args["files"])
+                    else:
+                        record = runtime.observe(name, args["purpose"])
+                except ApprovalRequired as exc:
+                    memory.update_memory(op, dict(status="needs_approval"), str(exc))
+                    return dict(status="HUMAN_REQUIRED", reason=str(exc))
                 except Exception as error:
                     fault = ("timed_out" if isinstance(error, CellTimeoutError) else
                              "kernel_died" if isinstance(error, DeadKernelError) else "failed")
                     memory.update_memory(op, dict(status=fault), type(error).__name__)
                     return dict(status="FAILED", reason=f"R execution {fault} ({type(error).__name__}). "
                                 "Inspect the execution record before any new run.")
-                eid = memory.save_memory("evidence", record, [op, key], ["verified"])
-                memory.update_memory(op, dict(status="completed"), "Recorded output " + eid)
-                update["evidence"] = [*state["evidence"], eid]
-                result = dict(evidence_id=eid, facts=verify(memory, root, eid)["facts"])
+                if record["facts"].get("error") is not None:
+                    memory.update_memory(op, dict(status="code_error", content=record), "R returned an ordinary error")
+                    result = dict(execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
+                    is_error = True
+                else:
+                    eid = memory.save_memory("evidence", record, [op, key], ["verified"])
+                    memory.update_memory(op, dict(status="completed"), "Recorded output " + eid)
+                    update["evidence"] = [*state["evidence"], eid]
+                    result = dict(evidence_id=eid, facts=verify(memory, root, eid)["facts"])
+                    image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
+                                  and a["bytes"] <= 768 * 1024), None)
+                    if image:
+                        _, png = view_file(root, image, 0, 1, [])
             elif name == "propose_finish":
                 refs = args["evidence"]
                 if set(refs) - set(state["evidence"]):
@@ -158,6 +225,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             update.update(status="BUDGET_EXHAUSTED", reason="No approved final proposal within the call budget")
         update["last"] = dict(call=call, result=dict(type="tool_result", tool_use_id=call["id"],
                               is_error=is_error, content=json.dumps(result, ensure_ascii=False)))
+        if png:
+            update["last"]["result"]["content"] = [
+                dict(type="text", text=update["last"]["result"]["content"]),
+                dict(type="image", source=dict(type="base64", media_type="image/png", data=png))]
+        entry = dict(action=name, purpose=args.get("purpose", args.get("reason", args.get("query", "")))[:240],
+                     evidence=update.get("evidence", [None])[-1], error=is_error)
+        if is_error:
+            entry["message"] = str(result)[:400]
+        update["history"] = [*state.get("history", []), entry][-12:]
         with (root / "tool_calls.jsonl").open("a") as stream:
             stream.write(json.dumps(update["last"], ensure_ascii=False) + "\n")
         return update

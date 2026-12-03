@@ -1,0 +1,6 @@
+{
+  "background": "COVID-19 患者与健康对照的单细胞转录组数据。",
+  "goal": "探索 COVID-19 相关的免疫细胞功能状态改变及潜在分子调控机制，寻找具有进一步研究价值的生物学发现。",
+  "constraints": "从实际数据和设计自主选择问题、特征和方法。区分患者样本中的关联、替代解释和待验证机制。仅输出去标识化组级统计；不披露单个供者或细胞记录。",
+  "design": {"unit_field":"donor_id","group_field":"disease","reference":"normal","target":"COVID-19"}
+}

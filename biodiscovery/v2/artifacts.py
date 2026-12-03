@@ -1,0 +1,85 @@
+"""Controller-owned snapshots and bounded, read-only views of arbitrary result files."""
+import base64
+import csv
+import hashlib
+import json
+import os
+from pathlib import Path
+import stat
+from uuid import uuid4
+
+
+def archive_file(directory, name, root, max_bytes):
+    if not name or name in (".", "..") or Path(name).name != name:
+        raise ValueError("Expected a filename in the kernel working directory")
+    # O_NOFOLLOW and fstat apply to the same open descriptor. Never follow kernel-owned links.
+    fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    path = root / "artifacts" / uuid4().hex
+    h = hashlib.sha256()
+    size = 0
+    try:
+        with os.fdopen(fd, "rb") as src:
+            st = os.fstat(src.fileno())
+            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+                raise ValueError("Artifact exceeds the file budget or is not a regular file")
+            with path.open("xb") as dest:
+                while block := src.read(1 << 20):
+                    size += len(block)
+                    if size > max_bytes:
+                        raise ValueError("Artifact exceeded the file budget")
+                    dest.write(block)
+                    h.update(block)
+    except BaseException:
+        path.unlink(missing_ok=True)
+        raise
+    return dict(name=name, path=str(path.relative_to(root)), sha256=h.hexdigest(), bytes=size)
+
+
+def view_file(root, item, offset, limit, columns):
+    path = root / item["path"]
+    ext = Path(item["name"]).suffix.lower()
+    if ext == ".png":
+        if item["bytes"] > 768 * 1024:
+            raise ValueError("PNG exceeds display budget; render a smaller image")
+        blob = path.read_bytes()
+        if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+            raise ValueError("Invalid PNG")
+        return dict(name=item["name"], bytes=len(blob)), base64.b64encode(blob).decode()
+    if ext in (".csv", ".tsv"):
+        with path.open(newline="", encoding="utf-8-sig") as f:
+            reader = csv.DictReader(f, delimiter="\t" if ext == ".tsv" else ",")
+            fields = reader.fieldnames or []
+            selected = columns or fields
+            if set(selected) - set(fields):
+                raise ValueError("Unknown column")
+            rows = []
+            more = False
+            for index, row in enumerate(reader):
+                if index < offset:
+                    continue
+                if len(rows) == limit:
+                    more = True
+                    break
+                record = {k: row[k] for k in selected}
+                if len(json.dumps([*rows, record])) > 8000:
+                    if not rows:
+                        raise ValueError("Select fewer or smaller columns")
+                    more = True
+                    break
+                rows.append(record)
+        return dict(name=item["name"], columns=selected, offset=offset, rows=rows, more=more), None
+    if ext in (".txt", ".json", ".md", ".log"):
+        with path.open(encoding="utf-8") as f:
+            # Offset and limit address lines; the character budget also bounds a single long line.
+            for _ in range(offset):
+                if not f.readline(8001):
+                    break
+            chunks = []
+            for _ in range(limit):
+                line = f.readline(8000 - sum(map(len, chunks)))
+                if not line:
+                    break
+                chunks.append(line)
+            return dict(name=item["name"], offset=offset, text="".join(chunks), more=bool(f.read(1))), None
+    return dict(name=item["name"], bytes=item["bytes"], sha256=item["sha256"],
+                note="Binary artifact archived. Use R to extract a smaller representation."), None
