@@ -10,8 +10,8 @@ import numpy as np
 import pandas as pd
 from scipy.sparse import csr_matrix
 
-from cellvoyager.discovery_v1 import fingerprint, main, prepare_output
-from cellvoyager.memory import Memory
+from biodiscovery.discovery_v1 import fingerprint, main, prepare_output
+from biodiscovery.memory import Memory
 
 
 class OpenContextTest(unittest.TestCase):
@@ -47,13 +47,13 @@ class OpenContextTest(unittest.TestCase):
                     log.touch()
                     return {'observations':[]}
 
-                with patch('cellvoyager.v1_pipeline.Reviewer') as reviewer, patch.object(
+                with patch('biodiscovery.v1_pipeline.Reviewer') as reviewer, patch.object(
                     sys,'argv',['discovery',str(path),str(output)]
                 ):
                     reviewer.return_value.model = 'fixture'
                     reviewer.return_value.converse.side_effect = respond
                     self.assertEqual(main(),0)
-                    with patch('cellvoyager.differential_expression.run_skill') as resumed_skill:
+                    with patch('biodiscovery.differential_expression.run_skill') as resumed_skill:
                         self.assertEqual(main(),0)
                         resumed_skill.assert_not_called()
                 self.assertEqual(len(contexts),1)
@@ -87,7 +87,7 @@ class OpenContextTest(unittest.TestCase):
                     design = dict(group_field='group', cell_field='cell', donor_field='donor',
                                   case='a', control=control)
                     path.with_suffix('.design.json').write_text(json.dumps(design))
-                    with patch('cellvoyager.v1_pipeline.Reviewer') as reviewer, patch.object(
+                    with patch('biodiscovery.v1_pipeline.Reviewer') as reviewer, patch.object(
                         sys, 'argv', ['discovery', str(path), str(output)]
                     ):
                         with self.assertRaisesRegex(ValueError, reason):
@@ -151,8 +151,8 @@ class OpenContextTest(unittest.TestCase):
                             biology='Undetermined', data_support='Limited', study_value='Exploratory')
 
             with patch.object(sys, 'argv', ['discovery',str(path),str(out)]), patch(
-                'cellvoyager.v1_pipeline.Reviewer'
-            ) as reviewer, patch('cellvoyager.global_discovery.select_papers', return_value={'keys': []}):
+                'biodiscovery.v1_pipeline.Reviewer'
+            ) as reviewer, patch('biodiscovery.global_discovery.select_papers', return_value={'keys': []}):
                 reviewer.return_value.converse.side_effect = respond
                 self.assertEqual(main(skill), 0)
             skill.validate_design.assert_called_once_with(design)

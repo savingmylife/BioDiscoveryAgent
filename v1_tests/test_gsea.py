@@ -11,9 +11,9 @@ import pandas as pd
 from scipy.sparse import csr_matrix
 from scipy.stats import ttest_ind
 
-from cellvoyager import gsea
-from cellvoyager.discovery_v1 import fingerprint, main
-from cellvoyager.memory import Memory
+from biodiscovery import gsea
+from biodiscovery.discovery_v1 import fingerprint, main
+from biodiscovery.memory import Memory
 
 
 def fixture(path):
@@ -58,7 +58,7 @@ class GseaTest(unittest.TestCase):
                 self.assertEqual(fact['metrics']['nes']['unit'], 'dimensionless')
                 return dict(candidates=[])
 
-            with patch('cellvoyager.v1_pipeline.Reviewer') as reviewer, patch.object(
+            with patch('biodiscovery.v1_pipeline.Reviewer') as reviewer, patch.object(
                 sys, 'argv', ['gsea', str(path), str(output)]
             ):
                 reviewer.return_value.model = 'fixture'

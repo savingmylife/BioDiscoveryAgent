@@ -1,6 +1,6 @@
 # Donor-level differential expression
 
-The fixed Python entry point is cellvoyager.differential_expression.run_skill.
+The fixed Python entry point is biodiscovery.differential_expression.run_skill.
 Provide a local h5ad, existing output directory, observed cell-type, group and donor columns, and two distinct case and control labels. This implementation requires an unpaired design and a sparse raw count matrix. Inspect assay provenance before interpretation.
 
 Aggregate counts within donor and cell type. Retain libraries with at least 20 cells and positive size, and require three eligible donors in each group. Retain genes reaching one count per million in at least three eligible libraries. Test the difference in mean log2(CPM + 1) between cases and controls with a two-sided Welch test. Apply Benjamini–Hochberg to finite tests across all analyzed cell types and genes. The effect column reports the difference on this transformed scale.

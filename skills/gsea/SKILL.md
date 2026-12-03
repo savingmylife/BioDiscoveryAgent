@@ -2,14 +2,14 @@
 
 The GSEA Skill accepts the same H5AD and design JSON as the fixed DE Skill. Use human gene symbols and independent, unpaired case and control donors. The bundled resource is the complete 50-set MSigDB human Hallmark v2024.1.Hs collection. Its SHA-256 is checked before enrichment.
 
-For a full discovery run, the entry point is `python -m cellvoyager.gsea DATASET NEW_OUTPUT --design DESIGN.json`. It saves the upstream donor-level DE artifacts under `de/` and then passes pathway results to Evidence Discovery. The existing DE entry point retains its default behavior.
+For a full discovery run, the entry point is `python -m biodiscovery.gsea DATASET NEW_OUTPUT --design DESIGN.json`. It saves the upstream donor-level DE artifacts under `de/` and then passes pathway results to Evidence Discovery. The existing DE entry point retains its default behavior.
 
 For offline computation from an **existing complete DE table**, use the following Python calls. Supply the original full table, including nonsignificant genes, and a new output directory. This path uses local files only.
 
 ```python
 from pathlib import Path
-from cellvoyager import gsea
-from cellvoyager.discovery_v1 import fingerprint
+from biodiscovery import gsea
+from biodiscovery.discovery_v1 import fingerprint
 
 output = Path("outputs/hallmark-offline")
 output.mkdir(exist_ok=False)

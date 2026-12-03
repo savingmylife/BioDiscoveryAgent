@@ -6,11 +6,11 @@ from unittest.mock import patch
 
 import pandas as pd
 from jsonschema import ValidationError
-from cellvoyager import differential_expression as de
-from cellvoyager.global_discovery import validate_candidates
-from cellvoyager.research_tools import Results,Registry,register_memory
-from cellvoyager.memory import Memory
-from cellvoyager.v1_pipeline import execute
+from biodiscovery import differential_expression as de
+from biodiscovery.global_discovery import validate_candidates
+from biodiscovery.research_tools import Results,Registry,register_memory
+from biodiscovery.memory import Memory
+from biodiscovery.v1_pipeline import execute
 
 
 class GlobalResultsTest(unittest.TestCase):
@@ -89,7 +89,7 @@ class GlobalResultsTest(unittest.TestCase):
                                        'validation','falsification','query'), 'fixture')
             return dict(candidates=[dict(candidate, evidence_ids=[note['id']])])
 
-        with patch('cellvoyager.v1_pipeline.Reviewer') as reviewer:
+        with patch('biodiscovery.v1_pipeline.Reviewer') as reviewer:
             reviewer.return_value.converse.side_effect = respond
             execute(None, self.out, memory, dataset, None, de)
             fact, note, tools = contexts[0]
@@ -131,7 +131,7 @@ class GlobalResultsTest(unittest.TestCase):
             validate_candidates([dict(item,evidence_ids=['invalid'])],{'current'})
 
     def test_retry_after_irrelevant_results(self):
-        from cellvoyager.global_discovery import select_papers
+        from biodiscovery.global_discovery import select_papers
         attempts,papers=[],{}
         def select(instruction):
             attempts.append(instruction)
@@ -143,7 +143,7 @@ class GlobalResultsTest(unittest.TestCase):
         self.assertEqual(len(attempts),2)
 
     def test_collective_duplicate_review(self):
-        from cellvoyager.global_discovery import check_duplicates
+        from biodiscovery.global_discovery import check_duplicates
         items=[dict(question=q) for q in ['same?', 'Same', 'distinct wording']]
         self.assertEqual(check_duplicates(items,dict(duplicate_indices=[2]))['duplicate_indices'],[1,2])
         with self.assertRaises(ValueError):

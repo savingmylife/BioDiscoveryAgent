@@ -2,9 +2,9 @@
 import json
 import sys
 from pathlib import Path
-from cellvoyager.memory import Memory
-from cellvoyager.research_tools import Registry,register_memory
-from cellvoyager.v1_model import Reviewer
+from biodiscovery.memory import Memory
+from biodiscovery.research_tools import Registry,register_memory
+from biodiscovery.v1_model import Reviewer
 
 
 def main(mode):

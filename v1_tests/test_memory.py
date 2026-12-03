@@ -2,7 +2,7 @@ import tempfile
 import unittest
 from pathlib import Path
 
-from cellvoyager.memory import Memory
+from biodiscovery.memory import Memory
 
 
 class MemoryTest(unittest.TestCase):
