@@ -68,6 +68,8 @@ class RRuntime:
 
     def __init__(self, workspace, kernel, *, limits=None, mode="trusted", approve=None):
         self.limits = limits or Limits()
+        if mode not in {"trusted", "isolated", "reviewed"}:
+            raise ValueError("Invalid R execution mode")
         self.mode = mode
         self.approve = approve
         self.exchange = None
@@ -135,8 +137,12 @@ class RRuntime:
                 manager.transport, manager.ip, manager.cache_ports = "ipc", str(ipc / "k"), False
                 manager.connection_file = str(private / "connection.json")
                 self.scope = "bda-" + uuid4().hex + ".scope"
-                spec.argv = isolated_command(spec, limits, ipc, self.exchange, dataset, design_path,
-                                             manager.connection_file, self.scope)
+                try:
+                    spec.argv = isolated_command(spec, limits, ipc, self.exchange, dataset, design_path,
+                                                 manager.connection_file, self.scope)
+                except (OSError, ValueError, RuntimeError) as exc:
+                    raise ApprovalRequired("Isolated launch unavailable. Select a working isolation backend "
+                                           "or rerun with --mode reviewed for per-cell approval.") from exc
                 bus = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
                 env.update(bus)
                 self.stack.callback(self._stop_scope)
@@ -148,9 +154,15 @@ class RRuntime:
                      'design <- jsonlite::fromJSON(' + json.dumps(str(design_path)) + ')')
         else:
             spec.argv = limits.prlimit() + spec.argv
-        self.stack.enter_context(self.client.setup_kernel(cwd=str(cwd), env=env))
-        if self.scope:
-            self._watch_cpu()
+        try:
+            self.stack.enter_context(self.client.setup_kernel(cwd=str(cwd), env=env))
+            if self.scope:
+                self._watch_cpu()
+        except Exception as exc:
+            if self.mode == "isolated":
+                raise ApprovalRequired(f"Isolated kernel startup failed ({type(exc).__name__}). "
+                                       "Check the kernelspec and resource scope, or choose --mode reviewed.") from exc
+            raise
         self._cell('set.seed(1L)\nprint(sessionInfo())\nprint(.libPaths())\n'
                    'print(packageVersion("IRkernel"))\nprint(R.home("bin"))', "environment")
         if manifest["format"] == "h5ad":
@@ -161,6 +173,19 @@ class RRuntime:
                        "workflow.json": digest(self.root / "workflow.json")}
         if manifest["format"] == "h5ad":
             self.inputs["metadata.csv"] = digest(self.root / "metadata.csv")
+
+    def initialize_study(self):
+        """Load the input and obtain the observation from the very kernel used for later cells."""
+        self._start()
+        script = self._cell(Path(__file__).with_name("initial_observation.R").read_text(),
+                            "Initial Observation")
+        stdout = "".join(out.text for out in self.book.cells[-1].outputs
+                         if out.output_type == "stream" and out.name == "stdout")
+        observation = json.loads(stdout)
+        artifact = self.root / "initial-observation.json"
+        write_json(artifact, observation)
+        self.inputs.update({artifact.name: digest(artifact), str(script.relative_to(self.root)): digest(script)})
+        return observation
 
     def _stop_scope(self):
         subprocess.run(["/usr/bin/systemctl", "--user", "stop", self.scope], capture_output=True, timeout=15)
@@ -206,10 +231,12 @@ class RRuntime:
         parts, images = [], []
         for out in outputs:
             value = out.get("text") or out.get("data", {}).get("text/plain") or out.get("evalue")
+            if out.get("output_type") == "error" and out.get("traceback"):
+                value = "\n".join([out.get("evalue", ""), *out["traceback"]])
             if value:
                 parts.append(str(value))
             if "image/png" in out.get("data", {}):
-                blob = base64.b64decode(out.data["image/png"], validate=True)
+                blob = base64.b64decode("".join(out.data["image/png"].split()), validate=True)
                 name = f"plot-{uuid4().hex}.png"
                 path = self.root / "artifacts" / name
                 with path.open("xb") as dest:
@@ -223,6 +250,11 @@ class RRuntime:
             except (ValueError, OSError) as exc:
                 issues.append(f"{name}: {type(exc).__name__}")
         text = "\n".join(parts)
+        transcript = Path("artifacts") / (uuid4().hex + ".txt")
+        with (self.root / transcript).open("x", encoding="utf-8") as stream:
+            stream.write(text)
+        blocks = transcript.with_suffix(".outputs.json")
+        write_json(self.root / blocks, outputs)
         facts = dict(output=text[:6000], truncated=len(text)>6000, error=error, file_errors=issues,
                      files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
         artifact = Path("artifacts") / (uuid4().hex + ".json")
@@ -230,7 +262,8 @@ class RRuntime:
         return dict(operation="execute_r", scope="recorded R output", purpose=purpose,
                     artifact=str(artifact), sha256=digest(self.root / artifact), inputs=self.inputs,
                     script=str(script.relative_to(self.root)), script_sha256=digest(script), facts=facts,
-                    files=snapshots)
+                    files=snapshots, transcript=str(transcript), transcript_sha256=digest(self.root / transcript),
+                    output_blocks=str(blocks), output_blocks_sha256=digest(self.root / blocks))
 
     def observe(self, operation, purpose):
         expression = self.operations[operation]

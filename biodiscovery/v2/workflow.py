@@ -1,5 +1,7 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
+import hashlib
 import json
+import re
 from pathlib import Path
 from uuid import uuid4
 from urllib.error import URLError
@@ -9,13 +11,14 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 from nbclient.exceptions import CellTimeoutError, DeadKernelError
 
-from .model import EXECUTE, FINISH, LITERATURE, OBSERVE, PLAN, READ, REVIEW, SKILL
+from .model import EXECUTE, FINISH, LITERATURE, OBSERVE, PLAN, READ, REVIEW, SKILL, SKILL_RESOURCE, OUTPUT, ConfiguredModel, ModelProtocolError, append_trace
 from ..literature import search_literature
 from .artifacts import view_file
 from .runtime import ApprovalRequired, digest, write_json
 
 
 class State(TypedDict, total=False):
+    initial_observation: dict
     stage: str
     calls: int
     usage: list
@@ -43,6 +46,9 @@ def verify(memory, root, key):
     path = root / data["artifact"]
     sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
     sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
+    for field in ("transcript", "output_blocks"):
+        if field in data:
+            sources[data[field]] = data[field + "_sha256"]
     if (any(not (root / p).is_file() or digest(root / p) != h for p, h in sources.items())
             or json.loads(path.read_text()) != data["facts"]):
         raise IntegrityError("Registered computation or evidence has changed")
@@ -68,10 +74,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             facts = record["facts"]
             brief = dict(operation=record["operation"], purpose=record["purpose"][:240],
                          limitations=facts.get("limitations", []))
-            if record["operation"] in ("inspect_design", "compare_yield"):
+            if runtime.mode == "trusted" and record["operation"] in runtime.operations:
                 brief["facts"] = facts
             elif key in cited or key == state["evidence"][-1]:
                 brief["excerpt"] = json.dumps(facts, ensure_ascii=False)[:1500]
+            if record.get("execution_id"):
+                brief["execution_id"] = record["execution_id"]
             if record.get("files"):
                 brief["files"] = [f["name"] for f in record["files"]]
             result[key] = brief
@@ -82,25 +90,63 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             return [REVIEW]
         if state["calls"] >= manifest["budget"] - 2:
             return [FINISH]
-        if not state["questions"]:
-            return [PLAN, SKILL, FINISH]
-        compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE, READ]
-        return [PLAN, SKILL, *compute, *([LITERATURE] if manifest.get("literature") else []), FINISH]
+        skill_tools = [SKILL, SKILL_RESOURCE] if state["loaded"] else [SKILL]
+        compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE, READ, OUTPUT]
+        return [PLAN, *skill_tools, *compute, *([LITERATURE] if manifest.get("literature") else []), FINISH]
 
     def decide(state):
         tools = available(state)
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", [])[-10:], design=public_design, phase=state["stage"],
                        remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
-                       guides={k: skills.index[k] for k in state["loaded"]},
+                       guides=state["loaded"],
                        questions={k: memory.read_memory(k)["content"] for k in state["questions"]},
                        evidence=public_facts(state), proposal=state.get("proposal"), review=state.get("review"))
+        if state.get("initial_observation"):
+            context["initial_observation"] = state["initial_observation"]
+            context["r_session"] = {
+                "obj": "The study's Seurat object is already loaded as the R variable obj. Analyze it directly.",
+                "design": "The R list design holds the user's actual role-to-column mappings and contrast labels.",
+                "instructions": ("Use obj and design directly in this same live R session. Start from the Initial Observation. "
+                                 "Do not locate the source file, reload the RDS, start another R process, or recursively "
+                                 "scan the root or system directories looking for data. Standalone Skill examples "
+                                 "do not change these bindings. For exploration you can call execute_r immediately "
+                                 "without question_id. Link a formal hypothesis test to an active research question. "
+                                 "Keep cell and donor records in R. Return group-level summaries without printing "
+                                 "rows or columns labelled with individual donor IDs or cell barcodes."),
+                "skill_resources": "Skill files are held by the controller. Use read_skill_resource for referenced text.",
+            }
+        recent = state.get("history", [])[-2:]
+        if len(recent) == 2 and all(item.get("no_progress") or item["error"] for item in recent):
+            context["feedback"] = ("Two consecutive actions returned errors or no new observable result. "
+                                   "Recheck the existing objects, Initial Observation and previous outputs. "
+                                   "Change the request before repeating work.")
+        def audit(kind, payload):
+            append_trace(root / "model_turns.jsonl", dict(turn=state["calls"] + 1, kind=kind, payload=payload))
         try:
-            call, usage = model.turn(context, tools, state.get("last"))
+            if isinstance(model, ConfiguredModel):
+                call, usage = model.turn(context, tools, state.get("last"), audit=audit)
+            else:
+                audit("driver_context", dict(context=context, tools=tools, previous=state.get("last")))
+                call, usage = model.turn(context, tools, state.get("last"))
+                audit("driver_action", dict(call=call, usage=usage))
+        except ModelProtocolError as error:
+            return dict(status="FAILED", reason=str(error), calls=state["calls"] + 1,
+                        usage=[*state["usage"], error.usage])
         except Exception as error:
             return dict(status="FAILED", reason=f"Model request failed ({type(error).__name__})",
                         calls=state["calls"] + 1, usage=[*state["usage"], None])
         return dict(call=call, calls=state["calls"] + 1, usage=[*state["usage"], usage])
+
+    def log_reply(call, result, is_error, png=None):
+        content = json.dumps(result, ensure_ascii=False)
+        if png:
+            content = [dict(type="text", text=content),
+                       dict(type="image", source=dict(type="base64", media_type="image/png", data=png))]
+        reply = dict(call=call, result=dict(type="tool_result", tool_use_id=call["id"],
+                                            is_error=is_error, content=content))
+        append_trace(root / "tool_calls.jsonl", reply)
+        return reply
 
     def apply(state):
         call = state["call"]
@@ -110,24 +156,54 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update = {}
         is_error = False
         png = None
+        no_progress = False
+        signature = hashlib.sha256(json.dumps([name, args.get("code") if name == "execute_r" else args],
+                                              sort_keys=True).encode()).hexdigest()
+        previous = (state.get("history") or [{}])[-1]
         try:
             if name not in schemas:
                 raise ValueError("Tool unavailable in this phase or budget")
             validate(args, schemas[name])
+            if previous.get("signature") == signature and previous.get("error"):
+                raise ValueError("The same request just failed. Inspect the prior error and revise the request.")
             if name == "set_question":
-                key = args["question_id"]
+                key = args.get("question_id")
                 body = {k: v for k, v in args.items() if k != "question_id"}
                 if key:
                     if key not in state["questions"]:
-                        raise ValueError("Unknown question ID")
+                        raise ValueError("Unknown question ID. Use an empty string to create a question; reuse a returned ID to revise it.")
                     memory.update_memory(key, dict(content=body), args["reason"])
                 else:
                     key = memory.save_memory("hypothesis", body, [], ["question"])
                     update["questions"] = [*state["questions"], key]
                 result = dict(question_id=key)
             elif name == "load_skill":
-                result = skills.load(args["name"])
-                update["loaded"] = {**state["loaded"], args["name"]: True}
+                page = skills.resource(args["name"], "SKILL.md", limit=8000)
+                body = page["text"]
+                result = dict(body=body, resources=skills.resources(args["name"]), next_offset=page["next_offset"])
+                retained = body if len(body) <= 4000 else body[:2600] + "\n[…]\n" + body[-1300:]
+                update["loaded"] = {**state["loaded"], args["name"]: retained}
+            elif name == "read_skill_resource":
+                if args["name"] not in state["loaded"]:
+                    raise ValueError("Load the skill before reading its resources")
+                try:
+                    result = skills.resource(args["name"], args["path"], args["offset"])
+                except OSError as exc:
+                    raise ValueError("Skill resource unavailable") from exc
+            elif name == "read_execution_output":
+                execution = memory.read_memory(args["execution_id"])
+                if execution["kind"] != "analysis" or "transcript" not in execution["content"]:
+                    raise ValueError("Expected a recorded R execution in this run")
+                rec = execution["content"]
+                field = "output_blocks" if args.get("format") == "notebook_json" else "transcript"
+                path = root / rec[field]
+                if digest(path) != rec[field + "_sha256"]:
+                    raise IntegrityError("Execution output has changed")
+                with path.open(encoding="utf-8") as stream:
+                    stream.read(args["offset"])
+                    chunk = stream.read(6001)
+                result = dict(text=chunk[:6000], offset=args["offset"], execution_id=execution["id"],
+                              next_offset=args["offset"]+6000 if len(chunk)>6000 else None)
             elif name in ("search_literature", "read_artifact"):
                 if name == "search_literature":
                     try:
@@ -162,11 +238,21 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 update["evidence"] = [*state["evidence"], eid]
                 result = dict(evidence_id=eid, facts=result)
             elif name in runtime.operations or name == "execute_r":
-                key = args["question_id"]
-                if key not in state["questions"] or memory.read_memory(key)["content"]["status"] != "investigating":
-                    raise ValueError("An active research question is required")
+                key = args.get("question_id")
+                if key and (key not in state["questions"] or memory.read_memory(key)["content"]["status"] != "investigating"):
+                    raise ValueError("Unknown or inactive research question")
+                if not key and args.get("intent") == "hypothesis_test":
+                    raise ValueError("Link a formal hypothesis test to an active question_id")
+                question_refs = [key] if key else []
+                if name == "execute_r":
+                    code = args["code"]
+                    recursive_listing = (re.search(r"\b(?:list\.(?:files|dirs)|dir)\s*\(", code)
+                                         and re.search(r"recursive\s*=\s*(?:T|TRUE)\b", code))
+                    if recursive_listing and re.search(r"""['"]/(?:home|root|tmp|usr|opt|mnt|srv)?/?['"]""", code):
+                        raise ValueError("Recursive system-directory discovery is unnecessary. Use obj and design "
+                                         "in the current kernel and inspect the Initial Observation.")
                 op = memory.save_memory("analysis", dict(operation=name, request=args),
-                                        [key], ["execution_started"])
+                                        question_refs, ["execution_started"])
                 try:
                     if name == "execute_r":
                         record = runtime.execute(args["code"], args["purpose"], args["files"])
@@ -174,22 +260,28 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         record = runtime.observe(name, args["purpose"])
                 except ApprovalRequired as exc:
                     memory.update_memory(op, dict(status="needs_approval"), str(exc))
-                    return dict(status="HUMAN_REQUIRED", reason=str(exc))
+                    return dict(status="HUMAN_REQUIRED", reason=str(exc),
+                                last=log_reply(call, dict(execution_id=op, reason=str(exc)), True))
                 except Exception as error:
                     fault = ("timed_out" if isinstance(error, CellTimeoutError) else
                              "kernel_died" if isinstance(error, DeadKernelError) else "failed")
                     memory.update_memory(op, dict(status=fault), type(error).__name__)
-                    return dict(status="FAILED", reason=f"R execution {fault} ({type(error).__name__}). "
-                                "Inspect the execution record before any new run.")
+                    reason = f"R execution {fault} ({type(error).__name__}). Inspect the execution record before any new run."
+                    return dict(status="FAILED", reason=reason,
+                                last=log_reply(call, dict(execution_id=op, reason=reason), True))
+                record["execution_id"] = op
                 if record["facts"].get("error") is not None:
                     memory.update_memory(op, dict(status="code_error", content=record), "R returned an ordinary error")
                     result = dict(execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
                     is_error = True
                 else:
-                    eid = memory.save_memory("evidence", record, [op, key], ["verified"])
-                    memory.update_memory(op, dict(status="completed"), "Recorded output " + eid)
+                    eid = memory.save_memory("evidence", record, [op, *question_refs], ["verified"])
+                    memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)), "Recorded output " + eid)
                     update["evidence"] = [*state["evidence"], eid]
-                    result = dict(evidence_id=eid, facts=verify(memory, root, eid)["facts"])
+                    result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
+                    if name == "execute_r" and not record.get("files") and not record["facts"]["output"].strip():
+                        no_progress = True
+                        result["note"] = "No visible output. Variables may have changed; inspect a compact summary in this session."
                     image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
                                   and a["bytes"] <= 768 * 1024), None)
                     if image:
@@ -198,16 +290,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 refs = args["evidence"]
                 if set(refs) - set(state["evidence"]):
                     raise ValueError("Evidence must belong to this run")
-                facts = [verify(memory, root, key)["facts"] for key in refs]
+                for key in refs:
+                    verify(memory, root, key)
                 if args["status"] == "COMPLETED" and (not refs or args["outcome"] == "UNRESOLVED"):
                     raise ValueError("Completion requires a reviewed, evidence-backed result")
-                if (args["status"] == "COMPLETED" and all("difference" in f and f["difference"] is None
-                                                           for f in facts)):
-                    raise ValueError("The cited contrast was withheld")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
-                if args["outcome"] == "NO_OBSERVED_DIFFERENCE" and not any(f.get("difference") == 0 for f in facts):
-                    raise ValueError("An observed zero contrast must be cited")
                 update.update(proposal=args, stage="critic")
                 result = "Submitted for final scientific review"
             else:
@@ -223,19 +311,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             result = str(error).split("\n")[0][:300]
         if state["calls"] >= manifest["budget"] and "status" not in update:
             update.update(status="BUDGET_EXHAUSTED", reason="No approved final proposal within the call budget")
-        update["last"] = dict(call=call, result=dict(type="tool_result", tool_use_id=call["id"],
-                              is_error=is_error, content=json.dumps(result, ensure_ascii=False)))
-        if png:
-            update["last"]["result"]["content"] = [
-                dict(type="text", text=update["last"]["result"]["content"]),
-                dict(type="image", source=dict(type="base64", media_type="image/png", data=png))]
+        update["last"] = log_reply(call, result, is_error, png)
         entry = dict(action=name, purpose=args.get("purpose", args.get("reason", args.get("query", "")))[:240],
-                     evidence=update.get("evidence", [None])[-1], error=is_error)
+                     evidence=update.get("evidence", [None])[-1], error=is_error, signature=signature, no_progress=no_progress)
         if is_error:
             entry["message"] = str(result)[:400]
         update["history"] = [*state.get("history", []), entry][-12:]
-        with (root / "tool_calls.jsonl").open("a") as stream:
-            stream.write(json.dumps(update["last"], ensure_ascii=False) + "\n")
         return update
 
     builder = StateGraph(State)

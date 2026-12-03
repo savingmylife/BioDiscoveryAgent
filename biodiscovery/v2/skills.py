@@ -1,6 +1,9 @@
 """Index local Skill frontmatter, materializing a body only upon request."""
 from pathlib import Path
 import re
+import os
+import stat
+from contextlib import ExitStack
 
 import yaml
 
@@ -32,5 +35,42 @@ class Skills:
             self.paths[name] = path
             self.index[name] = meta["description"]
 
+    def resources(self, name):
+        root = self.paths[name].parent
+        files = []
+        for directory, dirs, names in os.walk(root, followlinks=False):
+            dirs[:] = sorted(d for d in dirs if not d.startswith(".") and not (Path(directory)/d).is_symlink())
+            for filename in sorted(names):
+                file = Path(directory) / filename
+                if (not filename.startswith(".") and ":" not in filename and not file.is_symlink()
+                        and file.is_file() and file != self.paths[name]):
+                    files.append(file.relative_to(root).as_posix())
+        return files
+
+    def resource(self, name, relative, offset=0, limit=6000):
+        parts = relative.split("/")
+        if (not 0 <= offset <= 2_000_000 or not 1 <= limit <= 8000 or
+                any(not p or p.startswith(".") or ":" in p or chr(0) in p for p in parts)):
+            raise ValueError("Invalid skill resource or character range")
+        path = self.paths[name]
+        flags = os.O_RDONLY | os.O_NOFOLLOW
+        with ExitStack() as stack:
+            fd = os.open(path.parent, flags | os.O_DIRECTORY)
+            stack.callback(os.close, fd)
+            for part in parts[:-1]:
+                fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
+                stack.callback(os.close, fd)
+            fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
+            with os.fdopen(fd, encoding="utf-8") as stream:
+                st = os.fstat(fd)
+                if not stat.S_ISREG(st.st_mode) or st.st_size > 2_000_000:
+                    raise ValueError("Expected a text resource up to 2 MB")
+                stream.read(offset)
+                chunk = stream.read(limit + 1)
+                if chr(0) in chunk:
+                    raise ValueError("Expected a text resource")
+        return dict(path=relative, offset=offset, text=chunk[:limit],
+                    next_offset=offset+limit if len(chunk)>limit else None)
+
     def load(self, name):
-        return self.paths[name].read_text()
+        return self.resource(name, "SKILL.md", limit=8000)["text"]
