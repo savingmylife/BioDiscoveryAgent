@@ -1,0 +1,27 @@
+# BioDiscoveryAgent V2 运行环境
+
+在带有 systemd 用户会话、cgroup v2 及 Bubblewrap 的 Linux 主机上，从已激活的 Conda 环境运行。Python 和 `$CONDA_PREFIX/bin/R` 使用同一个 Conda 前缀。该前缀需包含项目 Python 依赖（[V2 依赖](../requirements-v2.txt)）以及 R 包 `Seurat`、`SeuratObject`、`IRkernel` 和 `jsonlite`。
+
+默认 `ir` kernelspec 可用 `Rscript --vanilla -e 'IRkernel::installspec(sys_prefix=TRUE)'` 注册到当前环境。CLI 使用它的名称记录 Notebook 重放设置，实际计算使用当前 Conda 前缀下的固定 IRkernel 启动命令。Bubblewrap 从 PATH 查找，也可通过 `BDA_BWRAP` 指定；本机已有的 `.runtime/bin/bwrap` 可作为后备。数据应在 Conda 前缀之外。
+
+## 自主运行
+
+从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。命令会向配置的服务发送经检查的模型请求，请使用已授权的数据和服务。
+
+```bash
+python -m biodiscovery.agent example/covid19.rds "outputs/covid19-auto-$(date +%Y%m%d-%H%M%S)" \
+  --research example/covid19.research.json --budget 12 --memory-mb 4096 --use-configured-model
+```
+
+RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和生效的资源限制。隔离失败时终端显示启动原因。R 内核使用只读输入、独立网络命名空间、受限目录和清理后的环境。确需人工逐 cell 运行时可显式选择 `--mode reviewed`。H5AD 入口保留 `trusted` 元数据操作。
+
+普通 R 错误、查询错误和可恢复输出限制返回给模型，R 会话保留。超时、内核退出和安全违规停止运行。文献检索需要通过 `--literature` 单独启用。
+
+## 离线验收
+
+```bash
+BDA_TEST_R_KERNEL=ir BDA_TEST_ISOLATED=1 \
+  python -m unittest v2_tests.test_cli_integration.IsolatedCliTest -v
+```
+
+本机用 CellVoyager 环境验证。Python 与 R 复用同一前缀。测试用仓库的 COVID-19 RDS 和离线模型驱动，覆盖隔离启动、输入只读、凭据隔离，以及 R 计算错误、查询错误和 2 MiB 输出捕获上限后的同会话继续执行。

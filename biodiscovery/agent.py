@@ -15,7 +15,7 @@ from .memory import Memory
 from .v2.model import ConfiguredModel
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
-from .v2.runtime import ApprovalRequired, RRuntime, digest, execution_status, write_json
+from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
 
@@ -80,11 +80,12 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
                     pass
                 raise
     except ApprovalRequired as error:
-        state.update(status="HUMAN_REQUIRED", reason=str(error))
+        state.update(status="HUMAN_REQUIRED", reason=str(error), stop_phase=phase, error_type=type(error).__name__)
     except (Exception, KeyboardInterrupt) as error:
         status = "HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED"
         detail = str(error)[:500] if isinstance(error, (ValueError, OSError)) else execution_status(error)
-        state.update(status=status, reason=f"{phase} stopped ({type(error).__name__}) · {detail}")
+        state.update(status=status, reason=f"{phase} stopped ({type(error).__name__}) · {detail}",
+                     stop_phase=phase, error_type=type(error).__name__)
     finally:
         if runtime is not None:
             try:
@@ -129,7 +130,8 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
                       pending_proposal=proposal if not accepted else None,
                       returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
-                      cleanup_error=cleanup_error)
+                      cleanup_error=cleanup_error,
+                      **{key: state[key] for key in ("stop_phase", "error_type", "safety_rule") if key in state})
         lines = ["# Research report", "", goal, "", f"**{report['status']}**  {report['reason']}"]
         for key, question in report["questions"].items():
             lines += ["", f"- {question['question']} ({question['status']}, {key})"]
@@ -215,7 +217,15 @@ def main(argv=None):
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     print(report["status"], args.output / "report.md")
-    return 1 if report["status"] in {"FAILED", "HUMAN_REQUIRED"} else 0
+    if report["status"] in {"FAILED", "HUMAN_REQUIRED"}:
+        fields = ("stop_phase", "error_type", "safety_rule")
+        diagnostics = [f"{key}={report[key]}" for key in fields if key in report]
+        if diagnostics:
+            print(" · ".join(diagnostics), file=sys.stderr)
+        if report.get("error_type") == StartupError.__name__:
+            print(report["reason"], file=sys.stderr)
+        return 1
+    return 0
 
 
 if __name__ == "__main__":

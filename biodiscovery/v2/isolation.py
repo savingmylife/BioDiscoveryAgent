@@ -22,11 +22,17 @@ class Limits:
                 f"--fsize={self.file_mb << 20}", "--core=0", "--"]
 
 
-def isolated_command(spec, limits, ipc, exchange, dataset, design, connection, unit):
-    bwrap = shutil.which(os.getenv("BDA_BWRAP", "bwrap"))
+def isolated_command(r_argv, limits, ipc, exchange, dataset, design, connection, unit):
+    bundled = Path(__file__).resolve().parents[2] / ".runtime/bin/bwrap"
+    bwrap = shutil.which(os.getenv("BDA_BWRAP") or "bwrap")
+    if not bwrap and not os.getenv("BDA_BWRAP"):
+        bwrap = shutil.which(str(bundled))
     if not bwrap:
-        raise RuntimeError("Bubblewrap unavailable. Use reviewed execution.")
-    r = Path(spec.argv[0]).resolve(strict=True)
+        raise RuntimeError("Bubblewrap executable unavailable. Install bwrap on PATH or set BDA_BWRAP.")
+    for executable in ("/usr/bin/systemd-run", "/usr/bin/systemctl", "/usr/bin/prlimit"):
+        if not os.access(executable, os.X_OK):
+            raise RuntimeError(f"Required isolation executable unavailable: {executable}")
+    r = Path(r_argv[0]).resolve(strict=True)
     prefix = next((p for p in r.parents if (p / "conda-meta").is_dir()), None)
     if prefix is None or dataset.is_relative_to(prefix):
         raise ValueError("Select a dedicated Conda R installation, separate from study data")
@@ -37,27 +43,32 @@ def isolated_command(spec, limits, ipc, exchange, dataset, design, connection, u
              "-p", f"CPUQuota={limits.threads * 100}%", "-p", f"TasksMax={tasks}"]
     # Check the actual delegated cgroup from inside the new scope before starting bwrap.
     # All command arguments following the static script are passed as argv data.
-    gate = ['set -eu; cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
-            'test "$(cat "$cg/memory.max")" = "$1"; test "$(cat "$cg/pids.max")" = "$2"; '
-            'read quota period < "$cg/cpu.max"; test "$quota" != max; test "$quota" -le "$(($3 * period))"; '
+    gate = ['set -eu; fail() { echo "$1" >&2; exit 1; }; '
+            'cg=/sys/fs/cgroup$(cut -d: -f3 /proc/self/cgroup); '
+            'test "$(cat "$cg/memory.max")" = "$1" || fail "cgroup memory limit was not applied"; '
+            'test "$(cat "$cg/pids.max")" = "$2" || fail "cgroup task limit was not applied"; '
+            'test "$(cat "$cg/memory.swap.max")" = 0 || fail "cgroup swap limit was not applied"; '
+            'read quota period < "$cg/cpu.max" || fail "cgroup CPU limit is unavailable"; '
+            'test "$quota" != max && test "$quota" -le "$(($3 * period))" || '
+            'fail "cgroup CPU quota was not applied"; '
             'shift 3; exec "$@"', 'check-cgroup', str(limit_bytes), str(tasks), str(limits.threads)]
     box = [bwrap, "--unshare-all", "--unshare-user", "--disable-userns", "--die-with-parent",
            "--new-session", "--cap-drop", "ALL", "--clearenv",
            "--ro-bind", "/usr/bin", "/usr/bin", "--ro-bind", "/usr/lib", "/usr/lib",
            "--ro-bind", "/usr/lib64", "/usr/lib64", "--symlink", "usr/bin", "/bin",
-           "--symlink", "/usr/bin/which.debianutils", "/etc/alternatives/which",
            "--symlink", "usr/lib", "/lib", "--symlink", "usr/lib64", "/lib64",
            "--dev", "/dev", "--proc", "/proc", "--size", str(limits.file_mb << 20), "--tmpfs", "/tmp",
            "--ro-bind", str(prefix), str(prefix), "--ro-bind", str(dataset), "/input/study.rds",
            "--ro-bind", str(design), "/input/design.json", "--ro-bind", str(connection), "/connection.json",
            "--bind", str(ipc), str(ipc), "--bind", str(exchange), "/work", "--chdir", "/work"]
+    if Path("/etc/alternatives/which").exists():
+        box.extend(["--ro-bind", "/etc/alternatives/which", "/etc/alternatives/which"])
     env = {"PATH": f"{prefix}/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
-           "BDA_DATASET": "/input/study.rds", "BDA_DESIGN": "/input/design.json",
+           "BDA_CONDA_PREFIX": str(prefix), "BDA_DATASET": "/input/study.rds", "BDA_DESIGN": "/input/design.json",
            "R_ENVIRON_USER": "/dev/null", "R_PROFILE_USER": "/dev/null", "R_DEFAULT_PACKAGES": "datasets,utils,grDevices,graphics,stats,methods"}
     for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         env[key] = str(limits.threads)
     for key, value in env.items():
         box.extend(["--setenv", key, value])
-    # Fixed R entry point; never accept startup commands or provisioners embedded in a kernelspec.
-    return scope + ["/bin/sh", "-c", *gate] + box + ["--", *limits.prlimit(), str(r), "--vanilla", "--slave",
-                                                   "-e", "IRkernel::main()", "--args", "/connection.json"]
+    return scope + ["/bin/sh", "-c", *gate] + box + ["--", *limits.prlimit(),
+                                                   *r_argv[:-1], "/connection.json"]

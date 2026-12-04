@@ -33,6 +33,8 @@ export BDA_BWRAP=/home/giselle/miniconda3/envs/AIDD/lib/node_modules/@openai/cod
 
 ## 真实模型实验启动
 
+当前环境、启动命令和 COVID-19 离线验收见[正式运行环境](../ENVIRONMENT.md)。上方命令记录当时的工程验收环境。
+
 使用用户选定的公开或获准、已去标识化的 Seurat RDS。研究 JSON 只写研究方向、已有背景、用户已知的设计和约束。预期结果、预置分析顺序和独立评审答案留在运行输入之外。将下列占位内容改为本次实验的实际信息。
 
 ```json
@@ -52,20 +54,8 @@ export BDA_BWRAP=/home/giselle/miniconda3/envs/AIDD/lib/node_modules/@openai/cod
 ### 模型与 Kernel
 
 - 在仓库根目录用进程环境或本地 `.env` 设置 `ANTHROPIC_MODEL` 和 `ANTHROPIC_BASE_URL`。凭据使用 `ANTHROPIC_API_KEY`，或以 `ANTHROPIC_AUTH_TOKEN` 作为回退。所选接口须兼容 Anthropic Messages 和原生工具调用。仅在该服务支持 `output_config.effort` 时设置可选的 `BDA_MODEL_EFFORT`。模型调用预算范围为 3 至 64，默认 12。每次请求设置 2,400 个输出 token 的上限。实际费用由模型服务计算。
-- 用 `"$BDA_PYTHON" -m biodiscovery.agent --help` 核对当前 CLI。用 `"$BDA_PYTHON" -m jupyter kernelspec list` 核对 Kernel，必要时设置 `JUPYTER_PATH`。R kernelspec 需要绝对路径的可执行文件和 R language，`env` 为空且没有自定义 provisioner。R 环境需有 `IRkernel`、`SeuratObject`、`jsonlite` 和输入对象所需包。工程测试已核对 `bda_observation_r` 使用 `/tmp/bda-seurat-r/bin/R`，版本为 R 4.5.3、IRkernel 1.3.2、SeuratObject 5.4.0、jsonlite 2.0.0。
-- RDS 默认使用 Linux isolated 模式。需要独立 Conda R 前缀、可用的 Bubblewrap、systemd 用户会话及生效的 cgroup 限制。数据应在 Conda 前缀之外。`BDA_BWRAP` 可指向已核验的可执行文件。只有用户愿意逐 cell 审批本机权限执行时才选择 reviewed。`trusted` 仅支持固定元数据操作，H5AD 入口使用此模式。
-
-### 用户执行的命令
-
-在仓库根目录设置 `BDA_PYTHON` 为可用 Python 可执行文件，`BDA_INPUT` 为已授权的 RDS，`BDA_RUN` 为尚不存在的运行目录，`BDA_RESEARCH` 为实际研究 JSON，另填写 `BDA_KERNEL`、`BDA_BUDGET` 和内存上限 `BDA_MEMORY_MB`。
-
-```bash
-time "$BDA_PYTHON" -m biodiscovery.agent "$BDA_INPUT" "$BDA_RUN" \
-  --research "$BDA_RESEARCH" --kernel "$BDA_KERNEL" --mode isolated \
-  --budget "$BDA_BUDGET" --memory-mb "$BDA_MEMORY_MB" --use-configured-model
-```
-
-命令中的 `time` 提供整次运行耗时，可与报告一起保留。可按获准资源设置 `--cpu-seconds`、`--threads`、`--timeout` 和 `--file-mb`。如果用户另行授权向 Europe PMC 发送公共检索词，再加 `--literature`。
+- 激活包含 Python、R、Seurat 与 IRkernel 的同一 Conda 环境，并按[正式运行环境](../ENVIRONMENT.md)启动。只有用户愿意逐 cell 审批本机权限执行时才选择 reviewed。H5AD 使用 trusted 模式提供固定元数据操作。
+- 如需向 Europe PMC 发送获准的公共检索词，启动时加 `--literature`。
 
 ### 检查输出
 

@@ -1,9 +1,10 @@
+import io
 import json
 import os
 import subprocess
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stderr
 from pathlib import Path
 from unittest.mock import PropertyMock, patch
 
@@ -57,6 +58,24 @@ class CliIntegration(unittest.TestCase):
                 self.assertEqual(manifest["limits"]["memory_mb"], 3100)
                 self.assertEqual(manifest["limits"]["threads"], 2)
                 self.assertEqual(manifest["execution"], "isolated")
+
+    def test_cli_prints_safety_diagnostics_without_matched_value(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "study.rds"
+            dataset.touch()
+            marker = "fixture-private-value"
+            design = root / "design.json"
+            design.write_text(json.dumps({"private_identifiers": [marker]}))
+            stderr = io.StringIO()
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=Actions([])), redirect_stderr(stderr):
+                status = main([str(dataset), str(root / "run"), "--mode", "trusted", "--design", str(design),
+                               "--research-goal", marker, "--use-configured-model"])
+        self.assertEqual(status, 1)
+        self.assertIn("stop_phase=model_request", stderr.getvalue())
+        self.assertIn("error_type=ReleaseBlocked", stderr.getvalue())
+        self.assertIn("safety_rule=private_identifier", stderr.getvalue())
+        self.assertNotIn(marker, stderr.getvalue())
 
     def test_reviewed_refusal_precedes_generated_cell(self):
         def request(ctx):
@@ -117,7 +136,7 @@ class LaunchFailureIntegration(unittest.TestCase):
             model = Actions([])
             for mode, message, expected in (
                 ("reviewed", OSError("fixture launch failed"), "FAILED"),
-                ("isolated", RuntimeError("fixture isolation unavailable"), "HUMAN_REQUIRED"),
+                ("isolated", RuntimeError("fixture isolation unavailable"), "FAILED"),
             ):
                 with self.subTest(mode=mode):
                     run = root / mode
@@ -140,9 +159,18 @@ class LaunchFailureIntegration(unittest.TestCase):
                         else:
                             stack.enter_context(patch(
                                 "biodiscovery.v2.runtime.BoundedClient.create_kernel_manager", side_effect=fail))
-                        report = run_study(data, run, "Check startup", {}, model, mode=mode)
                         if mode == "isolated":
+                            stack.enter_context(patch("biodiscovery.agent.ConfiguredModel", return_value=model))
+                            stderr = io.StringIO()
+                            with redirect_stderr(stderr):
+                                self.assertEqual(main([str(data), str(run), "--research-goal", "Check startup",
+                                                       "--use-configured-model"]), 1)
+                            self.assertIn("fixture isolation unavailable", stderr.getvalue())
+                            self.assertIn("error_type=StartupError", stderr.getvalue())
                             launch.assert_not_called()
+                            report = json.loads((run / "report.json").read_text())
+                        else:
+                            report = run_study(data, run, "Check startup", {}, model, mode=mode)
                     self.assertEqual(report["status"], expected)
                     book = nbformat.read(run / "research.ipynb", as_version=4)
                     self.assertEqual(book.metadata.status, expected)
@@ -169,6 +197,29 @@ def create_seurat_fixture(data, kernel, size=10):
         obj$unique_label <- paste0("private-label-", seq_len(n))
         saveRDS(obj, commandArgs(TRUE)[1L])
     """, str(data), str(size)], check=True, capture_output=True, text=True, timeout=30)
+
+
+class CovidRun08Integration(unittest.TestCase):
+    @unittest.skipUnless(os.getenv("BDA_TEST_COVID_RUN08_KERNEL"), "select the local run08-compatible R kernel")
+    def test_recorded_first_observation_reaches_next_model_turn(self):
+        repo = Path(__file__).resolve().parents[1]
+        original = repo / "outputs/covid19_run08"
+        code = (original / "executions/003.R").read_text()
+        workflow = json.loads((original / "workflow.json").read_text())
+        model = Actions([action("execute_r", code=code, purpose="Inspect Seurat metadata schema", files=[]),
+                         incomplete, accept])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"BDA_OUTPUT_CHARS": "6000"}):
+            report = run_study(repo / "example/covid19.rds", Path(tmp) / "replay", workflow["goal"],
+                               workflow["design"], model, kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"],
+                               budget=3, mode="isolated",
+                               limits=Limits(**workflow["limits"]))
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        reply = model.turns[1][2]["result"]
+        self.assertFalse(reply["is_error"])
+        observed = json.loads(reply["content"])["facts"]["output"]
+        self.assertIn("[1] 24505 44721", observed)
+        self.assertIn('chr "donor_id"', observed)
+        self.assertIn("observation_joinid", observed)
 
 
 @unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")
@@ -525,7 +576,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             ("late-value", 'cat(strrep("x", 6100), design$private_identifiers[[1]])', [], None, marker),
             ("contrast", "cat(design$target)", [], None, design["target"]),
             ("barcode", 'cat(paste0(strrep("A", 16), "-1"))', [], None, "A" * 16 + "-1"),
-            ("matrix", "print(matrix(seq_len(6), nrow=2))", [], None, "[,1]"),
+            ("credential", 'cat(paste("Bearer", "fixture-private-token"))', [], None, "Bearer fixture-private-token"),
             ("table", 'write.csv(data.frame(value=c("public", design$private_identifiers[[1]])), '
                       '"values.csv", row.names=FALSE)', ["values.csv"], "values.csv", marker),
         ]
@@ -555,6 +606,10 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                     report = run_study(self.data, run, "Check outbound inspection", design, model, mode="reviewed",
                                        approve=lambda *args: True, kernel=self.kernel)
                 self.assertEqual(report["status"], "HUMAN_REQUIRED", report)
+                self.assertEqual(report["stop_phase"], "tool_output")
+                self.assertEqual(report["error_type"], "ReleaseBlocked")
+                rule = {"contrast": "local_design_value", "credential": "credential"}.get(label, "private_identifier")
+                self.assertEqual(report["safety_rule"], rule)
                 self.assertEqual(len(requests), 2 if filename else 1)
                 self.assertNotIn(local_value, json.dumps(requests))
                 self.assertNotIn(local_value, (run / "model_turns.jsonl").read_text())
@@ -564,6 +619,27 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                 evidence, = report["evidence"].values()
                 source = evidence["files"][0]["path"] if filename else evidence["transcript"]
                 self.assertIn(local_value, (run / source).read_text())
+
+    def test_matrix_output_is_withheld_and_model_can_query_same_session(self):
+        model = Actions([
+            action("execute_r", code="m <- matrix(1:6, nrow=2); print(m)", purpose="View values", files=[]),
+            action("read_memory", kind="analysis"),
+            action("execute_r", code="print(dim(m))", purpose="View shape", files=[]),
+            incomplete, accept,
+        ])
+        report = run_study(self.data, self.run, "Check output scope", {}, model, mode="reviewed",
+                           approve=lambda *args: True, kernel=self.kernel, budget=5)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        reply = model.turns[1][2]["result"]
+        self.assertTrue(reply["is_error"])
+        self.assertIn("group-level summaries", reply["content"])
+        self.assertEqual(json.loads(reply["content"])["status"], "output_restricted")
+        records = json.loads(model.turns[2][2]["result"]["content"])["records"]
+        self.assertEqual(records[0]["status"], "output_restricted")
+        self.assertNotIn("excerpt", records[0])
+        self.assertIn("[1] 2 3", model.turns[3][2]["result"]["content"])
+        self.assertNotIn("[,1]", json.dumps(model.turns))
+        self.assertEqual(len(report["evidence"]), 1)
 
     def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
         def execute(code):
@@ -682,6 +758,45 @@ class InitialObservationIntegration(unittest.TestCase):
 @unittest.skipUnless(os.getenv("BDA_TEST_ISOLATED") and os.getenv("BDA_TEST_R_KERNEL"),
                      "enable the isolated test with a local Seurat kernelspec and working isolation backend")
 class IsolatedCliTest(unittest.TestCase):
+    def test_covid19_autonomous_session_recovers_after_errors_and_capture_limit(self):
+        repo = Path(__file__).resolve().parents[1]
+        dataset = repo / "example/covid19.rds"
+        self.assertTrue(dataset.is_file(), "The repository's COVID-19 RDS is required for this test")
+        sentinel = "fixture-startup-credential"
+        model = Actions([
+            action("execute_r", purpose="Observe the loaded data and verify read-only inputs", files=[], code=(
+                'stopifnot(file.access(Sys.getenv("BDA_DATASET"), 2L) != 0L, '
+                'file.access(Sys.getenv("BDA_DESIGN"), 2L) != 0L, '
+                'Sys.getenv("ANTHROPIC_API_KEY") == ""); '
+                'initial_cells <- ncol(obj); print(dim(obj))')),
+            action("execute_r", purpose="Exercise error recovery", files=[],
+                   code='saved_cells <- initial_cells; stop("repair this query")'),
+            action("read_execution_output", execution_id="missing-execution", offset=0),
+            action("execute_r", purpose="Exercise output recovery", files=[],
+                   code='preserved_cells <- saved_cells; cat(strrep("x", 2200000L))'),
+            action("execute_r", purpose="Summarize in the same session", files=[],
+                   code='stopifnot(ncol(obj) == preserved_cells); print(preserved_cells)'),
+            incomplete, accept,
+        ])
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {"ANTHROPIC_API_KEY": sentinel}):
+            run = Path(tmp) / "run"
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=model), patch(
+                    "biodiscovery.agent.approve_cell", side_effect=AssertionError("Unexpected manual approval")):
+                status = main([str(dataset), str(run), "--research-goal", "Verify autonomous R execution",
+                               "--memory-mb", "4096", "--budget", "7", "--use-configured-model"])
+            report = json.loads((run / "report.json").read_text())
+            self.assertEqual(status, 0, report["reason"])
+            self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+            self.assertNotIn(sentinel, (run / "model_turns.jsonl").read_text())
+        replies = [turn[2]["result"] for turn in model.turns[1:]]
+        self.assertIn("24505 44721", replies[0]["content"])
+        self.assertTrue(all(reply["is_error"] for reply in replies[1:4]))
+        self.assertIn("repair this query", replies[1]["content"])
+        self.assertIn("Unknown execution ID", replies[2]["content"])
+        self.assertIn("2 MiB capture limit", replies[3]["content"])
+        self.assertIn("44721", replies[4]["content"])
+        self.assertNotIn("xxxxxxxxxxxxxxxx", json.dumps(model.turns))
+
     def test_repair_transcript_and_nonstandard_result_reach_critic(self):
         def cell(source):
             def request(ctx):

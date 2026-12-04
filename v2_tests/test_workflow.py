@@ -14,7 +14,7 @@ from benchmarks.v2.run import DESIGN, FixtureModel
 from biodiscovery.agent import run_study
 from biodiscovery.memory import Memory
 from biodiscovery.v2.model import ConfiguredModel, SKILL
-from biodiscovery.v2.release import ReleaseBlocked, ReleaseCheck
+from biodiscovery.v2.release import OutputRestricted, ReleaseBlocked, ReleaseCheck
 from biodiscovery.v2.skills import Skills
 
 
@@ -249,12 +249,26 @@ class ReleaseTests(unittest.TestCase):
         credential = "fixture-credential-419"
         private = "fixture-private-assignment"
         blocked = [private, credential, "donor17", "ACGTACGTACGTACGT-1", "fixture@example.test",
-                   "Bearer fixture-token", "donor_id,value", "     [,1] [,2]\n[1,] 1 2"]
+                   "Bearer fixture-token", '"donor_id","value"\n"opaque-id",2',
+                   "  donor_id value\n1 opaque-id 2", '{"donor_id":"opaque-id"}']
         with patch.dict("os.environ", {"BDA_TEST_SECRET": credential}):
             check = ReleaseCheck({"public_labels": blocked, "private_identifiers": [private]})
         for text in blocked:
             with self.subTest(text=text), self.assertRaises(ReleaseBlocked):
                 check.check(text, raw=True)
+
+
+    def test_schema_and_matrix_dimensions_are_releasable(self):
+        check = ReleaseCheck({"unit_field": "donor_id"})
+        check.check('donor_id,value', raw=True)
+        check.check('  field class missing distinct\n16 donor_id factor 0 13\n17 DPS integer 0 7', raw=True)
+        check.check('$ unit_field : chr "donor_id"\n2 x 3 sparse Matrix of class "dgCMatrix"', raw=True)
+        check.check({"name": "execute_r", "input": {"code": 'length(unique(obj[[]][["donor_id"]]))'}})
+        with self.assertRaises(OutputRestricted):
+            check.check("     [,1] [,2]\n[1,] 1 2", raw=True)
+        with self.assertRaises(ReleaseBlocked) as caught:
+            check.check("     [,1] [,2]\n[1,] 1 2\ndonor17", raw=True)
+        self.assertEqual(caught.exception.rule, "private_identifier")
 
 
 class GatewayTest(unittest.TestCase):

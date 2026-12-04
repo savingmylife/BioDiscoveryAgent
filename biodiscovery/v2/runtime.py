@@ -5,17 +5,26 @@ import mimetypes
 import os
 import base64
 import subprocess
+import sys
 import threading
 import tempfile
 from contextlib import ExitStack
 from pathlib import Path
 from uuid import uuid4
 
+from jupyter_client.kernelspec import NoSuchKernel
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
 from .artifacts import archive_file, fingerprint_file
 from .notebook import ResearchNotebook
+
+
+OUTPUT_CAPTURE_BYTES = 2 << 20
+
+
+class StartupError(ValueError):
+    pass
 
 
 class ApprovalRequired(Exception):
@@ -38,8 +47,10 @@ class BoundedClient(NotebookClient):
     def process_message(self, msg, cell, cell_index):
         if msg["msg_type"] in {"display_data", "execute_result", "stream", "error", "update_display_data", "comm_msg", "comm_open"}:
             self.output_size += len(json.dumps(msg["content"])) + sum(len(b) for b in msg.get("buffers", []))
-            if self.output_size > 2 << 20:
-                raise RuntimeError("Kernel output budget exceeded")
+            if self.output_size > OUTPUT_CAPTURE_BYTES:
+                # Keep draining IOPub until idle. Preserve the session and withhold
+                # the incomplete capture from the model.
+                return None
         return super().process_message(msg, cell, cell_index)
 
 
@@ -111,13 +122,21 @@ class RRuntime:
             self.client.execute_cell(cell, index)
             cell.metadata["status"] = "completed"
         except CellExecutionError as error:
-            cell.metadata.update(status="code_error", error=str(error.evalue)[:1500])
+            if self.client.output_size > OUTPUT_CAPTURE_BYTES and allow_code_error:
+                cell.metadata["status"] = "output_restricted"
+            else:
+                cell.metadata.update(status="code_error", error=str(error.evalue)[:1500])
             if not allow_code_error:
                 raise
         except (Exception, KeyboardInterrupt) as error:
             self.usable = False
             cell.metadata.update(status=execution_status(error), error=type(error).__name__)
             raise
+        else:
+            if self.client.output_size > OUTPUT_CAPTURE_BYTES:
+                cell.metadata["status"] = "output_restricted"
+                if not allow_code_error:
+                    raise StartupError("R initialization exceeded the 2 MiB output capture limit.")
         finally:
             self.notebook.save()
         return script, cell
@@ -129,9 +148,33 @@ class RRuntime:
                                     shutdown_kernel="immediate")
         manager = self.client.create_kernel_manager()
         manager.autorestart = False
-        spec = manager.kernel_spec
-        if spec.language.lower() != "r" or not Path(spec.argv[0]).is_absolute() or spec.env or "kernel_provisioner" in spec.metadata:
-            raise ValueError("Select a local R kernelspec with an absolute executable")
+        try:
+            spec = manager.kernel_spec
+        except NoSuchKernel as exc:
+            raise StartupError(f"R kernelspec {self.kernel!r} is unavailable. Select an installed R kernelspec.") from exc
+        if spec.language.lower() != "r" or spec.env or "kernel_provisioner" in spec.metadata:
+            raise StartupError("Select an R kernelspec without environment overrides or a custom provisioner.")
+        if self.mode != "trusted":
+            prefix = Path(sys.prefix).resolve()
+            active = os.environ.get("CONDA_PREFIX")
+            if not active or Path(active).resolve() != prefix or not (prefix / "conda-meta").is_dir():
+                raise StartupError("Activate the Conda environment and launch with its bin/python.")
+            r = prefix / "bin/R"
+            if not os.access(r, os.X_OK) or not r.resolve().is_relative_to(prefix):
+                raise StartupError(f"R executable is missing from the active Conda environment: {r}")
+            # The kernelspec supplies a replay label. Use a fixed local entry point
+            # and check package locations in the clean environment before IRkernel starts.
+            script = (
+                'prefix <- normalizePath(Sys.getenv("BDA_CONDA_PREFIX"), mustWork=TRUE); '
+                'for (pkg in c("IRkernel", "Seurat", "SeuratObject", "jsonlite")) { '
+                'path <- find.package(pkg, quiet=TRUE); '
+                'if (!length(path) || !startsWith(normalizePath(path), paste0(prefix, "/"))) '
+                'stop("Install ", pkg, " in the active Conda environment", call.=FALSE) }; '
+                'IRkernel::main()'
+            )
+            spec.argv = [str(r), "--vanilla", "--slave", "-e", script, "--args", "{connection_file}"]
+        elif not Path(spec.argv[0]).is_absolute():
+            raise StartupError("Trusted metadata execution requires an R kernelspec with an absolute executable.")
         private = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         env = dict(PATH="/usr/bin:/bin", HOME=str(private), TMPDIR=str(private), LANG="C.UTF-8",
                    R_ENVIRON_USER="/dev/null", R_PROFILE_USER="/dev/null",
@@ -139,7 +182,8 @@ class RRuntime:
                    MKL_NUM_THREADS=str(limits.threads), BDA_DATASET=str(dataset),
                    BDA_DESIGN=str(design_path), BDA_METADATA=str(self.root / "metadata.csv"))
         cwd = self.root
-        if self.mode in {"isolated", "reviewed"}:
+        if self.mode != "trusted":
+            env.update(PATH=f"{prefix}/bin:/usr/bin:/bin", BDA_CONDA_PREFIX=str(prefix))
             self.exchange = Path(self.stack.enter_context(tempfile.TemporaryDirectory(dir="/dev/shm")))
             cwd = self.exchange
             if self.mode == "isolated":
@@ -148,11 +192,10 @@ class RRuntime:
                 manager.connection_file = str(private / "connection.json")
                 self.scope = "bda-" + uuid4().hex + ".scope"
                 try:
-                    spec.argv = isolated_command(spec, limits, ipc, self.exchange, dataset, design_path,
+                    spec.argv = isolated_command(spec.argv, limits, ipc, self.exchange, dataset, design_path,
                                                  manager.connection_file, self.scope)
                 except (OSError, ValueError, RuntimeError) as exc:
-                    raise ApprovalRequired("Isolated launch unavailable. Select a working isolation backend "
-                                           "or rerun with --mode reviewed for per-cell approval.") from exc
+                    raise StartupError(f"Isolated launch unavailable: {exc}") from exc
                 bus = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
                 env.update(bus)
                 self.stack.callback(self._stop_scope)
@@ -161,15 +204,22 @@ class RRuntime:
         else:
             spec.argv = limits.prlimit() + spec.argv
         self.stack.callback(self._close_client)
+        stderr = self.stack.enter_context(tempfile.TemporaryFile(dir=private))
         try:
-            self.stack.enter_context(self.client.setup_kernel(cwd=str(cwd), env=env, cleanup_kc=False))
+            self.stack.enter_context(self.client.setup_kernel(
+                cwd=str(cwd), env=env, stdout=stderr, stderr=stderr, cleanup_kc=False,
+            ))
             if self.scope:
                 self._watch_cpu()
         except Exception as exc:
-            if self.mode == "isolated":
-                raise ApprovalRequired(f"Isolated kernel startup failed ({type(exc).__name__}). "
-                                       "Check the kernelspec and resource scope, or choose --mode reviewed.") from exc
-            raise
+            # Only fixed launcher code has run. Its stderr can identify package,
+            # cgroup and namespace failures before any model request.
+            size = os.fstat(stderr.fileno()).st_size
+            detail = os.pread(stderr.fileno(), min(size, 2048), max(0, size - 2048))
+            diagnostic = " ".join(detail.decode("utf-8", errors="replace").split())
+            if not diagnostic:
+                diagnostic = f"{type(exc).__name__}: {str(exc)[:400]}"
+            raise StartupError(f"{self.mode} R kernel startup failed: {diagnostic}") from exc
 
     def _close_client(self):
         # setup_kernel's teardown starts only after the client becomes ready.
@@ -295,7 +345,7 @@ class RRuntime:
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         write_json(self.root / artifact, facts)
         visible_output = bool(text.strip() or snapshots)
-        if error is None and not visible_output:
+        if cell.metadata["status"] == "completed" and not visible_output:
             cell.metadata["status"] = "no_visible_output"
         cell.metadata.update(artifact=str(artifact), files=snapshots, **output_index)
         self.notebook.save()
