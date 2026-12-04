@@ -603,9 +603,11 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
         self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
         second_context = json.loads(requests[1]["messages"][0]["content"])
-        assignment = second_context["history"][-1]
+        assignment_reply = requests[1]["messages"][-1]["content"][0]
+        assignment = json.loads(assignment_reply["content"])
         self.assertEqual(assignment["status"], "no_visible_output")
-        self.assertFalse(assignment["error"])
+        self.assertFalse(assignment_reply["is_error"])
+        self.assertEqual(second_context["history"], [])
         self.assertEqual(second_context["evidence"], {})
         first = requests[0]
         first_context = json.loads(first["messages"][0]["content"])

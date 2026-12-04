@@ -1,7 +1,9 @@
 import json
+import shutil
 import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import httpx2 as httpx
@@ -14,7 +16,9 @@ from benchmarks.v2.run import DESIGN, FixtureModel
 from biodiscovery.agent import run_study
 from biodiscovery.memory import Memory
 from biodiscovery.v2.model import ConfiguredModel, SKILL
+from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.skills import Skills
+from biodiscovery.v2.workflow import compile_graph
 
 
 class Actions:
@@ -236,6 +240,113 @@ class WorkflowTests(unittest.TestCase):
 
 
 class GatewayTest(unittest.TestCase):
+    def test_covid19_free03_context_replay(self):
+        source = Path(__file__).resolve().parents[1] / "outputs/covid19-free03"
+        files = ["workflow.json", "graph.sqlite", "memory.sqlite", "model_turns.jsonl", "tool_calls.jsonl"]
+        if not all((source / name).is_file() for name in files):
+            self.skipTest("covid19-free03 local archive is unavailable")
+        manifest = json.loads((source / "workflow.json").read_text())
+        events = [json.loads(line) for line in (source / "model_turns.jsonl").read_text().splitlines()]
+        replies = [json.loads(line) for line in (source / "tool_calls.jsonl").read_text().splitlines()]
+        responses = {event["turn"]: event for event in events if event["kind"] != "request"}
+        config = {"configurable": {"thread_id": manifest["run_id"]}}
+        measured = {}
+        for reply in replies:
+            if reply["call"]["name"] == "execute_r":
+                result = json.loads(reply["result"]["content"])
+                measured[result["evidence_id"]] = result["facts"]["output"]
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            for name in ("graph.sqlite", "memory.sqlite"):
+                shutil.copyfile(source / name, root / name)
+            memory = Memory(root / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+            self.addCleanup(memory.db.close)
+            with SqliteSaver.from_conn_string(str(root / "graph.sqlite")) as saver:
+                states = [item.checkpoint["channel_values"] for item in reversed(list(saver.list(config)))
+                          if "branch:to:decide" in item.checkpoint["channel_values"]]
+
+            for limit in (manifest["context_limits"]["context_chars"], 40000, 34000):
+                with self.subTest(context_chars=limit):
+                    requests = []
+
+                    def respond(request):
+                        requests.append(json.loads(request.content))
+                        event = responses[len(requests)]
+                        if event["kind"] == "request_error":
+                            raise httpx.ReadTimeout("recorded timeout")
+                        payload = event["payload"]
+                        return httpx.Response(200, json={**payload, "content": [
+                            block for block in payload["content"] if not block.get("omitted")
+                        ]})
+
+                    gateway = object.__new__(ConfiguredModel)
+                    gateway.name = "fixture"
+                    runtime = SimpleNamespace(mode=manifest["execution"], limits=Limits(), operations={})
+                    settings = {**manifest, "context_limits": {**manifest["context_limits"], "context_chars": limit}}
+                    graph = compile_graph(settings, root, gateway, runtime, Skills(), memory, None)
+                    exchanges, omitted, processed = [], 0, []
+                    with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                                   http_client=httpx.Client(transport=httpx.MockTransport(respond))) as gateway.client:
+                        for state in states:
+                            last = state.get("last")
+                            if last and (not processed or last != processed[-1]):
+                                exchanges = [*exchanges, last]
+                                processed.append(last)
+                            recorded = [reply for batch in processed for reply in (batch if isinstance(batch, list) else [batch])]
+                            history = state.get("history", [])
+                            history = [dict(entry, call_id=reply["call"]["id"]) for entry, reply in
+                                       zip(history, recorded[-len(history):])]
+                            update = graph.nodes["decide"].bound.invoke(
+                                dict(state, history=history, exchanges=exchanges, omitted_exchanges=omitted), config
+                            )
+                            self.assertEqual(update["calls"], state["calls"] + 1)
+                            exchanges = update.get("exchanges", exchanges)
+                            omitted = update.get("omitted_exchanges", omitted)
+                    self.assertEqual(recorded, replies)
+                    self.assertEqual(len(requests), 19)
+                    batches = [batch if isinstance(batch, list) else [batch] for batch in processed]
+                    by_id = {batch[0]["call"]["id"]: (index, batch) for index, batch in enumerate(batches)}
+                    recent_evidence = set(list(measured)[-2:])
+                    fallback_seen = False
+                    for request in requests:
+                        messages = request["messages"]
+                        context = json.loads(messages[0]["content"])
+                        self.assertEqual(len(messages) % 2, 1)
+                        previous_index = -1
+                        for assistant, user in zip(messages[1::2], messages[2::2]):
+                            self.assertEqual((assistant["role"], user["role"]), ("assistant", "user"))
+                            index, expected = by_id[assistant["content"][0]["id"]]
+                            self.assertGreater(index, previous_index)
+                            previous_index = index
+                            self.assertEqual(assistant["content"], [reply["call"] for reply in expected])
+                            self.assertEqual(user["content"], [reply["result"] for reply in expected])
+                        if context["remaining_calls"] <= manifest["budget"] - len(measured) - 1:
+                            visible = [json.loads(block["content"]) for user in messages[2::2] for block in user["content"]]
+                            for key, output in measured.items():
+                                brief = context["evidence"][key]
+                                self.assertTrue(brief["execution_id"])
+                                in_messages = any(
+                                    result.get("facts", {}).get("output") == output or result.get("text") == output
+                                    for result in visible
+                                )
+                                if in_messages:
+                                    self.assertNotIn("excerpt", brief)
+                                elif limit != 34000 or key in recent_evidence or "excerpt" in brief:
+                                    self.assertEqual(brief.get("excerpt"), output, key)
+                                    fallback_seen = True
+                                else:
+                                    self.assertTrue(brief["truncated"])
+                    self.assertEqual(json.loads(requests[1]["messages"][0]["content"])["history"], [])
+                    self.assertNotIn("recent_guide", json.loads(requests[1]["messages"][0]["content"]))
+                    final = json.loads(requests[-1]["messages"][0]["content"])
+                    if limit < manifest["context_limits"]["context_chars"]:
+                        self.assertGreater(final["omitted_tool_exchanges"], 0)
+                    else:
+                        self.assertNotIn("omitted_tool_exchanges", final)
+                    if limit == 34000:
+                        self.assertTrue(fallback_seen)
+
     def test_configured_request_timeout(self):
         env = dict(ANTHROPIC_MODEL="fixture", ANTHROPIC_BASE_URL="http://fixture.invalid",
                    ANTHROPIC_API_KEY="fixture")

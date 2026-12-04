@@ -141,6 +141,123 @@ def context_limits():
     return limits
 
 
+def compact_context(context, exchanges, text_exchanges, omitted, fits):
+    """Keep native batches intact and render fallback context for what they omit."""
+    history = context["history"]
+    guide = context.get("recent_guide")
+    evidence = context["evidence"]
+    cited = set((context.get("proposal") or {}).get("evidence", []))
+    cited.update(key for note in context["research_notes"] for key in note["evidence_ids"])
+    active = {key for key, question in context["questions"].items()
+              if question["status"] in {"investigating", "unresolved"}}
+    evidence_order = sorted(evidence, key=lambda key: (
+        key in cited, evidence[key].get("question_id") in active,
+    ))
+    hidden_details = set()
+    feedback = []
+    for exchange in exchanges:
+        replies = exchange if isinstance(exchange, list) else [exchange]
+        feedback.append([
+            (reply["call"], json.loads(content[0]["text"] if isinstance(content, list) else content),
+             reply["result"]["is_error"])
+            for reply in replies if (content := reply["result"]["content"])
+        ])
+
+    def render():
+        calls, outputs = set(), set()
+        guide_visible = False
+        for batch in feedback:
+            for call, body, error in batch:
+                calls.add(call["id"])
+                if error or not isinstance(body, dict):
+                    continue
+                args = call["input"]
+                if call["name"] == "read_execution_output" and body.get("offset") == 0:
+                    outputs.add((body["execution_id"], body.get("text")))
+                elif call["name"] == "read_memory":
+                    outputs.update((record["record_id"], record["excerpt"])
+                                   for record in body["records"] if "excerpt" in record)
+                elif body.get("evidence_id") and "facts" in body and "artifact_id" not in body:
+                    facts = body["facts"]
+                    detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
+                    outputs.add((body["evidence_id"], detail))
+                if guide and args.get("name") == guide["name"]:
+                    if call["name"] == "load_skill" and guide["offset"] == 0:
+                        guide_visible |= body["body"].startswith(guide["text"])
+                    elif (call["name"] == "read_skill_resource" and args.get("path") == guide["path"]
+                          and body["offset"] == guide["offset"]):
+                        guide_visible |= body["text"].startswith(guide["text"])
+        candidate = {**context, "history": [
+            {key: value for key, value in entry.items() if key != "call_id"}
+            for entry in history if entry.get("call_id") not in calls
+        ], "evidence": {}}
+        for key, brief in evidence.items():
+            short = dict(brief)
+            detail = brief.get("excerpt")
+            if detail is not None:
+                if (key, detail) in outputs or (brief.get("execution_id"), detail) in outputs:
+                    short.pop("excerpt")
+                    short["details_in_messages"] = True
+                elif key in hidden_details:
+                    short.pop("excerpt")
+                    short["truncated"] = True
+            candidate["evidence"][key] = short
+        if guide is None or guide_visible:
+            candidate.pop("recent_guide", None)
+        if omitted:
+            candidate["omitted_tool_exchanges"] = omitted
+        return candidate
+
+    while True:
+        candidate = render()
+        if fits(candidate):
+            # Dropping an entire batch can make room for a previously trimmed result.
+            for key in reversed(evidence_order):
+                if key not in hidden_details:
+                    continue
+                hidden_details.remove(key)
+                restored = render()
+                if fits(restored):
+                    candidate = restored
+                else:
+                    hidden_details.add(key)
+            return candidate, omitted
+        if candidate["history"]:
+            history = []
+            continue
+        if "recent_guide" in candidate:
+            guide = None
+            continue
+        # A reread of an observation already present can yield its space even
+        # when it is the latest batch. Keep mixed batches and new pages intact.
+        observations = {
+            (body["execution_id"], body["facts"]["output"])
+            for batch in feedback for call, body, error in batch
+            if not error and call["name"] == "execute_r" and body.get("evidence_id")
+        }
+        drop = next((i for i, batch in enumerate(feedback) if batch and all(
+            not error and call["name"] == "read_execution_output" and body.get("offset") == 0
+            and (body["execution_id"], body["text"]) in observations for call, body, error in batch
+        )), None)
+        if drop is None:
+            drop = next((i for i, batch in enumerate(feedback[:-1]) if not any(
+                not error and isinstance(body, dict) and body.get("evidence_id")
+                and call["name"] != "read_artifact" for call, body, error in batch
+            )), None)
+        if drop is None:
+            detail = next((key for key in evidence_order if "excerpt" in candidate["evidence"][key]), None)
+            if detail is not None:
+                hidden_details.add(detail)
+                continue
+            if not exchanges:
+                return candidate, omitted
+            drop = 0
+        exchanges.pop(drop)
+        text_exchanges.pop(drop)
+        feedback.pop(drop)
+        omitted += 1
+
+
 def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     design = manifest["design"]
     # Keep arbitrary design notes, group labels and individual assignments local.
@@ -190,7 +307,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         ), reverse=True)
         return [memory_summary(item, run_id, page_size) for item in candidates[:note_count]]
 
-    def public_facts(state, active_questions):
+    def public_facts(state, active_questions, configured):
         result = {}
         cited = (state.get("proposal") or {}).get("evidence", [])
         for key in state["evidence"]:
@@ -198,7 +315,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             facts = record["facts"]
             brief = dict(operation=record["operation"], purpose=record["purpose"][:240],
                          limitations=facts.get("limitations", []))
-            if runtime.mode == "trusted" and record["operation"] in runtime.operations:
+            if configured:
+                detail = facts.get("output")
+                if detail is None:
+                    detail = json.dumps(facts, ensure_ascii=False)
+                if len(detail) <= page_size:
+                    brief["excerpt"] = detail
+                brief["truncated"] = "excerpt" not in brief or bool(facts.get("truncated"))
+            elif runtime.mode == "trusted" and record["operation"] in runtime.operations:
                 brief["facts"] = facts
             else:
                 detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
@@ -221,7 +345,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def available(state):
         return tools if state["stage"] == "critic" else tools[:-1]
 
-    def build_context(state):
+    def build_context(state, configured):
         questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
         active = {key for key, item in questions.items() if item["status"] == "investigating"}
         open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
@@ -233,7 +357,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                   for key, item in questions.items() if item["status"] != "abandoned"},
                        research_notes=related_notes(open_questions),
                        memory_access="Use read_memory when offered for earlier records, exact IDs and revisions.",
-                       evidence=public_facts(state, active), proposal=state.get("proposal"), review=state.get("review"),
+                       evidence=public_facts(state, active, configured), proposal=state.get("proposal"), review=state.get("review"),
                        literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
         if runtime.mode != "trusted":
@@ -253,9 +377,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return context
 
     def decide(state):
-        context = build_context(state)
-        offered = available(state)
         configured = isinstance(model, ConfiguredModel)
+        context = build_context(state, configured)
+        offered = available(state)
         last = state.get("last")
         exchanges = [last] if last else []
         if configured and "exchanges" in state:
@@ -276,9 +400,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             for exchange in exchanges
         ]
 
-        def fits():
+        def fits(candidate):
             feedback = text_exchanges if configured else text_exchanges[0] if text_exchanges else None
-            payload = json.dumps([context, offered, feedback], ensure_ascii=False)
+            payload = json.dumps([candidate, offered, feedback], ensure_ascii=False)
             if len(payload) > context_limit:
                 return False
             # Estimate input size without a provider-specific tokenizer. Reserve
@@ -294,13 +418,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         <= model_settings["context_tokens"])
             return True
 
-        while not fits():
-            if configured and exchanges:
-                exchanges.pop(0)
-                text_exchanges.pop(0)
-                omitted += 1
-                context["omitted_tool_exchanges"] = omitted
-            elif len(context["history"]) > 1:
+        if configured:
+            context, omitted = compact_context(context, exchanges, text_exchanges, omitted, fits)
+
+        while not fits(context):
+            if len(context["history"]) > 1:
                 context["history"] = context["history"][1:]
             elif "recent_guide" in context:
                 context.pop("recent_guide")
@@ -696,6 +818,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", ""))))[:240],
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
                      error=is_error)
+        if isinstance(model, ConfiguredModel):
+            entry["call_id"] = call["id"]
         if isinstance(result, dict):
             for field in ("execution_id", "status"):
                 if field in result:
