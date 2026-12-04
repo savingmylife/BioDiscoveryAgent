@@ -48,6 +48,10 @@ FINISH = schema("propose_finish", "Finish with an interpretation, evidence and l
                 dict(status={"enum": ["COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"]},
                      outcome={"enum": ["DESCRIPTIVE", "NO_OBSERVED_DIFFERENCE", "UNRESOLVED"]},
                      interpretation=TEXT, limitations=TEXT, evidence=REFS))
+FINISH["input_schema"]["properties"]["interpretation"] = {
+    **TEXT, "description": ("Model-authored scientific interpretation. You may organize the report narrative "
+                          "with Markdown subheadings in any order and include hypotheses and follow-up where supported."),
+}
 FINISH["input_schema"]["properties"]["request_review"] = {
     "type": "boolean", "description": "Request a later Critic assessment. Defaults to finishing with an unreviewed interpretation.",
 }

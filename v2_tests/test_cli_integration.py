@@ -641,8 +641,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(script.read_text(), cell.source)
             self.assertEqual(digest(script), cell.metadata.script_sha256)
         self.assertEqual(notebook.metadata.status, "COMPLETED")
-        self.assertIn("The cell count stayed stable", notebook.cells[-1].source)
-        self.assertTrue(any(c.metadata.get("kind") == "model_proposal" for c in notebook.cells))
+        proposal = next(c for c in notebook.cells if c.metadata.get("kind") == "model_proposal")
+        self.assertIn("The cell count stayed stable", proposal.source)
+        self.assertIn("report.md#model-interpretation", notebook.cells[-1].source)
         report = json.loads((self.run / "report.json").read_text())
         key, = report["evidence"]
         self.assertEqual(cells[-1].metadata.evidence_id, key)

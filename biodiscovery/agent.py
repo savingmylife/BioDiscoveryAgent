@@ -15,6 +15,7 @@ from .memory import Memory
 from .v2.model import ConfiguredModel, model_limits
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
+from .v2.report import report_markdown
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
@@ -138,34 +139,8 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error,
                       **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
-        lines = ["# Research report", "", goal, "", f"**{report['status']}**  {report['reason']}"]
-        for key, question in report["questions"].items():
-            lines += ["", f"- {question['question']} ({question['status']}, {key})"]
-        if p := (proposal or returned):
-            title = ("Reviewed model interpretation" if accepted else "Model proposal without approval"
-                     if proposal and not unreviewed else "Unreviewed model interpretation"
-                     if unreviewed else "Model proposal returned for analysis")
-            lines += ["", f"## {title}", "", p["interpretation"], "", f"**Limitations**  {p['limitations']}",
-                      "", f"**Outcome**  {p['outcome']}", "", "Cited evidence  " + ", ".join(p["evidence"])]
-        if notes:
-            lines += ["", "## Model research notes", ""]
-            for key, item in notes.items():
-                refs = ", ".join(item["evidence_ids"]) or "uncited"
-                lines.append(f"- {item['kind']} · {item['status']} · {key} v{item['version']} · {refs}\n"
-                             f"  {item['text']}")
-        if evidence:
-            lines += ["", "The records below document output and file integrity. The scientific review is the model's assessment of the study."]
-        for key, record in evidence.items():
-            lines += ["", f"### {key}", "", record["purpose"], "", record["scope"],
-                      "", f"[{record['operation']}]({record['artifact']}) · [Source]({record['script']})"]
-            if "execution_id" in record:
-                lines += ["", f"Execution `{record['execution_id']}` · Notebook cell `{record['cell_id']}`"]
-            lines += ["", "```json", json.dumps(record["facts"], indent=2, ensure_ascii=False), "```"]
-        lines += ["", "[Notebook and execution records](research.ipynb)"]
-        if cleanup_error and cleanup_error != state["reason"]:
-            lines += ["", cleanup_error]
         write_json(output / "report.json", report)
-        (output / "report.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
+        (output / "report.md").write_text(report_markdown(report, manifest), encoding="utf-8")
         write_json(output / "usage.json", dict(model=model.name, calls=state.get("calls", 0),
                                               responses=state.get("usage", [])))
         notebook.finish(report, cleanup_error)
