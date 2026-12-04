@@ -103,7 +103,8 @@ class ExecutionEvidenceTest(unittest.TestCase):
                     self.assertEqual(evidence["facts"]["error"], recorded[number].metadata.error)
                     transcript = (run / evidence["transcript"]).read_text()
                     self.assertIn(recorded[number].outputs[-1].evalue, transcript)
-                    self.assertIn("Partial output before an R error", (run / "report.md").read_text())
+                    notebook = nbformat.read(run / "research.ipynb", as_version=4)
+                    self.assertIn("Partial output before an R error", notebook.cells[-1].source)
 
             self.assertIn("numeric(0)", next(iter(report["evidence"].values()))["facts"]["output"])
             for turn in (5, 6):

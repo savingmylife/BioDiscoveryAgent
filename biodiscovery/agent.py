@@ -12,17 +12,18 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
 from .memory import Memory
-from .v2.model import ConfiguredModel, model_limits
+from .v2.model import ConfiguredModel, append_trace, model_limits, redact_credentials
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
-from .v2.report import report_markdown
+from .v2.report import synthesis_context
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
-              mode="trusted", limits=None, approve=None, literature=False, background="", constraints=""):
+              mode="trusted", limits=None, approve=None, literature=False, background="", constraints="",
+              summarize_on_budget_exhaustion=False):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
@@ -44,6 +45,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature, skills_enabled=skills is not None,
+                    summarize_on_budget_exhaustion=summarize_on_budget_exhaustion,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
                         "nbformat", "anndata", "anthropic")})
@@ -139,15 +141,38 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error,
                       **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
+        usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
+        if summarize_on_budget_exhaustion and report["status"] == "BUDGET_EXHAUSTED" and isinstance(model, ConfiguredModel):
+            summary, usage["summary"] = summarize_study(model, output, report, manifest, usage["calls"])
+            report["summary"] = summary
         write_json(output / "report.json", report)
-        (output / "report.md").write_text(report_markdown(report, manifest), encoding="utf-8")
-        write_json(output / "usage.json", dict(model=model.name, calls=state.get("calls", 0),
-                                              responses=state.get("usage", [])))
-        notebook.finish(report, cleanup_error)
+        write_json(output / "usage.json", usage)
+        notebook.finish(report)
         return report
     finally:
         if memory is not None:
             memory.db.close()
+
+
+def summarize_study(model, output, report, manifest, calls):
+    try:
+        context, output_tokens = synthesis_context(report, manifest)
+    except (Exception, KeyboardInterrupt) as error:
+        return dict(status="unavailable", error_type=type(error).__name__), dict(calls=0, responses=[])
+    if context is None:
+        return dict(status="skipped", error_type="ContextBudgetExceeded"), dict(calls=0, responses=[])
+
+    def audit(kind, payload):
+        append_trace(output / "model_turns.jsonl", dict(turn=calls + 1, phase="summary", kind=kind, payload=payload))
+
+    try:
+        text, usage = model.summarize(context, audit=audit, output_tokens=output_tokens)
+    except (Exception, KeyboardInterrupt) as error:
+        return dict(status="unavailable", error_type=type(error).__name__), dict(
+            calls=1, responses=[getattr(error, "usage", None)],
+        )
+    return dict(status="completed", text=redact_credentials(text),
+                evidence=[item["id"] for item in context["evidence"]]), dict(calls=1, responses=[usage])
 
 
 def approve_cell(code, purpose, files):
@@ -171,6 +196,8 @@ def main(argv=None):
     p.add_argument("--design", type=Path, help="Design JSON; overrides the JSON design")
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
+    p.add_argument("--summarize-on-budget-exhaustion", action="store_true",
+                   help="Allow one separately recorded, prose-only model request after the research budget is exhausted")
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
     p.add_argument("--literature", action="store_true", help="Authorize public search terms to Europe PMC")
@@ -198,10 +225,11 @@ def main(argv=None):
         report = run_study(args.dataset, args.output, goal, design, ConfiguredModel(), budget=args.budget,
                            kernel=args.kernel, mode=mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
-                           literature=args.literature, no_skills=args.no_skills)
+                           literature=args.literature, no_skills=args.no_skills,
+                           summarize_on_budget_exhaustion=args.summarize_on_budget_exhaustion)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
-    print(report["status"], args.output / "report.md")
+    print(report["status"], args.output / "research.ipynb")
     if report["status"] in {"FAILED", "HUMAN_REQUIRED"}:
         fields = ("stop_phase", "error_type")
         diagnostics = [f"{key}={report[key]}" for key in fields if key in report]

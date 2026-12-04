@@ -683,7 +683,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(notebook.metadata.status, "COMPLETED")
         proposal = next(c for c in notebook.cells if c.metadata.get("kind") == "model_proposal")
         self.assertIn("The cell count stayed stable", proposal.source)
-        self.assertIn("report.md#model-interpretation", notebook.cells[-1].source)
+        self.assertIn('<a id="model-interpretation"></a>', notebook.cells[-1].source)
+        self.assertIn("The cell count stayed stable", notebook.cells[-1].source)
         report = json.loads((self.run / "report.json").read_text())
         key, = report["evidence"]
         self.assertEqual(cells[-1].metadata.evidence_id, key)
@@ -708,10 +709,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             metadata = json.loads(text["text"])
             returned = metadata.get("attached_image", metadata)
             self.assertEqual(returned["artifact_id"], item["artifact_id"])
-        markdown = (self.run / "report.md").read_text()
-        self.assertIn("## Figures", markdown)
-        for number, item in enumerate(rec["files"], 1):
-            self.assertIn(f"![Figure {number}]({item['path']})", markdown)
+        for item in rec["files"]:
+            self.assertIn(f"]({item['path']})", notebook.cells[-1].source)
         self.assertIn(f"![Archived figure 1]({named['path']})", "\n".join(
             cell.source for cell in notebook.cells if cell.metadata.get("kind") == "archived_figures"
         ))

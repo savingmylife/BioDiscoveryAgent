@@ -1,6 +1,6 @@
 """Human-readable views of recorded research and its sources."""
+import json
 import re
-from pathlib import Path
 from urllib.parse import quote
 
 
@@ -66,134 +66,142 @@ def labeled_synthesis(text):
     return text[:match.start()].rstrip(), match["hypothesis"], match["follow_up"]
 
 
-def report_markdown(report, manifest):
+def narrative_label(goal, english, chinese):
+    return chinese if re.search(r"[\u3400-\u9fff]", goal) and not re.search(r"[\u3040-\u30ff]", goal) else english
+
+
+def synthesis_context(report, manifest):
+    """Bound a prose-only request using existing verified records and active notes."""
+    settings = manifest["model_limits"]
+    output_tokens = min(settings["output_tokens"], 4096)
+    capacity = min(manifest["context_limits"]["context_chars"], settings["context_tokens"] - output_tokens - 1024)
+    labels = evidence_labels(report)
+    context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
+                   status=report["status"], questions=[], notes=[], evidence=[],
+                   scope="Selected recorded material. Some records may be omitted to fit the request.")
+    if len(json.dumps(context, ensure_ascii=False)) > capacity:
+        return None, output_tokens
+
+    def add(field, item):
+        context[field].append(item)
+        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+            context[field].pop()
+
+    questions = report["questions"]
+    for key in dict.fromkeys([*report["open_questions"], *questions]):
+        item = questions[key]
+        add("questions", dict(question=item["question"], status=item["status"]))
+    review_state, proposal = displayed_proposal(report)
+    if proposal:
+        context["proposal"] = dict(review_state=review_state, interpretation=proposal["interpretation"],
+                                   limitations=proposal["limitations"],
+                                   evidence=[labels[key] for key in proposal["evidence"] if key in labels])
+        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+            context.pop("proposal")
+    for note in report["research_notes"].values():
+        if note["status"] == "active":
+            add("notes", dict(kind=note["kind"], text=note["text"],
+                              evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
+    included = []
+    for key, record in reversed(list(report["evidence"].items())):
+        size = len(context["evidence"])
+        add("evidence", dict(id=labels[key], purpose=record["purpose"], scope=record["scope"],
+                             partial_result=bool(record.get("partial_result"))))
+        if len(context["evidence"]) > size:
+            included.append((context["evidence"][-1], record["facts"]))
+    for item, facts in included:
+        item["facts"] = facts
+        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+            item.pop("facts")
+    return context, output_tokens
+
+
+def synthesis_markdown(report):
+    def label(english, chinese):
+        return narrative_label(report["goal"], english, chinese)
+
     labels = evidence_labels(report)
     title, proposal = displayed_proposal(report)
-    questions = report["questions"]
-    question_labels = {key: f"Q{number:02d}" for number, key in enumerate(questions, 1)}
+    proposal_labels = {
+        "Reviewed model interpretation": "经模型评审的解读",
+        "Unreviewed model interpretation": "未经评审的模型解读",
+        "Model proposal awaiting approval": "待评审的模型解读",
+        "Model proposal returned for analysis": "退回补充分析的模型解读",
+    }
     notes = report["research_notes"]
-    names = {**labels, **question_labels, **{
-        key: f"Note {number:02d}" for number, key in enumerate(notes, 1)
-    }}
-    names.update({item["execution_id"]: f"R{item['execution_number']:03d}" for item in report["executions"]})
-    references = re.compile("|".join(re.escape(key) for key in names)) if names else None
+    note_labels = {"finding": "发现", "interpretation": "解释", "counterevidence": "反证",
+                   "hypothesis": "假设", "limitation": "局限"}
+    question_labels = {key: f"Q{number:02d}" for number, key in enumerate(report["questions"], 1)}
 
-    def prose(text):
-        return references.sub(lambda match: names[match[0]], text) if references else text
+    def refs(keys):
+        return evidence_links(keys, labels) if keys else label("No cited evidence", "无证据引用")
 
     def note_lines(*kinds):
-        items = []
-        for note in notes.values():
-            if note["status"] != "active" or note["kind"] not in kinds:
-                continue
-            links = evidence_links(note["evidence_ids"], labels)
-            question = question_labels.get(note.get("question_id"))
-            annotation = " · ".join(filter(None, (question, links or "No cited evidence")))
-            text = prose(note["text"]).replace("\n", "\n  ")
-            kind = note["kind"].capitalize()
-            items.append(f"- **{kind}** · {text}  \n  {annotation}")
-        return items
+        return [
+            f"- **{label(note['kind'].capitalize(), note_labels[note['kind']])}** · "
+            + note["text"].replace("\n", "\n  ") + "  \n  " + refs(note["evidence_ids"])
+            for note in notes.values() if note["status"] == "active" and note["kind"] in kinds
+        ]
 
-    design = manifest.get("design", {})
-    lines = ["# Research report", "", f"**{report['status']}** · {prose(report['reason'])}",
-             "", "## Research objective", "", report["goal"]]
-    for field in ("background", "constraints"):
-        if manifest.get(field):
-            lines += ["", manifest[field]]
-    lines += ["", "## Data overview", "",
-              f"- Input format · {manifest['format'].upper()}",
-              f"- Dataset file · `{Path(manifest['dataset']).name}`"]
-    for field, label in (("unit_field", "Experimental unit field"), ("group_field", "Grouping field"),
-                         ("batch_field", "Batch field"), ("reference", "Reference group"),
-                         ("target", "Target group"), ("paired", "Paired design"),
-                         ("independent_units", "Independent units")):
-        if field in design:
-            lines.append(f"- {label} · {design[field]}")
-    lines += ["", "[Declared design](design.json) · [Run configuration](workflow.json)",
-              "", "## Exploration", ""]
-    for key, question in questions.items():
-        lines.append(f"- **{question_labels[key]}** · {prose(question['question'])} ({question['status']})")
-    by_execution = {item.get("execution_id"): key for key, item in report["evidence"].items() if "execution_id" in item}
-    exploration = [item for item in report["executions"] if item["origin"] != "initialization"]
-    if questions and exploration:
-        lines.append("")
-    for item in exploration:
-        anchor = execution_anchor(item)
-        number = item["execution_number"]
-        key = by_execution.get(item["execution_id"])
-        evidence = f" · {evidence_links([key], labels)}" if key else ""
-        lines.append(f"- [R{number:03d}](research.ipynb#{anchor}) · {prose(item['purpose'])} "
-                     f"· {item['status'].replace('_', ' ')}{evidence}")
-    if not questions and not exploration:
-        lines.append("No research questions or analysis executions were recorded.")
-
-    lines += ["", "## Main findings", ""]
-    if findings := note_lines("finding", "interpretation", "counterevidence"):
-        lines += ["### Research notes", "", *findings, ""]
-    model_hypothesis = follow_up = ""
-    if proposal:
-        interpretation, model_hypothesis, follow_up = labeled_synthesis(prose(proposal["interpretation"]))
-        lines += ['<a id="model-interpretation"></a>', "", f"### {title}", "",
-                  interpretation_markdown(interpretation), ""]
-        if links := evidence_links(proposal["evidence"], labels):
-            lines += [f"Evidence · {links}"]
-    elif not findings:
-        lines.append("No model findings or final interpretation were recorded. See the evidence index for recorded output.")
-
-    lines += ["", "## Scientific hypotheses", ""]
-    hypotheses = note_lines("hypothesis")
-    if hypotheses:
-        lines += [*hypotheses, ""]
-    if model_hypothesis:
-        lines += [model_hypothesis, "", "[Model interpretation and cited evidence](#model-interpretation)"]
-    elif not hypotheses and proposal:
-        lines.append("See the [model interpretation](#model-interpretation) for hypotheses included in the synthesis.")
-    elif not hypotheses:
-        lines.append("No scientific hypotheses were recorded.")
-
-    lines += ["", "## Limitations and follow-up", ""]
-    if proposal:
-        lines += [prose(proposal["limitations"]), ""]
-    if limitations := note_lines("limitation"):
-        lines += [*limitations, ""]
-    if report["open_questions"]:
-        lines += ["### Open questions", "", *(
-            f"- **{question_labels[key]}** · {prose(questions[key]['question'])}"
-            for key in report["open_questions"]
-        ), ""]
-    if follow_up:
-        lines += ["### Model-proposed follow-up", "", follow_up]
-    elif proposal:
-        lines.append("See the [model interpretation](#model-interpretation) for any follow-up proposed by the model.")
-    elif not limitations and not report["open_questions"]:
-        lines.append("No limitations or follow-up were recorded.")
+    lines = [f"## {label('Research synthesis', '研究总结')}", "", f"**{report['status']}** · {report['reason']}"]
     if report.get("cleanup_error") and report["cleanup_error"] != report["reason"]:
-        lines += ["", prose(report["cleanup_error"])]
+        lines += ["", report["cleanup_error"]]
 
-    figures = [(labels[key], record, item) for key, record in report["evidence"].items()
-               for item in png_figures(record)]
-    if figures:
-        lines += ["", "## Figures", ""]
-        for number, (label, record, item) in enumerate(figures, 1):
-            caption = f"Figure {number}"
-            lines += [figure_markdown(item, caption), "",
-                      f"**{caption}** · {prose(record['purpose'])} · [{label}](#evidence-{label.lower()})", ""]
+    summary = report.get("summary", {})
+    if summary.get("status") == "completed":
+        visible_ids = set(summary["evidence"])
+        text = re.sub(r"(?<![\w#-])(?:\[)?(E[0-9]+)(?:\])?(?![\w(-])",
+                      lambda match: f"[{match[1]}](#evidence-{match[1].lower()})"
+                      if match[1] in visible_ids else match[0], summary["text"])
+        lines += ["", f"### {label('Model summary after budget exhaustion', '预算耗尽后的模型总结')}", "", text]
+    elif summary:
+        lines += ["", label("The separate summary was unavailable. The recorded research is listed below.",
+                            "独立总结未生成。以下为已记录的研究内容。")]
+
+    lines += ["", f"### {label('Main findings and interpretation', '主要发现与生物学解释')}", ""]
+    findings = note_lines("finding", "interpretation", "counterevidence")
+    lines += findings
+    hypothesis = follow_up = ""
+    if proposal:
+        interpretation, hypothesis, follow_up = labeled_synthesis(proposal["interpretation"])
+        lines += ["", '<a id="model-interpretation"></a>', "", f"#### {label(title, proposal_labels[title])}", "",
+                  interpretation_markdown(interpretation), "", refs(proposal["evidence"])]
+    elif not findings and summary.get("status") != "completed":
+        lines.append(label("No model interpretation was recorded. See the evidence below.",
+                           "未记录模型解读。实际计算输出见下方证据。"))
+
+    hypotheses = note_lines("hypothesis")
+    if hypothesis or hypotheses:
+        lines += ["", f"### {label('Scientific hypotheses', '科学假设')}", "", *hypotheses]
+        if hypothesis:
+            lines += [hypothesis, "", refs(proposal["evidence"])]
+
+    lines += ["", f"### {label('Limitations and open questions', '局限与未解决问题')}", ""]
+    if proposal:
+        lines += [proposal["limitations"], ""]
+    limitations = note_lines("limitation")
+    lines += limitations
+    for key in report["open_questions"]:
+        lines.append(f"- **{question_labels[key]}** · {report['questions'][key]['question']}")
+    if follow_up:
+        lines += ["", f"#### {label('Model-proposed follow-up', '模型提出的后续方向')}", "", follow_up]
+    if not (proposal or limitations or report["open_questions"]) and summary.get("status") != "completed":
+        lines.append(label("No limitations or open questions were recorded.", "未记录局限或未解决问题。"))
+
     if labels:
-        lines += ["", "## Evidence index", ""]
+        lines += ["", '<a id="evidence-index"></a>', "", f"### {label('Evidence index', '证据索引')}", ""]
     for key, record in report["evidence"].items():
-        label = labels[key]
+        evidence = labels[key]
         links = []
         if "execution_number" in record:
-            links.append(f"[Notebook](research.ipynb#{execution_anchor(record)})")
+            links.append(f"[{label('Analysis cell', '分析单元')}](#{execution_anchor(record)})")
         if "script" in record:
-            links.append(f"[R script]({quote(record['script'])})")
+            links.append(f"[R {label('script', '脚本')}]({quote(record['script'])})")
         if path := record.get("transcript") or record.get("artifact"):
-            links.append(f"[Recorded output]({quote(path)})")
-        links.extend(f"[{file['name']}]({quote(file['path'])})" for file in record.get("files", []))
-        links_text = " · ".join(links)
-        scope = " · Partial output before an R error" if record.get("partial_result") else ""
-        lines.append(f'- <a id="evidence-{label.lower()}"></a>**{label}** · {prose(record["purpose"])}'
-                     + scope
-                     + (f" · {links_text}" if links_text else ""))
-    lines += ["", "[Research notebook](research.ipynb) · [Machine-readable report](report.json)"]
-    return "\n".join(lines) + "\n"
+            links.append(f"[{label('Recorded output', '原始输出')}]({quote(path)})")
+        links.extend(f"[{item['name']}]({quote(item['path'])})" for item in record.get("files", []))
+        scope = label(" · Partial output before an R error", " · R 报错前的部分输出") if record.get("partial_result") else ""
+        lines.append(f'- <a id="evidence-{evidence.lower()}"></a>**{evidence}** · {record["purpose"]}'
+                     + scope + (" · " + " · ".join(links) if links else ""))
+    lines += ["", f"[{label('Machine-readable report', '机器可读报告')}](report.json)"]
+    return "\n".join(lines)

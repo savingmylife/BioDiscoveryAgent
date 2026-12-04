@@ -12,7 +12,8 @@ from langgraph.graph import END, START, StateGraph
 
 from .model import (
     EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, REVIEW,
-    SKILL, SKILL_RESOURCE, ConfiguredModel, ModelProtocolError, append_trace, redact_credentials, retryable_request,
+    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, append_trace, redact_credentials,
+    retryable_request,
 )
 from ..literature import search_literature
 from .artifacts import view_file
@@ -285,7 +286,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     note_count = settings["context_notes"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE]),
-                      MEMORY, READ, OUTPUT, *([LITERATURE] if manifest.get("literature") else []), FINISH, REVIEW])
+                      MEMORY, WRITE_NOTES, READ, OUTPUT, *([LITERATURE] if manifest.get("literature") else []),
+                      FINISH, REVIEW])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     schemas["read_artifact"]["properties"]["limit"]["maximum"] = settings["page_rows"]
     schemas["read_memory"]["properties"]["limit"]["maximum"] = settings["memory_page_records"]
@@ -652,6 +654,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["active_guide"] = guide_excerpt(args["name"], result, state["calls"])
             elif name == "read_memory":
                 result = read_memory(state, args)
+            elif name == "write_research_notes":
+                result = {}
             elif name == "read_execution_output":
                 try:
                     execution = memory.read_memory(args["execution_id"])

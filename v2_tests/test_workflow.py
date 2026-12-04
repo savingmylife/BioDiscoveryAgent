@@ -91,7 +91,9 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["returned_proposal"]["limitations"], "No observation.")
-        self.assertIn("No observation.", (self.out / "report.md").read_text())
+        notebook = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertIn("No observation.", notebook.cells[-1].source)
+        self.assertFalse((self.out / "report.md").exists())
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-2][1]])
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-1][1]])
         self.assertEqual(report["open_questions"], list(report["questions"]))
@@ -135,6 +137,57 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["questions"], {})
         self.assertEqual(report["research_notes"], {})
         self.assertTrue(all(turn[2]["result"]["is_error"] for turn in model.turns[1:4]))
+
+    def test_independent_note_write_and_revision_share_evidence_and_versions(self):
+        refs = {}
+
+        def write(ctx):
+            refs["question"] = next(iter(ctx["questions"]))
+            refs["evidence"] = next(iter(ctx["evidence"]))
+            return "write_research_notes", dict(notes=[dict(
+                kind="finding", text="A bibliography was retrieved.",
+                question_id=refs["question"], evidence_ids=[refs["evidence"]],
+            )])
+
+        def revise(ctx):
+            refs["note"] = next(note["record_id"] for note in ctx["research_notes"] if note["kind"] == "finding")
+            return "write_research_notes", dict(notes=[dict(
+                kind="finding", note_id=refs["note"], reason="Narrow the wording.",
+                text="One bibliographic record was retrieved.",
+                question_id=refs["question"], evidence_ids=[refs["evidence"]],
+            )])
+
+        def models_read_original(ctx):
+            return "read_memory", dict(record_id=refs["note"], version=1)
+
+        model = Actions([
+            question, action("search_literature", query="fixture query", limit=1), write,
+            action("write_research_notes", notes=[dict(kind="limitation", text="Do not save this batch."),
+                                                  dict(kind="finding", text="Invalid evidence.",
+                                                       evidence_ids=["unknown"])]),
+            incomplete, revise, models_read_original, accept,
+        ])
+        with patch("biodiscovery.v2.workflow.search_literature", return_value={
+            "records": [{"title": "Fixture", "abstract": None}],
+        }):
+            report = self.study(model, literature=True)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(list(report["research_notes"]), [refs["note"]])
+        self.assertTrue(model.turns[4][2]["result"]["is_error"])
+        self.assertIn("write_research_notes", [tool["name"] for tool in model.turns[5][1]])
+        for turn, version in ((3, 1), (6, 2)):
+            saved, = json.loads(model.turns[turn][2]["result"]["content"])["research_notes"]
+            self.assertEqual((saved["record_id"], saved["version"]), (refs["note"], version))
+        original, = json.loads(model.turns[7][2]["result"]["content"])["records"]
+        self.assertEqual((original["version"], original["text"]), (1, "A bibliography was retrieved."))
+        latest = report["research_notes"][refs["note"]]
+        self.assertEqual((latest["version"], latest["reason"]), (2, "Narrow the wording."))
+        self.assertEqual(latest["evidence_ids"], [refs["evidence"]])
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        notes = [cell for cell in book.cells if cell.metadata.get("kind") == "model_research_note"]
+        self.assertEqual([cell.metadata.version for cell in notes], [1, 2])
+        self.assertTrue(all(cell.metadata.evidence_ids == [refs["evidence"]] for cell in notes))
+        self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], len(model.turns))
 
     def test_critic_can_use_last_call_for_lookup(self):
         model = Actions([incomplete, action("read_memory", kind="critique"),
