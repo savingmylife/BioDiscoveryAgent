@@ -2,18 +2,18 @@
 
 ## 项目目标
 
-BioDiscoveryAgent V2 是用户研究方向引导的单 Agent 科研系统，不是固定生信流水线。用户提供目标、背景、数据、已知设计及约束。模型自主认识数据、提出问题、选择方法、解释真实结果、修正假设和决定何时停止；Controller 只负责执行、权限、预算、状态及真实记录。允许阴性结果、证据不足和放弃假设。不得硬编码候选基因、细胞类型、疾病、通路、分析顺序或强制 Skill。
+BioDiscoveryAgent V2 是用户研究方向引导的单 Agent 科研系统，不是固定生信流水线。用户提供目标、背景、数据、已知设计及约束。自由探索是科研设计的首要原则。模型自主认识数据、提出问题、选择方法、解释真实结果、修正假设和决定何时停止；Controller 只负责执行、权限、预算、状态及真实记录。允许阴性结果、证据不足和放弃假设。不得硬编码候选基因、细胞类型、疾病、通路、分析顺序或强制 Skill。
 
 Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat/RDS；H5AD 保留既有 trusted 元数据兼容路径，不声称支持完整表达分析。
 
 ## 架构与关键契约
 
-重构基准 `4f93f0e`。完整目标设计见 `docs/ARCHITECTURE.md`，当前实施范围和验收见 `docs/ROADMAP.md`。设计目标不等于已经实现。以实际源码和测试为准。
+自由探索模式基准 `10cb0af`。完整目标设计见 `docs/ARCHITECTURE.md`，当前实施范围和验收见 `docs/ROADMAP.md`。设计目标不等于已经实现。以实际源码和测试为准。
 
 - 保留单 Agent、LangGraph `START → decide → apply → decide / END`、原生 Tool Calling、持久化 IRkernel、Agent Skills、SQLite、nbformat 和执行隔离。完整工具响应可包含多个经校验的行动，按模型给出的顺序串行执行。依赖未知结果或新 ID 时，模型先等待反馈。可恢复的请求失败有限重试并计入预算。Plan 与可选 Critic 是职责，模型可继续科研工具或自主结束。
 - 通用 RDS 默认只初始化计算环境、加载 `obj` 与 `design`、进行必要技术检查；不自动生成 metadata、细胞组成、分组等科研摘要。模型自行决定如何观察。`initial_observation.R` 保留为可选参考，不作为启动依赖。允许直接 `execute_r`，不要求先规划或加载 Skill。
 - Skill 启动只索引名称与描述，正文及资源按需读取；允许零个 Skill 或自主代码。使用当前 R 会话，不要求重新寻找、读取 RDS 或启动其他 R 进程。
-- Context 保留目标、约束、对象绑定、当前问题、实际近期反馈及相关科研发现；大结果按需访问。区分 LangGraph 调度状态、R 内存、SQLite 科研记录，不把检查点当作 Kernel 恢复。
+- Context 保留目标、约束、对象绑定、当前问题、实际近期反馈及相关科研发现；完整表达矩阵、metadata 和中间对象留在持久 R Kernel，由模型通过代码操作。大型输出保存在本地，按需分页读取。区分 LangGraph 调度状态、R 内存、SQLite 科研记录，不把检查点当作 Kernel 恢复。
 - Notebook 是主要科研审查产物：有效 run 创建后立即生成，增量保存真实代码、结果、错误、明确的研究目的与模型显式解释；不编造推理，不索取隐藏思维链。统一执行 ID、cell、产物和证据引用，提供可配置输入路径与重放说明。
 - 模型解释与程序真实记录分离，旧假设与反证保留版本。Critic 可查看既有证据、继续计算或退回分析。模型可提交明确标记的未评审解释；预算耗尽保留现有成果及开放问题。
 
@@ -32,7 +32,6 @@ Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat
 | `biodiscovery/v2/metadata.R` | trusted 元数据 `inspect_design` / `compare_yield` |
 | `biodiscovery/v2/skills.py`、`skills/` | `Skills`、索引、方法学知识及资源 |
 | `biodiscovery/v2/artifacts.py` | `archive_file`、`view_file`，产物归档与有界读取 |
-| `biodiscovery/v2/release.py` | `ReleaseCheck`，V2 请求与可读输出的外发检查 |
 | `biodiscovery/v2/isolation.py` | `Limits`、`isolated_command`，隔离与资源限制 |
 | `biodiscovery/memory.py` | `Memory`，按 run 隔离的版本化 SQLite 科研记录 |
 | `biodiscovery/literature.py` | Europe PMC 真实检索 |
@@ -46,7 +45,7 @@ V1 历史实现及 `v1_tests/` 保留；非共享接口改动或用户明确要�
 
 - 核对实验单位、重复/配对、混杂、assay/layer、效应量及多重检验。不将细胞视作独立生物学重复。真实文献来自实际检索；不虚构数值、结果或机制。同一数据的不同分析不等于独立验证。
 - 原始数据只读，保护用户修改和历史产物。无人值守自由代码必须实际隔离及受资源限制；隔离失败不自动降级。reviewed 是逐 cell 人工审批，不是沙箱；trusted 只执行固定可信计算。
-- 不向 Kernel 暴露秘密，不向模型发送可识别患者信息、完整矩阵或未经授权的内容。发送前隐私保护与日志脱敏不同；不假定提示词可完全防止泄露。不擅自安装/升级、修改全局环境、联网外传或增加费用预算。
+- 启动时告知用户，已授权的研究数据及结果可能发送给配置的模型服务。授权范围内可查询表达矩阵、细胞或供者记录、统计和图像。数据授权由调用者核对，默认路径不以科研字段或标签识别授权。Kernel 不接收 API 凭据，限制访问输入以外的用户文件。不擅自安装、改变环境或扩大数据及费用授权。
 - 真实代码、输出、环境和来源可追溯；普通 R 错误可能留下部分状态，超时/崩溃不盲目重试。Hash 一致和 Critic 通过不是科学事实验证。
 
 ## 当前重构纪律

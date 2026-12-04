@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import shutil
 import subprocess
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ from unittest.mock import PropertyMock, patch
 import httpx2 as httpx
 import nbformat
 from anthropic import Anthropic
+from langgraph.checkpoint.sqlite import SqliteSaver
 from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
 from nbclient import NotebookClient
 
@@ -59,23 +61,24 @@ class CliIntegration(unittest.TestCase):
                 self.assertEqual(manifest["limits"]["threads"], 2)
                 self.assertEqual(manifest["execution"], "isolated")
 
-    def test_cli_prints_safety_diagnostics_without_matched_value(self):
+    def test_cli_notifies_user_of_authorized_transfers_at_start(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             dataset = root / "study.rds"
             dataset.touch()
-            marker = "fixture-private-value"
-            design = root / "design.json"
-            design.write_text(json.dumps({"private_identifiers": [marker]}))
             stderr = io.StringIO()
-            with patch("biodiscovery.agent.ConfiguredModel", return_value=Actions([])), redirect_stderr(stderr):
-                status = main([str(dataset), str(root / "run"), "--mode", "trusted", "--design", str(design),
-                               "--research-goal", marker, "--use-configured-model"])
-        self.assertEqual(status, 1)
-        self.assertIn("stop_phase=model_request", stderr.getvalue())
-        self.assertIn("error_type=ReleaseBlocked", stderr.getvalue())
-        self.assertIn("safety_rule=private_identifier", stderr.getvalue())
-        self.assertNotIn(marker, stderr.getvalue())
+            driver = Actions([incomplete, accept])
+
+            def configured_model():
+                self.assertIn("may be sent to the configured model service", stderr.getvalue())
+                self.assertIn("without per-request approval", stderr.getvalue())
+                return driver
+
+            with patch("biodiscovery.agent.ConfiguredModel", side_effect=configured_model), redirect_stderr(stderr):
+                status = main([str(dataset), str(root / "run"), "--mode", "trusted",
+                               "--research-goal", "Inspect obj@meta.data", "--use-configured-model"])
+        self.assertEqual(status, 0)
+        self.assertEqual(driver.turns[0][0]["goal"], "Inspect obj@meta.data")
 
     def test_reviewed_refusal_precedes_generated_cell(self):
         def request(ctx):
@@ -311,6 +314,50 @@ class CovidRun08Integration(unittest.TestCase):
         self.assertIn("Invalid tool parameters", requests[6]["messages"][-1]["content"][0]["content"])
         self.assertIn("44721", trace[-2]["result"]["content"])
         self.assertIn("TRUE", trace[-1]["result"]["content"])
+
+
+    @unittest.skipUnless(os.getenv("BDA_TEST_COVID_RUN08_KERNEL"), "select a local isolated R kernel")
+    def test_run10_slot_access_and_authorized_expression_and_metadata_reach_model(self):
+        repo = Path(__file__).resolve().parents[1]
+        original = repo / "outputs/covid19_run10"
+        manifest = json.loads((original / "workflow.json").read_text())
+
+        class Replay(Actions):
+            def turn(self, ctx, tools, last):
+                if not self.turns:
+                    self.turns.append((ctx, tools, last))
+                    return batch, None
+                return super().turn(ctx, tools, last)
+
+        follow = (
+            'print(obj@meta.data[1:2, "donor_id", drop=FALSE]); '
+            'piece <- as.matrix(SeuratObject::LayerData(obj, assay="RNA", layer="counts")[1:2, 1:2]); '
+            'print(piece); cat("matrix dimensions:", dim(piece))'
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp = Path(tmp)
+            checkpoint = tmp / "graph.sqlite"
+            shutil.copyfile(original / "graph.sqlite", checkpoint)
+            with SqliteSaver.from_conn_string(str(checkpoint)) as saver:
+                state = saver.get({"configurable": {"thread_id": manifest["run_id"]}})["channel_values"]
+            batch = state["actions"]
+            source = next(call["input"]["code"] for call in batch if call["name"] == "execute_r")
+            self.assertIn("obj@meta.data", source)
+            model = Replay([action("execute_r", code=follow, purpose="Inspect authorised cell and donor data", files=[]),
+                            incomplete, accept])
+            design = {name: value for name, value in manifest["design"].items() if name != "public_labels"}
+            report = run_study(repo / "example/covid19.rds", tmp / "run", "Inspect authorised Seurat data", design, model,
+                               mode="isolated", kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"], budget=4)
+            book = nbformat.read(tmp / "run/research.ipynb", as_version=4)
+            nbformat.validate(book)
+            sources = [cell.source for cell in book.cells if cell.metadata.get("origin") == "model"]
+            self.assertEqual(sources, [source, follow])
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        reply = model.turns[2][2]["result"]
+        self.assertFalse(reply["is_error"])
+        text = json.loads(reply["content"])["facts"]["output"]
+        self.assertIn("donor_id", text)
+        self.assertIn("matrix dimensions: 2 2", text)
 
 
 @unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")
@@ -621,16 +668,16 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertTrue(any("image/png" in out.get("data", {}) for out in replay_cell.outputs))
         self.assertEqual(digest(path), original_notebook)
 
-    def test_sdk_receives_approved_labels_in_r_text_and_artifact_pages(self):
+    def test_sdk_receives_authorized_labels_and_individual_records_without_allowlist(self):
         labels = ["COVID-19", "Lung", "CXCL10", "CD4 T cell", "Healthy Control", "Treatment"]
         design = dict(disease=labels[0], tissue=labels[1], marker=labels[2], cell_type=labels[3],
-                      reference=labels[4], target=labels[5], public_labels=labels)
+                      reference=labels[4], target=labels[5])
         code = ('labels <- unlist(design[c("disease","tissue","marker","cell_type","reference","target")]); '
-                'cat(labels); write.csv(data.frame(label=labels), "labels.csv", row.names=FALSE)')
+                'cat(labels); write.csv(data.frame(donor_id=paste0("donor", seq_along(labels)), label=labels), "labels.csv", row.names=FALSE)')
         steps = iter([
             action("execute_r", purpose="Read aggregate labels", code=code, files=["labels.csv"]),
             lambda ctx: ("read_artifact", dict(evidence_id=next(iter(ctx["evidence"])), name="labels.csv",
-                                               offset=0, limit=6, columns=["label"])),
+                                               offset=0, limit=6, columns=["donor_id", "label"])),
             incomplete, accept,
         ])
         requests = []
@@ -660,78 +707,63 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         page = json.loads(requests[2]["messages"][-1]["content"][0]["content"])["facts"]
         self.assertTrue(all(label in r_text for label in labels))
         self.assertEqual([row["label"] for row in page["rows"]], labels)
+        self.assertEqual(page["rows"][0]["donor_id"], "donor1")
 
-    def test_sdk_does_not_receive_recognizable_private_or_raw_output(self):
-        marker = "private-local-value"
-        design = {"private_identifiers": [marker], "target": "local-contrast-label"}
-        cases = [
-            ("late-value", 'cat(strrep("x", 6100), design$private_identifiers[[1]])', [], None, marker),
-            ("contrast", "cat(design$target)", [], None, design["target"]),
-            ("barcode", 'cat(paste0(strrep("A", 16), "-1"))', [], None, "A" * 16 + "-1"),
-            ("credential", 'cat(paste("Bearer", "fixture-private-token"))', [], None, "Bearer fixture-private-token"),
-            ("table", 'write.csv(data.frame(value=c("public", design$private_identifiers[[1]])), '
-                      '"values.csv", row.names=FALSE)', ["values.csv"], "values.csv", marker),
-        ]
-        for label, code, files, filename, local_value in cases:
-            with self.subTest(label=label):
-                requests = []
+    def test_configured_credential_is_excluded_from_sdk_payload_and_tool_execution(self):
+        secret = "fixture-account-secret"
+        requests = []
+        steps = iter([
+            action("execute_r", purpose="Inspect the clean kernel environment", files=[],
+                   code='stopifnot(Sys.getenv("ANTHROPIC_API_KEY") == ""); cat(paste0("fixture-account-", "secret"))'),
+            action("execute_r", purpose="Exercise the credential guard", files=[], code=f'cat("{secret}")'),
+            incomplete, accept,
+        ])
 
-                def respond(request):
-                    payload = json.loads(request.content)
-                    requests.append(payload)
-                    if len(requests) == 1:
-                        name, args = "execute_r", dict(purpose="Inspect fixture output", code=code, files=files)
-                    else:
-                        context = json.loads(payload["messages"][0]["content"])
-                        name, args = "read_artifact", dict(evidence_id=next(iter(context["evidence"])),
-                            name=filename, offset=0, limit=1, columns=["value"])
-                    return httpx.Response(200, json=dict(
-                        id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
-                        content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=args)],
-                        usage=dict(input_tokens=12, output_tokens=7)))
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            ctx = json.loads(payload["messages"][0]["content"])
+            name, args = next(steps)(ctx)
+            return httpx.Response(200, json=dict(id="msg", type="message", role="assistant", model="fixture",
+                stop_reason="tool_use",
+                content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=args)],
+                usage=dict(input_tokens=12, output_tokens=7)))
 
-                model = object.__new__(ConfiguredModel)
-                model.name = "fixture"
-                run = self.root / label
-                with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
-                               http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
-                    report = run_study(self.data, run, "Check outbound inspection", design, model, mode="reviewed",
-                                       approve=lambda *args: True, kernel=self.kernel)
-                self.assertEqual(report["status"], "HUMAN_REQUIRED", report)
-                self.assertEqual(report["stop_phase"], "tool_output")
-                self.assertEqual(report["error_type"], "ReleaseBlocked")
-                rule = {"contrast": "local_design_value", "credential": "credential"}.get(label, "private_identifier")
-                self.assertEqual(report["safety_rule"], rule)
-                self.assertEqual(len(requests), 2 if filename else 1)
-                self.assertNotIn(local_value, json.dumps(requests))
-                self.assertNotIn(local_value, (run / "model_turns.jsonl").read_text())
-                tool_log = run / "tool_calls.jsonl"
-                if tool_log.exists():
-                    self.assertNotIn(local_value, tool_log.read_text())
-                evidence, = report["evidence"].values()
-                source = evidence["files"][0]["path"] if filename else evidence["transcript"]
-                self.assertIn(local_value, (run / source).read_text())
+        model = object.__new__(ConfiguredModel)
+        model.name = "fixture"
+        with patch.dict(os.environ, {"ANTHROPIC_API_KEY": secret}), Anthropic(
+            api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+            http_client=httpx.Client(transport=httpx.MockTransport(respond)),
+        ) as model.client:
+            report = run_study(self.data, self.run, "Inspect obj@meta.data", {}, model, mode="reviewed",
+                               approve=lambda *args: True, kernel=self.kernel, budget=4)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        self.assertNotIn(secret, json.dumps(requests))
+        self.assertNotIn(secret, (self.run / "model_turns.jsonl").read_text())
+        self.assertNotIn(secret, (self.run / "tool_calls.jsonl").read_text())
+        self.assertIn("[redacted]", requests[1]["messages"][-1]["content"][0]["content"])
+        self.assertIn("Remove the configured API credential", requests[2]["messages"][-1]["content"][0]["content"])
+        self.assertEqual(len([cell for cell in report["executions"] if cell["origin"] == "model"]), 1)
 
-    def test_matrix_output_is_withheld_and_model_can_query_same_session(self):
+    def test_matrix_output_pages_and_same_session_query(self):
         model = Actions([
             action("execute_r", code="m <- matrix(1:6, nrow=2); print(m)", purpose="View values", files=[]),
-            action("read_memory", kind="analysis"),
+            lambda ctx: ("read_execution_output", dict(
+                execution_id=ctx["history"][-1]["execution_id"], offset=0, limit=16)),
             action("execute_r", code="print(dim(m))", purpose="View shape", files=[]),
             incomplete, accept,
         ])
-        report = run_study(self.data, self.run, "Check output scope", {}, model, mode="reviewed",
+        report = run_study(self.data, self.run, "Check authorized matrix output", {}, model, mode="reviewed",
                            approve=lambda *args: True, kernel=self.kernel, budget=5)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         reply = model.turns[1][2]["result"]
-        self.assertTrue(reply["is_error"])
-        self.assertIn("group-level summaries", reply["content"])
-        self.assertEqual(json.loads(reply["content"])["status"], "output_restricted")
-        records = json.loads(model.turns[2][2]["result"]["content"])["records"]
-        self.assertEqual(records[0]["status"], "output_restricted")
-        self.assertNotIn("excerpt", records[0])
+        self.assertFalse(reply["is_error"])
+        self.assertIn("[,1]", reply["content"])
+        page = json.loads(model.turns[2][2]["result"]["content"])
+        self.assertEqual(len(page["text"]), 16)
+        self.assertEqual(page["next_offset"], 16)
         self.assertIn("[1] 2 3", model.turns[3][2]["result"]["content"])
-        self.assertNotIn("[,1]", json.dumps(model.turns))
-        self.assertEqual(len(report["evidence"]), 1)
+        self.assertEqual(len(report["evidence"]), 2)
 
     def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
         def execute(code):
@@ -859,7 +891,8 @@ class IsolatedCliTest(unittest.TestCase):
             action("execute_r", purpose="Observe the loaded data and verify read-only inputs", files=[], code=(
                 'stopifnot(file.access(Sys.getenv("BDA_DATASET"), 2L) != 0L, '
                 'file.access(Sys.getenv("BDA_DESIGN"), 2L) != 0L, '
-                'Sys.getenv("ANTHROPIC_API_KEY") == ""); '
+                'Sys.getenv("ANTHROPIC_API_KEY") == "", '
+                f'!file.exists({json.dumps(str(repo / ".gitignore"))})); '
                 'initial_cells <- ncol(obj); print(dim(obj))')),
             action("execute_r", purpose="Exercise error recovery", files=[],
                    code='saved_cells <- initial_cells; stop("repair this query")'),
@@ -875,7 +908,7 @@ class IsolatedCliTest(unittest.TestCase):
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model), patch(
                     "biodiscovery.agent.approve_cell", side_effect=AssertionError("Unexpected manual approval")):
                 status = main([str(dataset), str(run), "--research-goal", "Verify autonomous R execution",
-                               "--memory-mb", "4096", "--budget", "7", "--use-configured-model"])
+                               "--memory-mb", "4096", "--capture-mb", "2", "--budget", "7", "--use-configured-model"])
             report = json.loads((run / "report.json").read_text())
             self.assertEqual(status, 0, report["reason"])
             self.assertEqual(report["status"], "INSUFFICIENT_DATA")
@@ -915,7 +948,9 @@ class IsolatedCliTest(unittest.TestCase):
             run = Path(td)/"run"
             data = Path(td) / "study.rds"
             create_seurat_fixture(data, os.environ["BDA_TEST_R_KERNEL"])
-            with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=model), patch.dict(
+                os.environ, {"BDA_OUTPUT_CHARS": "6000"},
+            ):
                 main([str(data), str(run), "--research-goal", "Check object stability",
                       "--kernel", os.environ["BDA_TEST_R_KERNEL"], "--memory-mb", "3584", "--use-configured-model"])
             report = json.loads((run/"report.json").read_text())

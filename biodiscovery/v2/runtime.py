@@ -20,9 +20,6 @@ from .artifacts import archive_file, fingerprint_file
 from .notebook import ResearchNotebook
 
 
-OUTPUT_CAPTURE_BYTES = 2 << 20
-
-
 class StartupError(ValueError):
     pass
 
@@ -47,7 +44,7 @@ class BoundedClient(NotebookClient):
     def process_message(self, msg, cell, cell_index):
         if msg["msg_type"] in {"display_data", "execute_result", "stream", "error", "update_display_data", "comm_msg", "comm_open"}:
             self.output_size += len(json.dumps(msg["content"])) + sum(len(b) for b in msg.get("buffers", []))
-            if self.output_size > OUTPUT_CAPTURE_BYTES:
+            if self.output_size > self.output_limit:
                 # Keep draining IOPub until idle. Preserve the session and withhold
                 # the incomplete capture from the model.
                 return None
@@ -103,7 +100,7 @@ class RRuntime:
         self.stack = ExitStack()
         self.client = None
         self.inputs = None
-        self.output_chars = 6000
+        self.output_chars = 24000
         self.closed = False
         self.usable = True
         self.notebook = notebook or ResearchNotebook(workspace, kernel)
@@ -123,7 +120,7 @@ class RRuntime:
             self.client.execute_cell(cell, index)
             cell.metadata["status"] = "completed"
         except CellExecutionError as error:
-            if self.client.output_size > OUTPUT_CAPTURE_BYTES and allow_code_error:
+            if self.client.output_size > self.client.output_limit and allow_code_error:
                 cell.metadata["status"] = "output_restricted"
             else:
                 cell.metadata.update(status="code_error", error=str(error.evalue)[:1500])
@@ -134,10 +131,10 @@ class RRuntime:
             cell.metadata.update(status=execution_status(error), error=type(error).__name__)
             raise
         else:
-            if self.client.output_size > OUTPUT_CAPTURE_BYTES:
+            if self.client.output_size > self.client.output_limit:
                 cell.metadata["status"] = "output_restricted"
                 if not allow_code_error:
-                    raise StartupError("R initialization exceeded the 2 MiB output capture limit.")
+                    raise StartupError(f"R initialization exceeded the {self.limits.capture_mb} MiB output capture limit.")
         finally:
             self.notebook.save()
         return script, cell
@@ -147,6 +144,7 @@ class RRuntime:
         self.client = BoundedClient(self.book, kernel_name=self.kernel, startup_timeout=30,
                                     timeout=limits.timeout, allow_errors=False, store_widget_state=False,
                                     shutdown_kernel="immediate")
+        self.client.output_limit = limits.capture_mb << 20
         manager = self.client.create_kernel_manager()
         manager.autorestart = False
         try:
@@ -236,7 +234,7 @@ class RRuntime:
             raise RuntimeError("Cannot restart an initialized or failed R session")
         manifest_path = self.root / "workflow.json"
         manifest = json.loads(manifest_path.read_text())
-        self.output_chars = manifest.get("context_limits", {}).get("output_chars", 6000)
+        self.output_chars = manifest.get("context_limits", {}).get("output_chars", self.output_chars)
         dataset = Path(manifest["dataset"])
         if digest(dataset) != manifest["sha256"]:
             raise ValueError("Input fingerprint changed")

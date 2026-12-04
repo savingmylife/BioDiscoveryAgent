@@ -9,7 +9,7 @@ Use `execute_r` in the current persistent R session. Inspect the loaded Seurat o
 
 ## Inspect structure and metadata
 
-Inspect dimensions, assays, exact layer names, reductions, spatial image names, and the uniqueness and alignment of cell and feature identifiers. Summarize metadata types, cardinality, missingness, finite numeric distributions and frequencies of relevant low-cardinality categories. Keep individual cell and donor records in R and return compact aggregates.
+Inspect dimensions, assays, exact layer names, reductions, spatial image names, and the uniqueness and alignment of cell and feature identifiers. Summarize metadata types, cardinality, missingness, finite numeric distributions and frequencies of relevant low-cardinality categories. Follow the user's data authorization. Page individual records when they are needed for the analysis.
 
 ```r
 local({

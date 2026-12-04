@@ -13,7 +13,7 @@ Use `execute_r` in the current persistent R session and preserve the loaded `obj
 - Select cells from `obj[[]]` using verified fields and values. Combine filters with AND across fields and OR within a field. Exclude missing filter values and record exclusions. All cells are eligible without filters. Resolve missing grouping values explicitly. Use a pooled summary when grouping is unnecessary.
 - Match exact feature identifiers and cell IDs to the layer. Report absent features and how many selected cells the layer lacks. Summarize the intersection and report an empty intersection as unavailable.
 
-The example defines a reusable helper in the live session. Call it with the verified assay and layer names, exact feature IDs, and selected cell IDs (or all metadata row names for an unfiltered query). Pass verified grouping columns, for example the value of `design$group_field` after checking the mapping. Keep donor-level rows and cell IDs in R and print only relevant nonidentifying aggregates.
+The example defines a reusable helper in the live session. Call it with the verified assay and layer names, exact feature IDs, and selected cell IDs (or all metadata row names for an unfiltered query). Pass verified grouping columns, for example the value of `design$group_field` after checking the mapping. Inspect authorized cell and donor rows as needed, and page results to fit the model context.
 
 ```r
 summarize_expression <- function(assay, layer, features, selected_cells,

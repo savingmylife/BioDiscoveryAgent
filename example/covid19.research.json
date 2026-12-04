@@ -6,10 +6,6 @@
     "unit_field": "donor_id",
     "group_field": "disease",
     "reference": "normal",
-    "target": "COVID-19",
-    "public_labels": [
-      "COVID-19",
-      "normal"
-    ]
+    "target": "COVID-19"
   }
 }

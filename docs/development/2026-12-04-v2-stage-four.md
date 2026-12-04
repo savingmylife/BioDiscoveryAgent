@@ -35,25 +35,22 @@ export BDA_BWRAP=/home/giselle/miniconda3/envs/AIDD/lib/node_modules/@openai/cod
 
 当前环境、启动命令和 COVID-19 离线验收见[正式运行环境](../ENVIRONMENT.md)。上方命令记录当时的工程验收环境。
 
-使用用户选定的公开或获准、已去标识化的 Seurat RDS。研究 JSON 只写研究方向、已有背景、用户已知的设计和约束。预期结果、预置分析顺序和独立评审答案留在运行输入之外。将下列占位内容改为本次实验的实际信息。
+使用用户选定且获准发送给配置服务的 Seurat RDS。研究 JSON 只写研究方向、已有背景、用户已知的设计和约束。预期结果、预置分析顺序和独立评审答案留在运行输入之外。将下列占位内容改为本次实验的实际信息。
 
 ```json
 {
   "goal": "<本次研究方向>",
   "background": "<可交给所选模型服务的背景>",
   "constraints": "仅输出获准外发的去标识化汇总结果和图像。按实际研究设计判断实验单位，记录证据及局限。",
-  "design": {
-    "public_labels": [],
-    "private_identifiers": []
-  }
+  "design": {}
 }
 ```
 
-设计明确时，可填写 `unit_field`、`group_field`、`batch_field` 对应的元数据列名，`reference`、`target` 对应的分组值，以及布尔字段 `independent_units`、`paired`。未知字段省略。任意其他合法设计声明仍可在本地 R 的 `design` 中访问。`public_labels` 只填获准发送的完整标签字符串。`private_identifiers` 中长度至少为 4 的字符串会用于本地检查。完整设计与含私密信息的本地输出须限制访问。
+设计明确时，可填写 `unit_field`、`group_field`、`batch_field` 对应的元数据列名，`reference`、`target` 对应的分组值，以及布尔字段 `independent_units`、`paired`。未知字段省略。任意其他合法设计声明仍可在本地 R 的 `design` 中访问。当前默认路径的科研内容授权由调用者选择数据和研究约束，历史标签名单已退出运行路径。完整设计与含私密信息的本地输出须限制访问。
 
 ### 模型与 Kernel
 
-- 在仓库根目录用进程环境或本地 `.env` 设置 `ANTHROPIC_MODEL` 和 `ANTHROPIC_BASE_URL`。凭据使用 `ANTHROPIC_API_KEY`，或以 `ANTHROPIC_AUTH_TOKEN` 作为回退。所选接口须兼容 Anthropic Messages 和原生工具调用。仅在该服务支持 `output_config.effort` 时设置可选的 `BDA_MODEL_EFFORT`。模型请求预算默认为 12，可配置为正整数，重试计入预算。输出 token 和上下文容量按所选服务设置。实际费用由模型服务计算。
+- 在仓库根目录用进程环境或本地 `.env` 设置 `ANTHROPIC_MODEL` 和 `ANTHROPIC_BASE_URL`。凭据使用 `ANTHROPIC_API_KEY`，或以 `ANTHROPIC_AUTH_TOKEN` 作为回退。所选接口须兼容 Anthropic Messages 和原生工具调用。仅在该服务支持 `output_config.effort` 时设置可选的 `BDA_MODEL_EFFORT`。模型请求预算默认为 24，可配置为正整数，重试计入预算。输出 token 和上下文容量按所选服务设置。实际费用由模型服务计算。
 - 激活包含 Python、R、Seurat 与 IRkernel 的同一 Conda 环境，并按[正式运行环境](../ENVIRONMENT.md)启动。只有用户愿意逐 cell 审批本机权限执行时才选择 reviewed。H5AD 使用 trusted 模式提供固定元数据操作。
 - 如需向 Europe PMC 发送获准的公共检索词，启动时加 `--literature`。
 

@@ -20,7 +20,7 @@ from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
 
 
-def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, skills=None,
+def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None,
               mode="trusted", limits=None, approve=None, literature=False, background="", constraints=""):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
@@ -137,7 +137,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
                       returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error,
-                      **{key: state[key] for key in ("stop_phase", "error_type", "safety_rule") if key in state})
+                      **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
         lines = ["# Research report", "", goal, "", f"**{report['status']}**  {report['reason']}"]
         for key, question in report["questions"].items():
             lines += ["", f"- {question['question']} ({question['status']}, {key})"]
@@ -195,7 +195,7 @@ def main(argv=None):
     p.add_argument("--research-goal", help="Research direction; overrides the JSON goal")
     p.add_argument("--design", type=Path, help="Design JSON; overrides the JSON design")
     p.add_argument("--kernel", default="ir")
-    p.add_argument("--budget", type=int, default=12)
+    p.add_argument("--budget", type=int, default=24)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
     p.add_argument("--literature", action="store_true", help="Authorize public search terms to Europe PMC")
@@ -203,7 +203,7 @@ def main(argv=None):
     for key, value in asdict(defaults).items():
         p.add_argument("--" + key.replace("_", "-"), type=int, default=value)
     p.add_argument("--use-configured-model", action="store_true",
-                   help="Use the configured API with release-approved data, bounded observations, figures and Skill text")
+                   help="Authorize the configured model service to receive the research data and results selected for this run")
     args = p.parse_args(argv)
     if not args.use_configured_model:
         p.error("API use requires --use-configured-model")
@@ -217,6 +217,8 @@ def main(argv=None):
         design = json.loads(args.design.read_text()) if args.design else config.get("design", {})
         limits = Limits(**{k: getattr(args, k) for k in asdict(defaults)})
         mode = args.mode or ("isolated" if args.dataset.suffix.lower() == ".rds" else "trusted")
+        print("Authorized research data and results may be sent to the configured model service without "
+              "per-request approval. Only select data and a service authorized for this study.", file=sys.stderr)
         report = run_study(args.dataset, args.output, goal, design, ConfiguredModel(), budget=args.budget,
                            kernel=args.kernel, mode=mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
@@ -225,7 +227,7 @@ def main(argv=None):
         p.error(str(exc))
     print(report["status"], args.output / "report.md")
     if report["status"] in {"FAILED", "HUMAN_REQUIRED"}:
-        fields = ("stop_phase", "error_type", "safety_rule")
+        fields = ("stop_phase", "error_type")
         diagnostics = [f"{key}={report[key]}" for key in fields if key in report]
         if diagnostics:
             print(" · ".join(diagnostics), file=sys.stderr)

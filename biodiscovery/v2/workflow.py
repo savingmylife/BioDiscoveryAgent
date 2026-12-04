@@ -12,11 +12,10 @@ from langgraph.graph import END, START, StateGraph
 
 from .model import (
     EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, REVIEW,
-    SKILL, SKILL_RESOURCE, ConfiguredModel, ModelProtocolError, append_trace, retryable_request,
+    SKILL, SKILL_RESOURCE, ConfiguredModel, ModelProtocolError, append_trace, redact_credentials, retryable_request,
 )
 from ..literature import search_literature
 from .artifacts import view_file
-from .release import OutputRestricted, ReleaseBlocked, ReleaseCheck
 from .runtime import ApprovalRequired, digest, execution_status, write_json
 
 
@@ -37,7 +36,6 @@ class State(TypedDict, total=False):
     reason: str
     stop_phase: str
     error_type: str
-    safety_rule: str
     questions: list
     evidence: list
     loaded: dict
@@ -85,7 +83,7 @@ def memory_summary(record, run_id, excerpt_limit):
     entry = dict(record_id=key, version=version, kind=kind, status=record["status"],
                  created=record["created"], refs=record["refs"], source=source)
     if record["reason"]:
-        entry["revision_reason"] = record["reason"][:240]
+        entry["revision_reason"] = record["reason"]
     if kind in {"analysis", "evidence"}:
         source.update({name: body[name] for name in (
             "execution_id", "cell_id", "script", "artifact", "transcript", "previous_execution_id",
@@ -115,13 +113,13 @@ def memory_summary(record, run_id, excerpt_limit):
     else:
         source["cell_id"] = record_cell_id(key, version)
         if kind == "hypothesis":
-            entry.update(kind="question", question_status=body["status"], text=body["question"][:600],
-                         rationale=body["reason"][:240], truncated=len(body["question"]) > 600)
+            entry.update(kind="question", question_status=body["status"], text=body["question"],
+                         rationale=body["reason"])
         elif kind == "research_note":
             entry.update(kind=body["kind"], text=body["text"], attribution="model",
                          evidence_ids=body["evidence_ids"], support=body["support"])
         elif kind == "critique":
-            entry.update(attribution="model", **{name: body[name][:600] for name in (
+            entry.update(attribution="model", **{name: body[name] for name in (
                 "interpretation", "limitations", "decision", "reason",
             ) if name in body})
             if "proposal" in record["tags"]:
@@ -132,13 +130,12 @@ def memory_summary(record, run_id, excerpt_limit):
 
 
 def context_limits():
-    defaults = dict(context_chars=65536, output_chars=6000, skill_chars=8000, code_chars=64000,
-                    action_notes=8, note_chars=4000, context_notes=12, history_items=16,
-                    page_rows=50, memory_page_records=6)
+    defaults = dict(context_chars=196608, output_chars=24000, skill_chars=16000,
+                    context_notes=24, history_items=32, page_rows=250, memory_page_records=25)
     limits = {key: int(os.getenv(f"BDA_{key.upper()}", default)) for key, default in defaults.items()}
     if (min(limits.values()) < 1 or limits["context_notes"] > 100
-            or limits["memory_page_records"] >= 100 or limits["skill_chars"] > 2_000_000):
-        raise ValueError("Invalid context, code, page or note limit")
+            or limits["memory_page_records"] >= 100):
+        raise ValueError("Invalid context or page limit")
     return limits
 
 
@@ -164,16 +161,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     schemas["read_artifact"]["properties"]["limit"]["maximum"] = settings["page_rows"]
     schemas["read_memory"]["properties"]["limit"]["maximum"] = settings["memory_page_records"]
-    for schema in schemas.values():
-        properties = schema["properties"]
-        if "notes" in properties:
-            properties["notes"]["maxItems"] = settings["action_notes"]
-            properties["notes"]["items"]["properties"]["text"]["maxLength"] = settings["note_chars"]
-    if "execute_r" in schemas:
-        schemas["execute_r"]["properties"]["code"]["maxLength"] = settings["code_chars"]
     page_size = settings["output_chars"]
     skill_size = settings["skill_chars"]
-    release = ReleaseCheck(design)
+    image_bytes = runtime.limits.image_mb << 20
+    schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     run_id = manifest["run_id"]
 
     def verify_reference(state, key):
@@ -249,9 +240,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 "design": "The R list design holds the user's complete declared experimental design, including any role-to-column mappings.",
                 "instructions": ("Use obj and design directly in this same live R session. Choose what to inspect. "
                                  "Standalone Skill examples do not change these bindings. "
-                                 "A question ID is optional. Link a relevant question when useful. "
-                                 "Keep cell and donor records in R. Return group-level summaries without printing "
-                                 "rows or columns labelled with individual donor IDs or cell barcodes."),
+                                 "A question ID is optional. Keep complete expression matrices, metadata and intermediate objects in R. Inspect selected results as needed and page large outputs from local records."),
                 "skill_resources": "Skill files are held by the controller. Use read_skill_resource for referenced text.",
             }
         guide = state.get("active_guide")
@@ -316,21 +305,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             elif context["history"]:
                 context["history"] = []
             else:
-                return dict(status="HUMAN_REQUIRED", stop_phase="model_context", error_type="OutputRestricted",
+                return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
                             reason="Required model context exceeds configured input budget")
-        try:
-            release.check((context, previous_text))
-        except ReleaseBlocked as error:
-            return dict(status="HUMAN_REQUIRED", reason=str(error), **error.diagnostic("model_request"))
-
         attempt = state["calls"] + 1
 
         def audit(kind, payload):
-            if kind in {"response", "driver_action"}:
-                try:
-                    release.check(payload)
-                except ReleaseBlocked:
-                    payload = {"omitted": "outbound content check"}
             append_trace(root / "model_turns.jsonl", dict(turn=attempt, kind=kind, payload=payload))
 
         usage = None
@@ -374,7 +353,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     request_retries=0, request_feedback="", output_tokens=output_tokens)
 
     def log_reply(call, result, is_error, png=None):
-        release.check(result)
         content = json.dumps(result, ensure_ascii=False)
         if png:
             content = [dict(type="text", text=content),
@@ -470,17 +448,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update = {}
         is_error = False
         png = None
-        stop_phase = "tool_input"
         try:
-            # The tool call is also replayed to the model. Check its literals,
-            # while reserving data-record checks for actual output.
-            release.check(call)
+            if redact_credentials(call) != call:
+                raise ValueError("Remove the configured API credential from the tool arguments.")
             if name not in offered:
                 raise ValueError("Tool was not offered for this request")
             validate(raw_args, schemas[name])
             if name == "review" and reviewed_proposal != state.get("proposal_id"):
                 raise ValueError("Review the proposal shown before this request")
-            stop_phase = "tool_output"
             notes = prepare_notes(state, raw_args.get("notes", []))
             if name == "set_question":
                 key = args.get("question_id")
@@ -523,9 +498,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if execution["kind"] != "analysis" or "transcript" not in execution["content"]:
                     raise ValueError("Expected a recorded R execution in this run")
                 rec = execution["content"]
-                if execution["status"] == "output_restricted" and rec["status"] == "output_restricted":
-                    raise OutputRestricted("This execution exceeded the 2 MiB output capture limit. "
-                                           "Run a smaller summary in the current R session.")
                 if args.get("format") == "notebook_json":
                     if isinstance(model, ConfiguredModel):
                         raise ValueError("Raw notebook MIME is local. Use text or a registered artifact.")
@@ -537,27 +509,24 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 path = root / rec[field]
                 if not path.is_file() or digest(path) != rec[hash_field]:
                     raise IntegrityError("Execution output has changed")
+                offset, limit = args["offset"], args.get("limit", page_size)
                 with path.open(encoding="utf-8", newline="") as stream:
-                    output = stream.read()
-                release.check(output, raw=True)
-                chunk = output[args["offset"]:args["offset"] + page_size + 1]
-                result = dict(text=chunk[:page_size], offset=args["offset"], offset_unit="characters",
-                              truncated=len(chunk) > page_size, execution_id=execution["id"],
+                    remaining = min(offset, path.stat().st_size)
+                    while remaining and (skipped := stream.read(min(remaining, 65536))):
+                        remaining -= len(skipped)
+                    chunk = stream.read(limit + 1)
+                result = dict(text=chunk[:limit], offset=offset, offset_unit="characters",
+                              truncated=len(chunk) > limit, execution_id=execution["id"],
                               status=execution["status"], output_source=field, cell_id=rec["cell_id"],
-                              next_offset=args["offset"] + page_size if len(chunk) > page_size else None)
+                              next_offset=offset + limit if len(chunk) > limit else None)
             elif name == "read_artifact":
                 parent = verify_reference(state, args["evidence_id"])
                 item = next((x for x in parent.get("files", [])
                              if args["name"] in (x["name"], x["artifact_id"])), None)
                 if not item:
                     raise ValueError("Unknown registered file")
-                path = root / item["path"]
-                if Path(item["name"]).suffix.lower() in {".csv", ".tsv", ".txt", ".json", ".md", ".log"}:
-                    if item["bytes"] > 2 << 20:
-                        raise OutputRestricted("Text artifact exceeds the 2 MiB outbound inspection limit. "
-                                               "Create a smaller group-level summary in R.")
-                    release.check(path.read_text(encoding="utf-8-sig"), raw=True)
-                page, png = view_file(root, item, args["offset"], args["limit"], args["columns"], page_chars=page_size)
+                page, png = view_file(root, item, args["offset"], args["limit"], args["columns"],
+                                      page_chars=page_size, image_bytes=image_bytes)
                 result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
                               artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
             elif name == "search_literature":
@@ -615,21 +584,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     return dict(status="HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED", reason=reason,
                                 stop_phase="r_execution", error_type=type(error).__name__,
                                 last=log_reply(call, dict(execution_id=op, reason=reason), True))
-                blocked_output = None
-                if name == "execute_r":
-                    try:
-                        release.check((root / record["transcript"]).read_text(encoding="utf-8"), raw=True)
-                        if record["status"] == "output_restricted":
-                            raise OutputRestricted("R output exceeded the 2 MiB capture limit. "
-                                                   "Return a smaller summary in the current R session.")
-                    except OutputRestricted:
-                        memory.update_memory(op, dict(status="output_restricted", content=dict(request=args, **record)),
-                                             "R output retained locally")
-                        raise
-                    except ReleaseBlocked as error:
-                        # Preserve local execution and evidence records for human review.
-                        blocked_output = error
-                if record["facts"].get("error") is not None:
+                if name == "execute_r" and record["status"] == "output_restricted":
+                    memory.update_memory(op, dict(status="output_restricted", content=dict(request=args, **record)),
+                                         "R output exceeded the capture budget")
+                    result = dict(status="output_restricted", execution_id=op,
+                                  reason=f"R output exceeded the {runtime.limits.capture_mb} MiB capture limit. "
+                                         "Read the captured portion or query a smaller page in R.")
+                    is_error = True
+                elif record["facts"].get("error") is not None:
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
                                          "R returned an ordinary error")
                     result = dict(status="code_error", execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
@@ -648,12 +610,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["evidence"] = [*state["evidence"], eid]
                     result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
                     image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
-                                  and a["bytes"] <= 768 * 1024), None)
+                                  and a["bytes"] <= image_bytes), None)
                     if image:
-                        _, png = view_file(root, image, 0, 1, [])
-                if name == "execute_r":
-                    if blocked_output:
-                        raise blocked_output
+                        _, png = view_file(root, image, 0, 1, [], image_bytes=image_bytes)
+                if name == "execute_r" and record["status"] != "output_restricted":
                     facts = result.get("facts", result)
                     output = facts["output"]
                     truncated = facts["truncated"] or len(output) > page_size
@@ -701,14 +661,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             if notes:
                 saved = save_notes(notes)
                 result = dict(result, research_notes=saved)
-        except ReleaseBlocked as error:
-            # Keep the underlying execution and output local, without echoing the matched content.
-            return dict(update, status="HUMAN_REQUIRED", reason=str(error), **error.diagnostic(stop_phase))
-        except OutputRestricted as error:
-            is_error = True
-            result = dict(status="output_restricted", reason=str(error))
-            if name == "execute_r":
-                result["execution_id"] = op
         except ValidationError as error:
             is_error = True
             field = ".".join(map(str, error.absolute_path)) or "input"
@@ -716,10 +668,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         except (ValueError, KeyError) as error:
             is_error = True
             result = str(error).split("\n")[0][:300]
-        try:
-            update["last"] = log_reply(call, result, is_error, png)
-        except ReleaseBlocked as error:
-            return dict(update, status="HUMAN_REQUIRED", reason=str(error), **error.diagnostic("tool_reply"))
+        update["last"] = log_reply(call, result, is_error, png)
         entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", ""))))[:240],
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
                      error=is_error)
@@ -743,7 +692,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         try:
             for call in state["actions"]:
                 if failed:
-                    release.check(call)
                     reply = log_reply(call, "Skipped because an earlier action in this request returned an error.", True)
                 else:
                     action_update = apply_one({**state, **update}, call, offered, reviewed_proposal)
@@ -755,8 +703,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         break
                     failed = reply["result"]["is_error"]
                 replies.append(reply)
-        except ReleaseBlocked as error:
-            update.update(status="HUMAN_REQUIRED", reason=str(error), **error.diagnostic("tool_input"))
         except IntegrityError:
             update.update(status="FAILED", reason="Evidence integrity check failed",
                           stop_phase="tool_execution", error_type="IntegrityError")

@@ -6,11 +6,11 @@
 
 ## 自主运行
 
-从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。命令会向配置的服务发送经检查的模型请求，请使用已授权的数据和服务。
+从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。启动即提示，已授权研究数据及结果可发送给选定的模型服务，无需逐轮审批。请选择合适的输入、模型服务及研究配置。
 
 ```bash
 python -m biodiscovery.agent example/covid19.rds "outputs/covid19-auto-$(date +%Y%m%d-%H%M%S)" \
-  --research example/covid19.research.json --budget 12 --memory-mb 4096 --use-configured-model
+  --research example/covid19.research.json --use-configured-model
 ```
 
 RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和生效的资源限制。隔离失败时终端显示启动原因。R 内核使用只读输入、独立网络命名空间、受限目录和清理后的环境。确需人工逐 cell 运行时可显式选择 `--mode reviewed`。H5AD 入口保留 `trusted` 元数据操作。
@@ -21,19 +21,17 @@ RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和�
 
 | 配置 | 默认值 | 用途 |
 | --- | ---: | --- |
-| `--budget` | 12 | 实际请求数，含失败和重试 |
-| `BDA_MODEL_OUTPUT_TOKENS` | 4096 | 单次请求的起始输出预算 |
-| `BDA_MODEL_MAX_OUTPUT_TOKENS` | 8192 | 截断重试时的输出预算上限 |
-| `BDA_MODEL_CONTEXT_TOKENS` | 32768 | 模型服务的上下文容量，用于本地保守估算 |
+| `--budget` | 24 | 实际请求数，含失败和重试 |
+| `BDA_MODEL_OUTPUT_TOKENS` | 8192 | 单次请求的起始输出预算 |
+| `BDA_MODEL_MAX_OUTPUT_TOKENS` | 16384 | 截断重试时的输出预算上限 |
+| `BDA_MODEL_CONTEXT_TOKENS` | 65536 | 模型服务的上下文容量，用于本地保守估算 |
 | `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |
-| `BDA_CONTEXT_CHARS` | 65536 | 请求文本的本地字符限制 |
-| `BDA_CODE_CHARS` | 64000 | 单个 R 工具调用的代码字符限制 |
-| `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 6000 / 8000 | 输出分页和 Skill 资源页的字符限制 |
-| `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 50 / 6 | 表格页和科研记录页的条数限制 |
-| `BDA_ACTION_NOTES` / `BDA_NOTE_CHARS` | 8 / 4000 | 每次行动可附带的笔记数和每条字符限制 |
-| `BDA_CONTEXT_NOTES` / `BDA_HISTORY_ITEMS` | 12 / 16 | 进入近期上下文的笔记和行动条数 |
+| `BDA_CONTEXT_CHARS` | 196608 | 请求文本的本地字符限制 |
+| `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 24000 / 16000 | 输出分页和 Skill 资源页的字符限制 |
+| `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 250 / 25 | 表格页和科研记录页的条数限制 |
+| `BDA_CONTEXT_NOTES` / `BDA_HISTORY_ITEMS` | 24 / 32 | 进入近期上下文的笔记和行动条数 |
 
-配置输出与上下文预算时使用服务支持的容量。上下文 token 为本地估算，实际使用量以服务响应为准。以上配置不放宽底层隔离、捕获和外发限制。
+配置输出与上下文预算时使用服务支持的容量。上下文 token 为本地估算，实际使用量以服务响应为准。R 资源使用 `--timeout`（默认 180 秒每 cell）、`--cpu-seconds`（900 秒）、`--memory-mb`（4096）、`--threads`（1）、`--file-mb`（128）、`--capture-mb`（8）及 `--image-mb`（4）配置。示例研究配置保留其自身的组级输出约束。
 
 ## 离线验收
 

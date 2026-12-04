@@ -7,11 +7,13 @@ import shutil
 
 @dataclass(frozen=True)
 class Limits:
-    memory_mb: int = 2048
-    cpu_seconds: int = 90
+    memory_mb: int = 4096
+    cpu_seconds: int = 900
     threads: int = 1
-    timeout: int = 30
-    file_mb: int = 64
+    timeout: int = 180
+    file_mb: int = 128
+    capture_mb: int = 8
+    image_mb: int = 4
 
     def __post_init__(self):
         if any(type(v) is not int or v < 1 for v in vars(self).values()):

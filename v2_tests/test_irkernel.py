@@ -14,6 +14,7 @@ from nbclient.exceptions import CellExecutionError, CellTimeoutError
 
 from benchmarks.v2.run import DESIGN
 from biodiscovery.agent import run_study
+from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.runtime import MetadataRuntime, digest, write_json
 from v2_tests.test_workflow import Actions, accept, incomplete, inspect, question, reanalyze
 
@@ -99,7 +100,8 @@ class RIntegration(unittest.TestCase):
         write_json(self.out / "workflow.json", dict(dataset=str(self.path), sha256=self.original,
                                                     format="h5ad", design=DESIGN))
         with patch.dict(os.environ, {"BDA_TEST_SECRET": "fake-secret"}):
-            runtime = MetadataRuntime(self.out, self.kernel)
+            limits = Limits(memory_mb=3072, cpu_seconds=120)
+            runtime = MetadataRuntime(self.out, self.kernel, limits=limits)
             self.addCleanup(runtime.close)
             runtime.observe("inspect_design", "test")
             runtime._cell('x <- 21L; stopifnot(Sys.getenv("BDA_TEST_SECRET") == "")', "fixture")
@@ -108,7 +110,8 @@ class RIntegration(unittest.TestCase):
             self.assertTrue(any("image/png" in o.get("data", {}) for o in outputs))
             actual = "".join(o.get("text", "") for o in outputs)
             self.assertIn("42", actual)
-            self.assertRegex(actual, r"Max address space\s+2147483648")
+            self.assertRegex(actual, rf"Max address space\s+{limits.memory_mb << 20}")
+            self.assertRegex(actual, rf"Max cpu time\s+{limits.cpu_seconds}")
             with self.assertRaises(CellExecutionError):
                 runtime._cell('stop("fixture failure")', "fixture")
             self.assertIn("fixture failure", runtime.book.cells[-1].outputs[-1].evalue)

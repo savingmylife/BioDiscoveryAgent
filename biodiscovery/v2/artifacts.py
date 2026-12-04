@@ -56,12 +56,12 @@ def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
                 sha256=sha256, bytes=size)
 
 
-def view_file(root, item, offset, limit, columns, *, page_chars=8000):
+def view_file(root, item, offset, limit, columns, *, page_chars=24000, image_bytes=4 << 20):
     path = root / item["path"]
     ext = Path(item["name"]).suffix.lower()
     if ext == ".png":
-        if item["bytes"] > 768 * 1024:
-            raise ValueError("PNG exceeds display budget; render a smaller image")
+        if item["bytes"] > image_bytes:
+            raise ValueError(f"PNG exceeds the {image_bytes >> 20} MiB image budget; render a smaller image")
         blob = path.read_bytes()
         if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
             raise ValueError("Invalid PNG")
@@ -74,6 +74,7 @@ def view_file(root, item, offset, limit, columns, *, page_chars=8000):
             if set(selected) - set(fields):
                 raise ValueError("Unknown column")
             rows = []
+            used_chars = 2
             more = False
             for index, row in enumerate(reader):
                 if index < offset:
@@ -82,18 +83,22 @@ def view_file(root, item, offset, limit, columns, *, page_chars=8000):
                     more = True
                     break
                 record = {k: row[k] for k in selected}
-                if len(json.dumps([*rows, record])) > page_chars:
+                record_chars = len(json.dumps(record, ensure_ascii=False)) + (2 if rows else 0)
+                if used_chars + record_chars > page_chars:
                     if not rows:
                         raise ValueError("Select fewer or smaller columns")
                     more = True
                     break
                 rows.append(record)
+                used_chars += record_chars
         return dict(name=item["name"], columns=selected, offset=offset, rows=rows, more=more,
                     offset_unit="rows", next_offset=offset + len(rows) if more else None), None
     if ext in (".txt", ".json", ".md", ".log"):
         with path.open(encoding="utf-8") as f:
             # Offsets count characters so a page can end in the middle of a long line.
-            f.read(offset)
+            remaining = min(offset, item["bytes"])
+            while remaining and (skipped := f.read(min(remaining, 65536))):
+                remaining -= len(skipped)
             chunks = []
             for _ in range(limit):
                 line = f.readline(page_chars - sum(map(len, chunks)))

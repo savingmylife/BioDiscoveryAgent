@@ -14,7 +14,6 @@ from benchmarks.v2.run import DESIGN, FixtureModel
 from biodiscovery.agent import run_study
 from biodiscovery.memory import Memory
 from biodiscovery.v2.model import ConfiguredModel, SKILL
-from biodiscovery.v2.release import OutputRestricted, ReleaseBlocked, ReleaseCheck
 from biodiscovery.v2.skills import Skills
 
 
@@ -145,16 +144,13 @@ class WorkflowTests(unittest.TestCase):
         page = json.loads(model.turns[-1][2]["result"]["content"])
         self.assertEqual(page["records"][0]["record_id"], report["proposal_id"])
 
-    def test_private_literature_query_is_stopped_and_diagnostics_omit_it(self):
-        marker = "study-sensitive-code"
-        model = Actions([action("search_literature", query=marker, limit=1)])
+    def test_literature_requires_separate_authorization(self):
+        model = Actions([action("search_literature", query="public query", limit=1), incomplete, accept])
         with patch("biodiscovery.v2.workflow.search_literature") as lookup:
-            report = run_study(self.dataset, self.out, "Assess replication", {"private_identifiers": [marker]},
-                               model, literature=True)
+            report = self.study(model)
         lookup.assert_not_called()
-        self.assertEqual(report["status"], "HUMAN_REQUIRED")
-        self.assertNotIn(marker, (self.out / "model_turns.jsonl").read_text())
-        self.assertIn("omitted", (self.out / "model_turns.jsonl").read_text())
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+        self.assertTrue(model.turns[1][2]["result"]["is_error"])
 
     def test_skill_catalog_and_multiple_on_demand_guides(self):
         for name in ("first", "second", "unused"):
@@ -197,7 +193,8 @@ class WorkflowTests(unittest.TestCase):
         model = Actions([])
         with patch.dict("os.environ", {"BDA_CONTEXT_CHARS": "100"}):
             report = self.study(model)
-        self.assertEqual(report["status"], "HUMAN_REQUIRED")
+        self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(report["error_type"], "ContextBudgetExceeded")
         self.assertEqual(model.turns, [])
         self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], 0)
 
@@ -236,49 +233,6 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("private-", json.dumps(model.turns))
         self.assertTrue(model.turns[0][0]["design"]["additional_design_information_local"])
         self.assertEqual(json.loads((self.out / "workflow.json").read_text())["design"], design)
-
-
-class ReleaseTests(unittest.TestCase):
-    def test_explicit_public_labels_pass_design_and_contrast_checks(self):
-        check = ReleaseCheck(dict(
-            tissue="Lung", disease="COVID-19", gene="CXCL10", cell_type="CD4 T cell",
-            reference="Healthy Control", target="Treatment",
-            public_labels=["lung", "COVID-19", "CXCL10", "CD4 T cell", "Healthy Control", "Treatment"],
-            local_label=["Unreleased cohort", "Lung staging key"],
-        ))
-        check.check("CXCL10 in CD4 T cell samples from Lung", raw=False)
-        check.check('"COVID-19","Lung","Healthy Control","Treatment"', raw=True)
-        with self.assertRaises(ReleaseBlocked):
-            check.check("Unreleased cohort")
-        with self.assertRaises(ReleaseBlocked):
-            check.check("Lung staging key")
-        with self.assertRaises(ReleaseBlocked):
-            ReleaseCheck({"target": "Treatment"}).check("Treatment", raw=True)
-
-    def test_public_labels_do_not_override_identifier_credentials_or_raw_checks(self):
-        credential = "fixture-credential-419"
-        private = "fixture-private-assignment"
-        blocked = [private, credential, "donor17", "ACGTACGTACGTACGT-1", "fixture@example.test",
-                   "Bearer fixture-token", '"donor_id","value"\n"opaque-id",2',
-                   "  donor_id value\n1 opaque-id 2", '{"donor_id":"opaque-id"}']
-        with patch.dict("os.environ", {"BDA_TEST_SECRET": credential}):
-            check = ReleaseCheck({"public_labels": blocked, "private_identifiers": [private]})
-        for text in blocked:
-            with self.subTest(text=text), self.assertRaises(ReleaseBlocked):
-                check.check(text, raw=True)
-
-
-    def test_schema_and_matrix_dimensions_are_releasable(self):
-        check = ReleaseCheck({"unit_field": "donor_id"})
-        check.check('donor_id,value', raw=True)
-        check.check('  field class missing distinct\n16 donor_id factor 0 13\n17 DPS integer 0 7', raw=True)
-        check.check('$ unit_field : chr "donor_id"\n2 x 3 sparse Matrix of class "dgCMatrix"', raw=True)
-        check.check({"name": "execute_r", "input": {"code": 'length(unique(obj[[]][["donor_id"]]))'}})
-        with self.assertRaises(OutputRestricted):
-            check.check("     [,1] [,2]\n[1,] 1 2", raw=True)
-        with self.assertRaises(ReleaseBlocked) as caught:
-            check.check("     [,1] [,2]\n[1,] 1 2\ndonor17", raw=True)
-        self.assertEqual(caught.exception.rule, "private_identifier")
 
 
 class GatewayTest(unittest.TestCase):
