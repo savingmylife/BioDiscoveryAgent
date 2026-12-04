@@ -53,7 +53,7 @@ export BDA_BWRAP=/home/giselle/miniconda3/envs/AIDD/lib/node_modules/@openai/cod
 
 ### 模型与 Kernel
 
-- 在仓库根目录用进程环境或本地 `.env` 设置 `ANTHROPIC_MODEL` 和 `ANTHROPIC_BASE_URL`。凭据使用 `ANTHROPIC_API_KEY`，或以 `ANTHROPIC_AUTH_TOKEN` 作为回退。所选接口须兼容 Anthropic Messages 和原生工具调用。仅在该服务支持 `output_config.effort` 时设置可选的 `BDA_MODEL_EFFORT`。模型调用预算范围为 3 至 64，默认 12。每次请求设置 2,400 个输出 token 的上限。实际费用由模型服务计算。
+- 在仓库根目录用进程环境或本地 `.env` 设置 `ANTHROPIC_MODEL` 和 `ANTHROPIC_BASE_URL`。凭据使用 `ANTHROPIC_API_KEY`，或以 `ANTHROPIC_AUTH_TOKEN` 作为回退。所选接口须兼容 Anthropic Messages 和原生工具调用。仅在该服务支持 `output_config.effort` 时设置可选的 `BDA_MODEL_EFFORT`。模型请求预算默认为 12，可配置为正整数，重试计入预算。输出 token 和上下文容量按所选服务设置。实际费用由模型服务计算。
 - 激活包含 Python、R、Seurat 与 IRkernel 的同一 Conda 环境，并按[正式运行环境](../ENVIRONMENT.md)启动。只有用户愿意逐 cell 审批本机权限执行时才选择 reviewed。H5AD 使用 trusted 模式提供固定元数据操作。
 - 如需向 Europe PMC 发送获准的公共检索词，启动时加 `--literature`。
 

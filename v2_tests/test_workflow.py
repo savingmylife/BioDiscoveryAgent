@@ -37,7 +37,7 @@ def action(tool, **args):
 
 question = action("set_question", question_id="", question="Is the planned comparison identifiable?",
                   status="investigating", reason="Assess the design.")
-incomplete = action("propose_finish", status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+incomplete = action("propose_finish", request_review=True, status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
                     interpretation="Missing study metadata.", evidence=[], limitations="No observation.")
 accept = action("review", decision="accept", reason="Limitations are explicit.")
 reanalyze = action("review", decision="reanalyze", reason="Inspect the experimental units.")
@@ -82,15 +82,16 @@ class WorkflowTests(unittest.TestCase):
                                      execution_id=execution["id"], question_id=record["id"])
         self.assertEqual(len(model.turns), 5)
 
-    def test_budget_reserves_review_and_refuses_unreviewed_completion(self):
+    def test_budget_exhaustion_retains_returned_proposal_and_open_question(self):
         model = Actions([question, incomplete, reanalyze])
         report = self.study(model, budget=3)
         self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["returned_proposal"]["limitations"], "No observation.")
         self.assertIn("No observation.", (self.out / "report.md").read_text())
-        self.assertEqual([t["name"] for t in model.turns[-2][1]], ["propose_finish"])
-        self.assertEqual([t["name"] for t in model.turns[-1][1]], ["review"])
+        self.assertIn("inspect_design", [t["name"] for t in model.turns[-2][1]])
+        self.assertIn("inspect_design", [t["name"] for t in model.turns[-1][1]])
+        self.assertEqual(report["open_questions"], list(report["questions"]))
         self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], 3)
 
     def test_tools_validated_and_graph_checkpoint_readable(self):
@@ -132,7 +133,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["research_notes"], {})
         self.assertTrue(all(turn[2]["result"]["is_error"] for turn in model.turns[1:4]))
 
-    def test_critic_reads_then_cannot_spend_last_call_on_another_lookup(self):
+    def test_critic_can_use_last_call_for_lookup(self):
         model = Actions([incomplete, action("read_memory", kind="critique"),
                          action("read_memory", kind="analysis")])
         report = self.study(model, budget=3)
@@ -140,7 +141,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["pending_proposal"]["limitations"], "No observation.")
         self.assertIn("read_memory", [tool["name"] for tool in model.turns[1][1]])
-        self.assertEqual([tool["name"] for tool in model.turns[-1][1]], ["review"])
+        self.assertIn("read_memory", [tool["name"] for tool in model.turns[-1][1]])
         page = json.loads(model.turns[-1][2]["result"]["content"])
         self.assertEqual(page["records"][0]["record_id"], report["proposal_id"])
 
@@ -200,16 +201,25 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(model.turns, [])
         self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], 0)
 
-    def test_identical_invalid_calls_stop_without_retrying_computation(self):
+    def test_invalid_reference_can_be_corrected_without_stopping(self):
         bad = action("inspect_design", question_id="foreign", purpose="Count units")
         model = Actions([bad, bad, bad, incomplete, accept])
         with patch("biodiscovery.v2.runtime.RRuntime.observe") as observe:
             report = self.study(model)
         observe.assert_not_called()
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(len(model.turns), 5)
+        self.assertIn("Unknown research question", model.turns[3][2]["result"]["content"])
+
+    def test_can_finish_in_one_call_without_claiming_review(self):
+        model = Actions([action("propose_finish", status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+                                interpretation="Need independent sampling.", limitations="Design unknown.", evidence=[])])
+        report = self.study(model, budget=1)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
         self.assertIsNone(report["accepted_proposal"])
-        self.assertEqual(len(model.turns), 3)
-        self.assertTrue(model.turns[-1][0]["history"][-1]["no_progress"])
+        self.assertIsNone(report["pending_proposal"])
+        self.assertEqual(report["unreviewed_proposal"]["outcome"], "UNRESOLVED")
+        self.assertEqual(len(model.turns), 1)
 
     def test_historical_directory_refused(self):
         self.out.mkdir()
@@ -274,7 +284,7 @@ class ReleaseTests(unittest.TestCase):
 class GatewayTest(unittest.TestCase):
     def test_invalid_sdk_responses_preserve_usage_without_dispatch(self):
         from biodiscovery.v2.model import ModelProtocolError
-        for count, stop in ((0, "end_turn"), (2, "tool_use"), (1, "max_tokens")):
+        for count, stop in ((0, "end_turn"), (1, "max_tokens")):
             with self.subTest(count=count, stop=stop):
                 def serve(request):
                     blocks = [dict(type="tool_use", id=f"tool{i}", name="load_skill",
@@ -288,6 +298,52 @@ class GatewayTest(unittest.TestCase):
                     with self.assertRaises(ModelProtocolError) as caught:
                         gateway.turn({"goal": "Check protocol"}, [SKILL], None)
                 self.assertEqual(caught.exception.usage["output_tokens"], 7)
+
+    def test_tool_batch_preserves_ids_and_order(self):
+        requests = []
+
+        def serve(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(200, json=dict(id="msg", type="message", role="assistant", model="fixture",
+                stop_reason="tool_use", content=[
+                    dict(type="tool_use", id=f"tool{i}", name="load_skill", input={"name": str(i)})
+                    for i in range(2)
+                ], usage=dict(input_tokens=12, output_tokens=7)))
+
+        gateway = object.__new__(ConfiguredModel)
+        gateway.name = "fixture"
+        with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                       http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
+            calls, _ = gateway.turn({}, [SKILL], None, output_tokens=6000)
+            last = [dict(call=call, result=dict(type="tool_result", tool_use_id=call["id"], content="result"))
+                    for call in calls]
+            gateway.turn({}, [SKILL], last, output_tokens=6000)
+        first, second = requests[-1]["messages"][-2:]
+        self.assertEqual([c["id"] for c in first["content"]], ["tool0", "tool1"])
+        self.assertEqual([c["tool_use_id"] for c in second["content"]], ["tool0", "tool1"])
+        self.assertEqual(requests[-1]["max_tokens"], 6000)
+
+    def test_recoverable_requests_never_exceed_study_budget(self):
+        requests = []
+
+        def serve(request):
+            requests.append(json.loads(request.content))
+            return httpx.Response(503, json={"error": {"type": "overloaded_error", "message": "offline fixture"}})
+
+        with tempfile.TemporaryDirectory() as tmp, patch.dict("os.environ", {"BDA_MODEL_RETRIES": "4"}):
+            root = Path(tmp)
+            dataset = root / "test.rds"
+            dataset.touch()
+            gateway = object.__new__(ConfiguredModel)
+            gateway.name = "fixture"
+            with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                           http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
+                report = run_study(dataset, root / "run", "Verify accounting", {}, gateway, budget=2)
+            usage = json.loads((root / "run/usage.json").read_text())
+        self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(usage["calls"], 2)
+        self.assertEqual(usage["responses"], [None, None])
 
     def test_real_sdk_request_shape_and_call_id_round_trip_offline(self):
         requests = []

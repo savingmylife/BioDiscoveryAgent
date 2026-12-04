@@ -38,7 +38,7 @@ class RIntegration(unittest.TestCase):
             return "compare_yield", dict(question_id=next(iter(ctx["questions"])), purpose="Quantify the contrast.")
         def finish(ctx):
             eid = next(k for k, r in ctx["evidence"].items() if r["operation"] == "compare_yield")
-            return "propose_finish", dict(status="COMPLETED", outcome="NO_OBSERVED_DIFFERENCE",
+            return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="NO_OBSERVED_DIFFERENCE",
                                            interpretation="Equal observed capture.", limitations="Observed units only.",
                                            evidence=[eid])
         def revise(ctx):
@@ -65,7 +65,7 @@ class RIntegration(unittest.TestCase):
     def test_changed_artifact_cannot_become_reviewed_fact(self):
         def tamper(ctx):
             next((self.out / "artifacts").glob("*.json")).write_text("{}")
-            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+            return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
                 interpretation="A claim.", limitations="Unknown.", evidence=list(ctx["evidence"]))
         model = Actions([question, inspect, tamper, accept])
         report = run_study(self.path, self.out, "Assess study design", DESIGN, model, kernel=self.kernel)
@@ -76,7 +76,7 @@ class RIntegration(unittest.TestCase):
 
     def test_artifact_changed_after_proposal_is_rejected_at_review(self):
         def finish(ctx):
-            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+            return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
                 interpretation="Observed group sizes.", limitations="Descriptive.", evidence=list(ctx["evidence"]))
 
         def tamper(ctx):

@@ -37,7 +37,7 @@ class FixtureModel:
             delta = facts["difference"]
             name = "propose_finish"
             unresolved = delta is None or bool(facts["limitations"])
-            args = dict(status="INSUFFICIENT_DATA" if unresolved else "COMPLETED",
+            args = dict(request_review=True, status="INSUFFICIENT_DATA" if unresolved else "COMPLETED",
                         outcome="UNRESOLVED" if unresolved else
                                 ("NO_OBSERVED_DIFFERENCE" if delta == 0 else "DESCRIPTIVE"),
                         interpretation="Contrast withheld." if delta is None else f"Observed mean difference is {delta} cells per unit.",

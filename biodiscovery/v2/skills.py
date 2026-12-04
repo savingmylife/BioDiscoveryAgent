@@ -49,7 +49,7 @@ class Skills:
 
     def resource(self, name, relative, offset=0, limit=6000):
         parts = relative.split("/")
-        if (not 0 <= offset <= 2_000_000 or not 1 <= limit <= 8000 or
+        if (not 0 <= offset <= 2_000_000 or not 1 <= limit <= 2_000_000 or
                 any(not p or p.startswith(".") or ":" in p or chr(0) in p for p in parts)):
             raise ValueError("Invalid skill resource or character range")
         path = self.paths[name]

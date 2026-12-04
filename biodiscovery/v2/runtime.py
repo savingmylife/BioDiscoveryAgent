@@ -103,6 +103,7 @@ class RRuntime:
         self.stack = ExitStack()
         self.client = None
         self.inputs = None
+        self.output_chars = 6000
         self.closed = False
         self.usable = True
         self.notebook = notebook or ResearchNotebook(workspace, kernel)
@@ -235,6 +236,7 @@ class RRuntime:
             raise RuntimeError("Cannot restart an initialized or failed R session")
         manifest_path = self.root / "workflow.json"
         manifest = json.loads(manifest_path.read_text())
+        self.output_chars = manifest.get("context_limits", {}).get("output_chars", 6000)
         dataset = Path(manifest["dataset"])
         if digest(dataset) != manifest["sha256"]:
             raise ValueError("Input fingerprint changed")
@@ -340,7 +342,7 @@ class RRuntime:
         for item in snapshots:
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
                         media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
-        facts = dict(output=text[:6000], truncated=len(text)>6000, error=error, file_errors=issues,
+        facts = dict(output=text[:self.output_chars], truncated=len(text) > self.output_chars, error=error, file_errors=issues,
                      files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         write_json(self.root / artifact, facts)

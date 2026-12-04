@@ -17,6 +17,24 @@ RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和�
 
 普通 R 错误、查询错误和可恢复输出限制返回给模型，R 会话保留。超时、内核退出和安全违规停止运行。文献检索需要通过 `--literature` 单独启用。
 
+## 模型资源配置
+
+| 配置 | 默认值 | 用途 |
+| --- | ---: | --- |
+| `--budget` | 12 | 实际请求数，含失败和重试 |
+| `BDA_MODEL_OUTPUT_TOKENS` | 4096 | 单次请求的起始输出预算 |
+| `BDA_MODEL_MAX_OUTPUT_TOKENS` | 8192 | 截断重试时的输出预算上限 |
+| `BDA_MODEL_CONTEXT_TOKENS` | 32768 | 模型服务的上下文容量，用于本地保守估算 |
+| `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |
+| `BDA_CONTEXT_CHARS` | 65536 | 请求文本的本地字符限制 |
+| `BDA_CODE_CHARS` | 64000 | 单个 R 工具调用的代码字符限制 |
+| `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 6000 / 8000 | 输出分页和 Skill 资源页的字符限制 |
+| `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 50 / 6 | 表格页和科研记录页的条数限制 |
+| `BDA_ACTION_NOTES` / `BDA_NOTE_CHARS` | 8 / 4000 | 每次行动可附带的笔记数和每条字符限制 |
+| `BDA_CONTEXT_NOTES` / `BDA_HISTORY_ITEMS` | 12 / 16 | 进入近期上下文的笔记和行动条数 |
+
+配置输出与上下文预算时使用服务支持的容量。上下文 token 为本地估算，实际使用量以服务响应为准。以上配置不放宽底层隔离、捕获和外发限制。
+
 ## 离线验收
 
 ```bash

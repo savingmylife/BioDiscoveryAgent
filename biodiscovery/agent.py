@@ -12,7 +12,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
 from .memory import Memory
-from .v2.model import ConfiguredModel
+from .v2.model import ConfiguredModel, model_limits
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
@@ -26,8 +26,8 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
         raise ValueError("Provide a research direction and a local .rds or .h5ad file")
-    if not isinstance(design, dict) or not 3 <= budget <= 64:
-        raise ValueError("Expected a design object and a model call budget between 3 and 64")
+    if not isinstance(design, dict) or type(budget) is not int or budget < 1:
+        raise ValueError("Expected a design object and a positive model request budget")
     if json.loads(json.dumps(design, allow_nan=False)) != design:
         raise ValueError("Design must contain JSON objects, arrays and scalar values")
     for key in ("unit_field", "group_field", "batch_field", "reference", "target"):
@@ -41,7 +41,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
     skills = skills or Skills()
     manifest = dict(workflow="biodiscovery-v2-research-3", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
-                    model=model.name, budget=budget, context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
+                    model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
@@ -111,6 +111,9 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
         accepted = state.get("review", {}).get("decision") == "accept" and state["status"] in {
             "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"}
         proposal = state.get("proposal") or None
+        unreviewed = proposal if proposal and not proposal.get("request_review") and state["status"] in {
+            "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA",
+        } else None
         last_review = state.get("review")
         returned = None
         if proposal is None and last_review and last_review["decision"] == "reanalyze":
@@ -127,7 +130,10 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
                       questions=questions, research_notes=notes, proposal_id=state.get("proposal_id") or None,
                       accepted_proposal=proposal if accepted else None,
-                      pending_proposal=proposal if not accepted else None,
+                      pending_proposal=proposal if not accepted and not unreviewed else None,
+                      unreviewed_proposal=unreviewed,
+                      open_questions=[key for key, item in questions.items()
+                                      if item["status"] in {"investigating", "unresolved"}],
                       returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error,
@@ -137,7 +143,8 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
             lines += ["", f"- {question['question']} ({question['status']}, {key})"]
         if p := (proposal or returned):
             title = ("Reviewed model interpretation" if accepted else "Model proposal without approval"
-                     if proposal else "Model proposal returned for analysis")
+                     if proposal and not unreviewed else "Unreviewed model interpretation"
+                     if unreviewed else "Model proposal returned for analysis")
             lines += ["", f"## {title}", "", p["interpretation"], "", f"**Limitations**  {p['limitations']}",
                       "", f"**Outcome**  {p['outcome']}", "", "Cited evidence  " + ", ".join(p["evidence"])]
         if notes:

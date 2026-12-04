@@ -56,7 +56,7 @@ def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
                 sha256=sha256, bytes=size)
 
 
-def view_file(root, item, offset, limit, columns):
+def view_file(root, item, offset, limit, columns, *, page_chars=8000):
     path = root / item["path"]
     ext = Path(item["name"]).suffix.lower()
     if ext == ".png":
@@ -82,7 +82,7 @@ def view_file(root, item, offset, limit, columns):
                     more = True
                     break
                 record = {k: row[k] for k in selected}
-                if len(json.dumps([*rows, record])) > 8000:
+                if len(json.dumps([*rows, record])) > page_chars:
                     if not rows:
                         raise ValueError("Select fewer or smaller columns")
                     more = True
@@ -96,7 +96,7 @@ def view_file(root, item, offset, limit, columns):
             f.read(offset)
             chunks = []
             for _ in range(limit):
-                line = f.readline(8000 - sum(map(len, chunks)))
+                line = f.readline(page_chars - sum(map(len, chunks)))
                 if not line:
                     break
                 chunks.append(line)

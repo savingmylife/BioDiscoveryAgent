@@ -222,6 +222,97 @@ class CovidRun08Integration(unittest.TestCase):
         self.assertIn("observation_joinid", observed)
 
 
+    @unittest.skipUnless(os.getenv("BDA_TEST_COVID_RUN08_KERNEL"), "select a local isolated R kernel")
+    def test_run09_truncation_recovers_with_run08_data_and_preserves_partial_research(self):
+        repo = Path(__file__).resolve().parents[1]
+        archived = repo / "outputs"
+        run08 = archived / "covid19_run08"
+        run09 = archived / "covid19_run09"
+        design = json.loads((run08 / "design.json").read_text())
+        code = (run08 / "executions/003.R").read_text()
+        recorded = [json.loads(line) for line in (run09 / "model_turns.jsonl").read_text().splitlines()]
+        truncated = next(e["payload"] for e in recorded if e["kind"] == "response"
+                         and e["payload"].get("stop_reason") == "max_tokens")
+        load_skill = next(b for e in recorded if e["kind"] == "response" for b in e["payload"]["content"]
+                          if b["type"] == "tool_use" and b["name"] == "load_skill")
+        requests = []
+
+        def tool(id, name, **args):
+            return dict(type="tool_use", id=id, name=name, input=args)
+
+        def r(id, source):
+            return tool(id, "execute_r", code=source, purpose="Check session behavior", files=[])
+
+        recovered = "print(saved_cells)"
+        steps = [
+            [load_skill],
+            [r("observe-schema", code)],
+            None,
+            None,
+            [r("ordinary-error", 'saved_cells <- ncol(obj); stop("repair this query")'),
+             r("dependent-action", 'stop("dependent action ran")')],
+            [tool("invalid-parameter", "execute_r", purpose="Missing code", files=[])],
+            [tool("reframe", "set_question", question="Can this design support inference?",
+                  reason="Check experimental units after observing the metadata schema.", status="investigating",
+                  notes=[dict(kind="limitation", text="A schema alone does not establish independent replication.")])],
+            [tool("ask-critic", "propose_finish", status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+                  interpretation="The research question remains open.", limitations="Replication is unverified.",
+                  evidence=[], request_review=True)],
+            [r("recovery", recovered), r("use-state", "print(saved_cells == ncol(obj))")],
+        ]
+
+        def serve(request):
+            requests.append(json.loads(request.content))
+            turn = len(requests)
+            if turn == 3:
+                response = {**truncated, "content": [b for b in truncated["content"] if b["type"] != "thinking"]}
+            elif turn == 4:
+                return httpx.Response(503, json={"error": {"type": "overloaded_error", "message": "offline"}})
+            else:
+                response = dict(id=f"response-{turn}", type="message", role="assistant", model="fixture",
+                                stop_reason="tool_use", content=steps[turn - 1],
+                                usage=dict(input_tokens=100, output_tokens=50))
+            return httpx.Response(200, json=response)
+
+        model = object.__new__(ConfiguredModel)
+        model.name = "fixture"
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
+            "BDA_MODEL_OUTPUT_TOKENS": "2400", "BDA_MODEL_MAX_OUTPUT_TOKENS": "6000", "BDA_MODEL_RETRIES": "2",
+        }):
+            run = Path(tmp) / "run"
+            with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                           http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
+                report = run_study(repo / "example/covid19.rds", run, "Exercise autonomous exploration", design, model,
+                                   mode="isolated", kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"],
+                                   budget=len(steps), limits=Limits(memory_mb=4096))
+            usage = json.loads((run / "usage.json").read_text())
+            book = nbformat.read(run / "research.ipynb", as_version=4)
+            nbformat.validate(book)
+            self.assertEqual(book.metadata.status, "BUDGET_EXHAUSTED")
+            scripts = [cell.source for cell in book.cells if cell.cell_type == "code" and cell.metadata.get("origin") == "model"]
+            self.assertEqual(scripts, [code, steps[4][0]["input"]["code"], recovered, steps[8][1]["input"]["code"]])
+            trace = [json.loads(line) for line in (run / "tool_calls.jsonl").read_text().splitlines()]
+        self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
+        self.assertEqual(usage["calls"], len(steps))
+        self.assertEqual(usage["responses"][2]["output_tokens"], 2400)
+        self.assertIsNone(usage["responses"][3])
+        self.assertEqual([req["max_tokens"] for req in requests[:5]], [2400, 2400, 2400, 4800, 4800])
+        self.assertEqual(len(report["open_questions"]), 1)
+        self.assertEqual(len(report["research_notes"]), 1)
+        self.assertEqual(len(report["evidence"]), 3)
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertTrue(report["pending_proposal"]["request_review"])
+        self.assertIn("execute_r", [tool["name"] for tool in requests[-1]["tools"]])
+        self.assertIn("review", [tool["name"] for tool in requests[-1]["tools"]])
+        replies = requests[5]["messages"][-1]["content"]
+        self.assertEqual([r["tool_use_id"] for r in replies], ["ordinary-error", "dependent-action"])
+        self.assertIn("repair this query", replies[0]["content"])
+        self.assertIn("Skipped", replies[1]["content"])
+        self.assertIn("Invalid tool parameters", requests[6]["messages"][-1]["content"][0]["content"])
+        self.assertIn("44721", trace[-2]["result"]["content"])
+        self.assertIn("TRUE", trace[-1]["result"]["content"])
+
+
 @unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")
 class ReviewedLifecycleIntegration(unittest.TestCase):
     def setUp(self):
@@ -318,7 +409,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                             question_id=refs["question"], evidence_ids=[refs["first"], refs["second"]])])
 
         def proposal(ctx):
-            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+            return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
                                           interpretation="The fixture counts differed.", limitations="Synthetic count only.",
                                           evidence=list(ctx["evidence"]))
 
@@ -361,7 +452,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(len(report["evidence"]), 3)
         self.assertEqual(set(report["accepted_proposal"]["evidence"]), set(report["evidence"]))
         self.assertEqual(model.turns[13][0]["phase"], "research")
-        self.assertEqual([tool["name"] for tool in model.turns[-1][1]], ["review"])
+        self.assertIn("review", [tool["name"] for tool in model.turns[-1][1]])
+        self.assertIn("execute_r", [tool["name"] for tool in model.turns[-1][1]])
 
         def reply(turn):
             return json.loads(model.turns[turn][2]["result"]["content"])
@@ -428,7 +520,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             action("execute_r", purpose="Recheck the object size", code=codes[1], files=[]),
             lambda ctx: ("read_execution_output", dict(
                 execution_id=next(iter(ctx["evidence"].values()))["execution_id"], offset=0, format="notebook_json")),
-            lambda ctx: ("propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+            lambda ctx: ("propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
                                                interpretation="The cell count stayed stable.",
                                                limitations="Synthetic fixture.", evidence=list(ctx["evidence"]))),
             accept,
@@ -466,7 +558,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         second_context = json.loads(requests[1]["messages"][0]["content"])
         assignment = second_context["history"][-1]
         self.assertEqual(assignment["status"], "no_visible_output")
-        self.assertFalse(assignment["no_progress"])
+        self.assertFalse(assignment["error"])
         self.assertEqual(second_context["evidence"], {})
         first = requests[0]
         first_context = json.loads(first["messages"][0]["content"])
@@ -815,7 +907,7 @@ class IsolatedCliTest(unittest.TestCase):
                                                         offset=6000)),
             lambda ctx: ("read_execution_output", dict(execution_id=next(iter(ctx["evidence"].values()))["execution_id"],
                                                         offset=0, format="notebook_json")),
-            lambda ctx: ("propose_finish", dict(status="COMPLETED", outcome="NO_OBSERVED_DIFFERENCE",
+            lambda ctx: ("propose_finish", dict(request_review=True, status="COMPLETED", outcome="NO_OBSERVED_DIFFERENCE",
                                                 interpretation="Cell count was stable in this session.",
                                                 limitations="Engineering fixture.", evidence=list(ctx["evidence"]))),
             accept])

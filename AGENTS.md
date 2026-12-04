@@ -8,14 +8,14 @@ Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat
 
 ## 架构与关键契约
 
-重构基准 `ece459f`。完整目标设计见 `docs/ARCHITECTURE.md`，当前实施范围和验收见 `docs/ROADMAP.md`。设计目标不等于已经实现。以实际源码和测试为准。
+重构基准 `4f93f0e`。完整目标设计见 `docs/ARCHITECTURE.md`，当前实施范围和验收见 `docs/ROADMAP.md`。设计目标不等于已经实现。以实际源码和测试为准。
 
-- 保留单 Agent、LangGraph `START → decide → apply → decide / END`、原生 Tool Calling、持久化 IRkernel、Agent Skills、SQLite、nbformat 和执行隔离。每轮一个经校验的行动，不嵌套模型循环。Plan 和 Critic 是职责，不要求独立图节点。
+- 保留单 Agent、LangGraph `START → decide → apply → decide / END`、原生 Tool Calling、持久化 IRkernel、Agent Skills、SQLite、nbformat 和执行隔离。完整工具响应可包含多个经校验的行动，按模型给出的顺序串行执行。依赖未知结果或新 ID 时，模型先等待反馈。可恢复的请求失败有限重试并计入预算。Plan 与可选 Critic 是职责，模型可继续科研工具或自主结束。
 - 通用 RDS 默认只初始化计算环境、加载 `obj` 与 `design`、进行必要技术检查；不自动生成 metadata、细胞组成、分组等科研摘要。模型自行决定如何观察。`initial_observation.R` 保留为可选参考，不作为启动依赖。允许直接 `execute_r`，不要求先规划或加载 Skill。
 - Skill 启动只索引名称与描述，正文及资源按需读取；允许零个 Skill 或自主代码。使用当前 R 会话，不要求重新寻找、读取 RDS 或启动其他 R 进程。
 - Context 保留目标、约束、对象绑定、当前问题、实际近期反馈及相关科研发现；大结果按需访问。区分 LangGraph 调度状态、R 内存、SQLite 科研记录，不把检查点当作 Kernel 恢复。
 - Notebook 是主要科研审查产物：有效 run 创建后立即生成，增量保存真实代码、结果、错误、明确的研究目的与模型显式解释；不编造推理，不索取隐藏思维链。统一执行 ID、cell、产物和证据引用，提供可配置输入路径与重放说明。
-- 模型解释与程序真实记录分离，旧假设与反证保留版本。Critic 可查看既有证据并退回分析；预算耗尽不能自动批准结论。
+- 模型解释与程序真实记录分离，旧假设与反证保留版本。Critic 可查看既有证据、继续计算或退回分析。模型可提交明确标记的未评审解释；预算耗尽保留现有成果及开放问题。
 
 ## 源码导航（基准版本）
 
