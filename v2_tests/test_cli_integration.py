@@ -98,9 +98,7 @@ class CliIntegration(unittest.TestCase):
             self.assertEqual(loaded["body"], skills.resource(name, "SKILL.md", limit=8000)["text"])
             self.assertTrue(json.loads(model.turns[2][2]["result"]["content"])["text"])
             self.assertTrue(model.turns[3][2]["result"]["is_error"])
-            retained = model.turns[3][0]["guides"][name]
-            self.assertTrue(retained.startswith(loaded["body"][:300]))
-            self.assertTrue(retained.endswith(loaded["body"][-300:]))
+            self.assertEqual(model.turns[3][0]["guides"][name], {"path": "SKILL.md"})
             skill = root / "sample"
             skill.mkdir()
             (skill/"SKILL.md").write_text("---\nname: sample\ndescription: Test guide\n---\nContent")
@@ -184,6 +182,28 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         create_seurat_fixture(self.data, self.kernel)
         self.original = digest(self.data)
 
+    def test_observed_value_selects_next_action_and_table_page(self):
+        for size, goal in [(6, "Assess coverage"), (10, "Describe observed yield")]:
+            data = self.root / f"cells-{size}.rds"
+            create_seurat_fixture(data, self.kernel, size)
+            def choose(ctx):
+                value = int(next(iter(ctx["evidence"].values()))["excerpt"])
+                if value < 8:
+                    return question(ctx)
+                return "read_artifact", dict(evidence_id=next(iter(ctx["evidence"])), name="counts.csv",
+                                             offset=0, limit=1, columns=["cells"])
+            model = Actions([action("execute_r", purpose=goal, intent="hypothesis_test",
+                                    code='write.csv(data.frame(cells=ncol(obj)), "counts.csv", row.names=FALSE); cat(ncol(obj))',
+                                    files=["counts.csv"]), choose, incomplete, accept])
+            report = run_study(data, self.root / f"run-{size}", goal, {}, model, kernel=self.kernel,
+                               mode="reviewed", approve=lambda *args: True)
+            self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+            previous = model.turns[2][2]
+            self.assertEqual(previous["call"]["name"], "set_question" if size < 8 else "read_artifact")
+            if size >= 8:
+                page = json.loads(previous["result"]["content"])
+                self.assertEqual(page["facts"]["rows"], [{"cells": str(size)}])
+
     def test_r_load_error_finalizes_before_contacting_the_model(self):
         invalid = self.root / "invalid.rds"
         invalid.write_text("not an RDS")
@@ -248,6 +268,11 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                                   "--mode", "reviewed", "--use-configured-model"])
         self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
         self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
+        second_context = json.loads(requests[1]["messages"][0]["content"])
+        assignment = second_context["history"][-1]
+        self.assertEqual(assignment["status"], "no_visible_output")
+        self.assertFalse(assignment["no_progress"])
+        self.assertEqual(second_context["evidence"], {})
         first = requests[0]
         first_context = json.loads(first["messages"][0]["content"])
         self.assertNotIn("initial_observation", first_context)
@@ -457,6 +482,10 @@ class IsolatedCliTest(unittest.TestCase):
             self.assertIn("repair this cell", model.turns[1][2]["result"]["content"])
             self.assertNotIn("initial_observation", model.turns[0][0])
             self.assertIn("obj", model.turns[0][0]["r_session"])
+            output = json.loads(model.turns[3][2]["result"]["content"][0]["text"])
+            self.assertTrue(output["facts"]["truncated"])
+            self.assertEqual(output["continuation"], dict(tool="read_execution_output",
+                                                         execution_id=output["execution_id"], offset=6000))
             self.assertEqual(model.turns[3][2]["result"]["content"][1]["type"], "image")
             self.assertIn("after-repair 0", json.loads(model.turns[4][2]["result"]["content"])["text"])
             self.assertIn('"output_type"', json.loads(model.turns[5][2]["result"]["content"])["text"])

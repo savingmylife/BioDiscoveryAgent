@@ -30,7 +30,7 @@ for tool in (PLAN, EXECUTE, *OBSERVE):
     tool["input_schema"]["properties"]["question_id"] = {"type": "string", "maxLength": 128}
 EXECUTE["input_schema"]["properties"]["intent"] = dict(
     enum=["exploration", "hypothesis_test"],
-    description="Explore without a question ID; link a formal hypothesis test to its active research question.")
+    description="Optional analysis intent. A question ID is optional for either intent.")
 READ = schema("read_artifact", "Read a CSV/TSV page, text/JSON excerpt or actual PNG from an earlier execution. Use a zero-based offset and optional column names.",
               dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0,"maximum":10000000},
                    limit={"type":"integer","minimum":1,"maximum":50}, columns=REFS))
@@ -82,7 +82,7 @@ def append_trace(path, event):
 
 class ModelProtocolError(ValueError):
     def __init__(self, msg):
-        self.usage = msg.usage.model_dump()
+        self.usage = msg.usage.model_dump() if msg.usage is not None else None
         types = [b.type for b in msg.content]
         super().__init__(f"Expected a complete tool request; stop={msg.stop_reason}, blocks={types}")
 
@@ -118,10 +118,7 @@ class ConfiguredModel:
         if audit:
             audit("response", msg.model_dump(mode="json", exclude_unset=True))
         calls = [block for block in msg.content if block.type == "tool_use"]
-        if not calls or msg.stop_reason not in {"tool_use", "end_turn"}:
+        if len(calls) != 1 or msg.stop_reason not in {"tool_use", "end_turn"}:
             raise ModelProtocolError(msg)
-        # Dispatch one validated action per turn even if a compatible endpoint batches calls.
-        usage = msg.usage.model_dump()
-        if len(calls) > 1:
-            usage["unexecuted_tool_requests"] = [call.name for call in calls[1:]]
+        usage = msg.usage.model_dump() if msg.usage is not None else None
         return calls[0].model_dump(include={"id", "name", "input", "type"}), usage

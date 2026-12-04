@@ -1,5 +1,6 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
 import hashlib
+import os
 import json
 import re
 from pathlib import Path
@@ -53,6 +54,15 @@ def verify(memory, root, key):
     return data
 
 
+def context_limits():
+    context_limit = int(os.getenv("BDA_CONTEXT_CHARS", "65536"))
+    page_size = int(os.getenv("BDA_OUTPUT_CHARS", "6000"))
+    skill_size = int(os.getenv("BDA_SKILL_CHARS", "8000"))
+    if context_limit < 1 or not 1 <= page_size <= 6000 or not 1 <= skill_size <= 8000:
+        raise ValueError("Invalid context or page size limit")
+    return dict(context_chars=context_limit, output_chars=page_size, skill_chars=skill_size)
+
+
 def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     design = manifest["design"]
     # Keep arbitrary design notes, group labels and individual assignments local.
@@ -64,7 +74,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         "additional_design_information_local": bool(set(design) - {
             "unit_field", "group_field", "batch_field", "reference", "target", "independent_units", "paired"}),
     }
-    def public_facts(state):
+    settings = manifest["context_limits"]
+    context_limit = settings["context_chars"]
+    page_size = settings["output_chars"]
+    skill_size = settings["skill_chars"]
+
+    def public_facts(state, active_questions):
         result = {}
         cited = (state.get("proposal") or {}).get("evidence", [])
         for key in state["evidence"]:
@@ -74,8 +89,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                          limitations=facts.get("limitations", []))
             if runtime.mode == "trusted" and record["operation"] in runtime.operations:
                 brief["facts"] = facts
-            elif key in cited or key == state["evidence"][-1]:
-                brief["excerpt"] = json.dumps(facts, ensure_ascii=False)[:1500]
+            else:
+                detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
+                relevant = record.get("question_id") in active_questions or key in cited
+                size = 600 if relevant or key == state["evidence"][-1] else 180
+                size = min(size, page_size)
+                brief["excerpt"] = detail[:size]
+                brief["truncated"] = len(detail) > size or bool(facts.get("truncated"))
+            if record.get("question_id"):
+                brief["question_id"] = record["question_id"]
             if record.get("execution_id"):
                 brief["execution_id"] = record["execution_id"]
             if record.get("files"):
@@ -92,14 +114,16 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE, READ, OUTPUT]
         return [PLAN, *skill_tools, *compute, *([LITERATURE] if manifest.get("literature") else []), FINISH]
 
-    def decide(state):
-        tools = available(state)
+    def build_context(state):
+        questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
+        active = {key for key, item in questions.items() if item["status"] == "investigating"}
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", [])[-10:], design=public_design, phase=state["stage"],
                        remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
                        guides=state["loaded"],
-                       questions={k: memory.read_memory(k)["content"] for k in state["questions"]},
-                       evidence=public_facts(state), proposal=state.get("proposal"), review=state.get("review"),
+                       questions={key: item for key, item in questions.items() if item["status"] != "abandoned"},
+                       evidence=public_facts(state, active), proposal=state.get("proposal"), review=state.get("review"),
+                       literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
         if runtime.mode != "trusted":
             context["r_session"] = {
@@ -109,7 +133,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                  "Do not locate the source file, reload the RDS, start another R process, or recursively "
                                  "scan the root or system directories looking for data. Standalone Skill examples "
                                  "do not change these bindings. For exploration you can call execute_r immediately "
-                                 "without question_id. Link a formal hypothesis test to an active research question. "
+                                 "without question_id. Link a relevant question when useful. "
                                  "Keep cell and donor records in R. Return group-level summaries without printing "
                                  "rows or columns labelled with individual donor IDs or cell barcodes."),
                 "skill_resources": "Skill files are held by the controller. Use read_skill_resource for referenced text.",
@@ -119,6 +143,29 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             context["feedback"] = ("Two consecutive actions returned errors or no new observable result. "
                                    "Recheck the existing objects and previous outputs. "
                                    "Change the request before repeating work.")
+        return context
+
+    def decide(state):
+        context = build_context(state)
+        tools = available(state)
+        previous = state.get("last")
+        # PNGs have a separate 768 KiB decoded limit. Count serialized text in characters.
+        previous_text = previous
+        if previous and isinstance(previous["result"]["content"], list):
+            previous_text = {**previous, "result": {**previous["result"],
+                             "content": previous["result"]["content"][:1]}}
+        overhead = len(json.dumps([tools, previous_text], ensure_ascii=False))
+        # First remove older history, then shorten excerpts while preserving every evidence ID.
+        excerpts = iter(sorted(context["evidence"].values(),
+                               key=lambda item: context["questions"].get(item.get("question_id"), {}).get("status") == "investigating"))
+        while overhead + len(json.dumps(context, ensure_ascii=False)) > context_limit:
+            if context["history"]:
+                context["history"] = context["history"][1:]
+            else:
+                brief = next((item for item in excerpts if len(item.get("excerpt", "")) > 96), None)
+                if brief is None:
+                    return dict(status="HUMAN_REQUIRED", reason="Required model context exceeds BDA_CONTEXT_CHARS")
+                brief.update(excerpt=brief["excerpt"][:96], truncated=True)
         def audit(kind, payload):
             append_trace(root / "model_turns.jsonl", dict(turn=state["calls"] + 1, kind=kind, payload=payload))
         try:
@@ -134,6 +181,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         except Exception as error:
             return dict(status="FAILED", reason=f"Model request failed ({type(error).__name__})",
                         calls=state["calls"] + 1, usage=[*state["usage"], None])
+        if (not isinstance(call, dict) or call.get("type") != "tool_use"
+                or not isinstance(call.get("id"), str) or not call["id"].strip()
+                or not isinstance(call.get("name"), str) or not isinstance(call.get("input"), dict)):
+            return dict(status="FAILED", reason="Malformed model tool request", calls=state["calls"] + 1,
+                        usage=[*state["usage"], usage])
         return dict(call=call, calls=state["calls"] + 1, usage=[*state["usage"], usage])
 
     def log_reply(call, result, is_error, png=None):
@@ -155,14 +207,20 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         is_error = False
         png = None
         no_progress = False
-        signature = hashlib.sha256(json.dumps([name, args.get("code") if name == "execute_r" else args],
+        signature = hashlib.sha256(json.dumps([name, args],
                                               sort_keys=True).encode()).hexdigest()
         previous = (state.get("history") or [{}])[-1]
         try:
             if name not in schemas:
                 raise ValueError("Tool unavailable in this phase or budget")
             validate(args, schemas[name])
-            if previous.get("signature") == signature and previous.get("error"):
+            same_request = previous.get("signature") == signature
+            if same_request and not previous.get("error") and name in {
+                    "load_skill", "read_skill_resource", "read_artifact", "read_execution_output"}:
+                no_progress = True
+                raise ValueError("This page was just returned. Use its contents or request a different page.")
+            if same_request and previous.get("error"):
+                no_progress = True
                 raise ValueError("The same request just failed. Inspect the prior error and revise the request.")
             if name == "set_question":
                 key = args.get("question_id")
@@ -180,16 +238,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 )
                 result = dict(question_id=key)
             elif name == "load_skill":
-                page = skills.resource(args["name"], "SKILL.md", limit=8000)
+                page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
                 result = dict(body=body, resources=skills.resources(args["name"]), next_offset=page["next_offset"])
-                retained = body if len(body) <= 4000 else body[:2600] + "\n[…]\n" + body[-1300:]
-                update["loaded"] = {**state["loaded"], args["name"]: retained}
+                update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md"}}
             elif name == "read_skill_resource":
                 if args["name"] not in state["loaded"]:
                     raise ValueError("Load the skill before reading its resources")
                 try:
-                    result = skills.resource(args["name"], args["path"], args["offset"])
+                    result = skills.resource(args["name"], args["path"], args["offset"], limit=min(page_size, skill_size))
                 except OSError as exc:
                     raise ValueError("Skill resource unavailable") from exc
             elif name == "read_execution_output":
@@ -203,9 +260,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     raise IntegrityError("Execution output has changed")
                 with path.open(encoding="utf-8") as stream:
                     stream.read(args["offset"])
-                    chunk = stream.read(6001)
-                result = dict(text=chunk[:6000], offset=args["offset"], execution_id=execution["id"],
-                              next_offset=args["offset"]+6000 if len(chunk)>6000 else None)
+                    chunk = stream.read(page_size + 1)
+                result = dict(text=chunk[:page_size], offset=args["offset"], offset_unit="characters",
+                              truncated=len(chunk) > page_size, execution_id=execution["id"],
+                              next_offset=args["offset"]+page_size if len(chunk)>page_size else None)
             elif name in ("search_literature", "read_artifact"):
                 if name == "search_literature":
                     try:
@@ -243,8 +301,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 key = args.get("question_id")
                 if key and (key not in state["questions"] or memory.read_memory(key)["content"]["status"] != "investigating"):
                     raise ValueError("Unknown or inactive research question")
-                if not key and args.get("intent") == "hypothesis_test":
-                    raise ValueError("Link a formal hypothesis test to an active question_id")
+
                 question_refs = [key] if key else []
                 if name == "execute_r":
                     code = args["code"]
@@ -281,14 +338,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if record["facts"].get("error") is not None:
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
                                          "R returned an ordinary error")
-                    result = dict(execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
+                    result = dict(status="code_error", execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
                     is_error = True
                 elif name == "execute_r" and not record["visible_output"]:
                     memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)),
                                          "No visible output")
-                    result = dict(execution_id=op, facts=record["facts"],
+                    result = dict(status="no_visible_output", execution_id=op, facts=record["facts"],
                                   note="No visible output. Variables may have changed; inspect a compact summary in this session.")
-                    no_progress = True
                 else:
                     eid = memory.save_memory("evidence", record, [op, *question_refs], ["verified"])
                     memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)), "Recorded output " + eid)
@@ -300,6 +356,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                   and a["bytes"] <= 768 * 1024), None)
                     if image:
                         _, png = view_file(root, image, 0, 1, [])
+                if name == "execute_r":
+                    facts = result.get("facts", result)
+                    output = facts["output"]
+                    truncated = facts["truncated"] or len(output) > page_size
+                    facts.update(output=output[:page_size], truncated=truncated)
+                    if truncated:
+                        result["continuation"] = dict(tool="read_execution_output", execution_id=op,
+                                                      offset=len(facts["output"]))
+                    result.setdefault("status", "completed")
             elif name == "propose_finish":
                 refs = args["evidence"]
                 if set(refs) - set(state["evidence"]):
@@ -330,11 +395,19 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         except (ValueError, KeyError, ValidationError) as error:
             is_error = True
             result = str(error).split("\n")[0][:300]
+        if no_progress and previous.get("no_progress"):
+            update.update(status="PARTIAL", reason="Repeated identical failing tool request")
         if state["calls"] >= manifest["budget"] and "status" not in update:
             update.update(status="BUDGET_EXHAUSTED", reason="No approved final proposal within the call budget")
         update["last"] = log_reply(call, result, is_error, png)
-        entry = dict(action=name, purpose=args.get("purpose", args.get("reason", args.get("query", "")))[:240],
+        entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", ""))))[:240],
                      evidence=update.get("evidence", [None])[-1], error=is_error, signature=signature, no_progress=no_progress)
+        if isinstance(result, dict):
+            for field in ("execution_id", "status"):
+                if field in result:
+                    entry[field] = result[field]
+            if result.get("continuation"):
+                entry["continuation"] = result["continuation"]
         if is_error:
             entry["message"] = str(result)[:400]
         update["history"] = [*state.get("history", []), entry][-12:]

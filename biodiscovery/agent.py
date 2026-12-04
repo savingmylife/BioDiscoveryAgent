@@ -17,7 +17,7 @@ from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
 from .v2.runtime import ApprovalRequired, RRuntime, digest, execution_status, write_json
 from .v2.skills import Skills
-from .v2.workflow import IntegrityError, compile_graph, verify
+from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, skills=None,
@@ -41,7 +41,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
     skills = skills or Skills()
     manifest = dict(workflow="biodiscovery-v2-research-2", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
-                    model=model.name, budget=budget, execution=mode, limits=asdict(limits), r_seed=1,
+                    model=model.name, budget=budget, context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
