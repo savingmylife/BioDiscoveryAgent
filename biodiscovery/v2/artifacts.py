@@ -9,31 +9,51 @@ import stat
 from uuid import uuid4
 
 
-def archive_file(directory, name, root, max_bytes):
+def _inspect_file(directory, name, max_bytes, dest=None):
     if not name or name in (".", "..") or Path(name).name != name:
         raise ValueError("Expected a filename in the kernel working directory")
     # O_NOFOLLOW and fstat apply to the same open descriptor. Never follow kernel-owned links.
     fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
-    path = root / "artifacts" / uuid4().hex
     h = hashlib.sha256()
     size = 0
+    with os.fdopen(fd, "rb") as src:
+        st = os.fstat(src.fileno())
+        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+            raise ValueError("Artifact exceeds the file budget or is not a regular file")
+        while block := src.read(1 << 20):
+            size += len(block)
+            if size > max_bytes:
+                raise ValueError("Artifact exceeded the file budget")
+            h.update(block)
+            if dest is not None:
+                dest.write(block)
+        after = os.fstat(src.fileno())
+        if size != after.st_size or (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (
+                after.st_size, after.st_mtime_ns, after.st_ctime_ns):
+            raise ValueError("Artifact changed while being read")
+    return h.hexdigest(), size
+
+
+def fingerprint_file(directory, name, max_bytes):
     try:
-        with os.fdopen(fd, "rb") as src:
-            st = os.fstat(src.fileno())
-            if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
-                raise ValueError("Artifact exceeds the file budget or is not a regular file")
-            with path.open("xb") as dest:
-                while block := src.read(1 << 20):
-                    size += len(block)
-                    if size > max_bytes:
-                        raise ValueError("Artifact exceeded the file budget")
-                    dest.write(block)
-                    h.update(block)
+        return _inspect_file(directory, name, max_bytes)[0]
+    except FileNotFoundError:
+        return None
+
+
+def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
+    path = root / "artifacts" / uuid4().hex
+    dest = path.open("xb")
+    try:
+        with dest:
+            sha256, size = _inspect_file(directory, name, max_bytes, dest)
+            if sha256 == before_sha256:
+                raise ValueError("File content is unchanged from before this cell")
     except BaseException:
         path.unlink(missing_ok=True)
         raise
     return dict(artifact_id=path.name, name=name, path=str(path.relative_to(root)),
-                sha256=h.hexdigest(), bytes=size)
+                sha256=sha256, bytes=size)
 
 
 def view_file(root, item, offset, limit, columns):

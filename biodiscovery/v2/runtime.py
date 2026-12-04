@@ -14,7 +14,7 @@ from uuid import uuid4
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
-from .artifacts import archive_file
+from .artifacts import archive_file, fingerprint_file
 from .notebook import ResearchNotebook
 
 
@@ -267,16 +267,25 @@ class RRuntime:
         if self.mode == "reviewed" and (self.approve is None or not self.approve(code, purpose, files)):
             raise ApprovalRequired("This R cell needs human approval")
         self.initialize_study()
+        max_bytes = self.limits.file_mb << 20
+        before = {}
+        issues = []
+        for name in files:
+            try:
+                before[name] = fingerprint_file(self.exchange, name, max_bytes)
+            except (OSError, ValueError) as exc:
+                issues.append(f"{name}: Could not inspect before execution ({type(exc).__name__})")
         _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
                              question_id=question_id, allow_code_error=True)
         error = cell.metadata.get("error")
         text, images, output_index = self._capture_outputs(cell)
         snapshots = list(images)
-        issues = []
-        for name in files if error is None else ():
+        for name, prior in before.items() if error is None else ():
             try:
-                snapshots.append(archive_file(self.exchange, name, self.root, self.limits.file_mb << 20))
-            except (ValueError, OSError) as exc:
+                snapshots.append(archive_file(self.exchange, name, self.root, max_bytes, before_sha256=prior))
+            except ValueError as exc:
+                issues.append(f"{name}: {exc}")
+            except OSError as exc:
                 issues.append(f"{name}: {type(exc).__name__}")
         for item in snapshots:
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,

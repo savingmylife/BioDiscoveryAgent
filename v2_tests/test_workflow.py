@@ -14,6 +14,7 @@ from benchmarks.v2.run import DESIGN, FixtureModel
 from biodiscovery.agent import run_study
 from biodiscovery.memory import Memory
 from biodiscovery.v2.model import ConfiguredModel, SKILL
+from biodiscovery.v2.release import ReleaseBlocked, ReleaseCheck
 from biodiscovery.v2.skills import Skills
 
 
@@ -225,6 +226,35 @@ class WorkflowTests(unittest.TestCase):
         self.assertNotIn("private-", json.dumps(model.turns))
         self.assertTrue(model.turns[0][0]["design"]["additional_design_information_local"])
         self.assertEqual(json.loads((self.out / "workflow.json").read_text())["design"], design)
+
+
+class ReleaseTests(unittest.TestCase):
+    def test_explicit_public_labels_pass_design_and_contrast_checks(self):
+        check = ReleaseCheck(dict(
+            tissue="Lung", disease="COVID-19", gene="CXCL10", cell_type="CD4 T cell",
+            reference="Healthy Control", target="Treatment",
+            public_labels=["lung", "COVID-19", "CXCL10", "CD4 T cell", "Healthy Control", "Treatment"],
+            local_label=["Unreleased cohort", "Lung staging key"],
+        ))
+        check.check("CXCL10 in CD4 T cell samples from Lung", raw=False)
+        check.check('"COVID-19","Lung","Healthy Control","Treatment"', raw=True)
+        with self.assertRaises(ReleaseBlocked):
+            check.check("Unreleased cohort")
+        with self.assertRaises(ReleaseBlocked):
+            check.check("Lung staging key")
+        with self.assertRaises(ReleaseBlocked):
+            ReleaseCheck({"target": "Treatment"}).check("Treatment", raw=True)
+
+    def test_public_labels_do_not_override_identifier_credentials_or_raw_checks(self):
+        credential = "fixture-credential-419"
+        private = "fixture-private-assignment"
+        blocked = [private, credential, "donor17", "ACGTACGTACGTACGT-1", "fixture@example.test",
+                   "Bearer fixture-token", "donor_id,value", "     [,1] [,2]\n[1,] 1 2"]
+        with patch.dict("os.environ", {"BDA_TEST_SECRET": credential}):
+            check = ReleaseCheck({"public_labels": blocked, "private_identifiers": [private]})
+        for text in blocked:
+            with self.subTest(text=text), self.assertRaises(ReleaseBlocked):
+                check.check(text, raw=True)
 
 
 class GatewayTest(unittest.TestCase):

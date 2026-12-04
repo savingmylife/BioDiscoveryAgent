@@ -205,6 +205,41 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                 page = json.loads(previous["result"]["content"])
                 self.assertEqual(page["facts"]["rows"], [{"cells": str(size)}])
 
+    def test_artifacts_require_new_or_changed_content_in_the_same_cell(self):
+        model = Actions([
+            action("execute_r", purpose="Write an aggregate table",
+                   code='writeLines(c("value", "10"), "aggregate.csv")', files=["aggregate.csv"]),
+            action("execute_r", purpose="Read the prior table",
+                   code='stopifnot(length(readLines("aggregate.csv")) == 2L)', files=["aggregate.csv"]),
+            action("execute_r", purpose="Rewrite the same bytes",
+                   code='writeLines(c("value", "10"), "aggregate.csv")', files=["aggregate.csv"]),
+            action("execute_r", purpose="Update the aggregate table",
+                   code='writeLines(c("value", "11"), "aggregate.csv")', files=["aggregate.csv"]),
+            action("execute_r", purpose="Try a new table",
+                   code='writeLines(c("value", "12"), "partial.csv"); stop("fixture error")', files=["partial.csv"]),
+            action("execute_r", purpose="Check whether a partial file remains",
+                   code='stopifnot(file.exists("partial.csv"))', files=["partial.csv"]),
+            incomplete,
+            accept,
+        ])
+        report = run_study(self.data, self.run, "Check file provenance", {}, model, mode="reviewed",
+                           approve=lambda *args: True, kernel=self.kernel)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        self.assertEqual(len(report["evidence"]), 2)
+        for turn in (2, 3, 6):
+            result = json.loads(model.turns[turn][2]["result"]["content"])
+            self.assertEqual(result["status"], "no_visible_output")
+            self.assertIn("unchanged", result["facts"]["file_errors"][0])
+            self.assertNotIn("evidence_id", result)
+        cells = [cell for cell in report["executions"] if cell["origin"] == "model"]
+        for evidence, index, value in zip(report["evidence"].values(), (0, 3), ("10", "11")):
+            item, = evidence["files"]
+            self.assertEqual((self.run / item["path"]).read_text(), f"value\n{value}\n")
+            self.assertEqual(item["execution_id"], cells[index]["execution_id"])
+            self.assertEqual(item["cell_id"], cells[index]["cell_id"])
+            self.assertEqual(item["sha256"], digest(self.run / item["path"]))
+        self.assertFalse(cells[4]["files"])
+
     def test_critic_recovers_earlier_results_and_versioned_notes_then_reanalyzes(self):
         refs = {}
 
@@ -442,6 +477,46 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertIn("cell count change: 0", replay_cell.outputs[0]["text"])
         self.assertTrue(any("image/png" in out.get("data", {}) for out in replay_cell.outputs))
         self.assertEqual(digest(path), original_notebook)
+
+    def test_sdk_receives_approved_labels_in_r_text_and_artifact_pages(self):
+        labels = ["COVID-19", "Lung", "CXCL10", "CD4 T cell", "Healthy Control", "Treatment"]
+        design = dict(disease=labels[0], tissue=labels[1], marker=labels[2], cell_type=labels[3],
+                      reference=labels[4], target=labels[5], public_labels=labels)
+        code = ('labels <- unlist(design[c("disease","tissue","marker","cell_type","reference","target")]); '
+                'cat(labels); write.csv(data.frame(label=labels), "labels.csv", row.names=FALSE)')
+        steps = iter([
+            action("execute_r", purpose="Read aggregate labels", code=code, files=["labels.csv"]),
+            lambda ctx: ("read_artifact", dict(evidence_id=next(iter(ctx["evidence"])), name="labels.csv",
+                                               offset=0, limit=6, columns=["label"])),
+            incomplete, accept,
+        ])
+        requests = []
+
+        def respond(request):
+            payload = json.loads(request.content)
+            requests.append(payload)
+            ctx = json.loads(payload["messages"][0]["content"])
+            name, args = next(steps)(ctx)
+            return httpx.Response(200, json=dict(
+                id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
+                content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=args)],
+                usage=dict(input_tokens=12, output_tokens=7)))
+
+        model = object.__new__(ConfiguredModel)
+        model.name = "fixture"
+        with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                       http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
+            report = run_study(self.data, self.run, "Check authorised aggregate labels", design, model,
+                               mode="reviewed", approve=lambda *args: True, kernel=self.kernel, budget=4)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
+        self.assertEqual(len(requests), 4)
+        first_context = requests[0]["messages"][0]["content"]
+        for label in labels:
+            self.assertNotIn(label, first_context)
+        r_text = json.loads(requests[1]["messages"][-1]["content"][0]["content"])["facts"]["output"]
+        page = json.loads(requests[2]["messages"][-1]["content"][0]["content"])["facts"]
+        self.assertTrue(all(label in r_text for label in labels))
+        self.assertEqual([row["label"] for row in page["rows"]], labels)
 
     def test_sdk_does_not_receive_recognizable_private_or_raw_output(self):
         marker = "private-local-value"

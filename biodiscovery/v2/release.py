@@ -26,6 +26,11 @@ class ReleaseBlocked(ValueError):
 
 class ReleaseCheck:
     def __init__(self, design):
+        labels = design.get("public_labels", [])
+        if not isinstance(labels, list) or any(not isinstance(label, str) or not label.strip() for label in labels):
+            raise ValueError("design.public_labels must be a list of nonblank strings")
+        approved = {label.strip().casefold() for label in labels}
+
         def strings(value):
             if isinstance(value, str):
                 if len(value.strip()) >= 4:
@@ -38,14 +43,16 @@ class ReleaseCheck:
                     yield from strings(item)
 
         # Role mappings and contrast labels are excluded from the request by construction.
-        # Additional design declarations can explicitly list known private values.
+        # Only implicit design matches honor public labels. The other checks still apply.
         protected = set(strings({k: v for k, v in design.items() if k not in {
-            "unit_field", "group_field", "batch_field", "reference", "target", "private_identifiers",
+            "unit_field", "group_field", "batch_field", "reference", "target", "private_identifiers", "public_labels",
         }}))
         credentials = (v for k, v in os.environ.items() if _CREDENTIAL.search(k) and len(v) >= 6)
         self.literals = tuple(v.casefold() for v in {*strings(design.get("private_identifiers")), *credentials})
+
         def patterns(values):
-            return [re.compile(r"(?<!\w)" + re.escape(value) + r"(?!\w)", re.I) for value in values]
+            return [re.compile(r"(?<!\w)" + re.escape(value) + r"(?!\w)", re.I)
+                    for value in values if value.strip().casefold() not in approved]
 
         self.protected = patterns(protected)
         self.contrast_labels = patterns(strings([design.get("reference"), design.get("target")]))
