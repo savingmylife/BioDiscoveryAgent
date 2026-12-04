@@ -92,15 +92,19 @@ flowchart TD
 | `set_question` | `operation`、问题、理由、状态、问题 ID（更新时必填） | 用 `create` 创建，用 `update` 和原 ID 修订科学问题，不触发固定分析 |
 | `read_memory` | 可选 `record_id`, `version`, `question_id`, `kind`, `query`, `offset`, `limit` | 查询当前 run 的科研记录。按 ID 默认返回修订历史，否则取各记录的最新版本。分页返回摘要、来源和下一偏移 |
 | `write_research_notes` | `notes` | 独立记录或修订科研笔记，使用同一套证据校验和版本记录 |
-| `search_literature` | `query`, `limit` | 用户授权后查询 Europe PMC；记录实际检索，不包含私密研究测量 |
+| `search_literature` | `query`、`limit`、可选 `database` 与 `cursor` | 用户授权后按模型选择查询 Europe PMC（默认）、PubMed E-utilities 或 Semantic Scholar |
 | `propose_finish` | 状态、结果类别、解释、局限、证据 ID、可选 `request_review` | 结束并记录未评审解释，或请求 Critic 评审 |
 | `review` | `decision`, `reason` | 接受或要求重新分析，控制器处理预算与状态 |
 
 trusted 路径仅允许既有可信元数据计算（`inspect_design`、`compare_yield`）及适用非计算工具，不提供自由 R 执行。H5AD 维持当前范围。
 
+文献检索使用公开检索词。翻页时使用同一数据库和查询词，并传入上页的 `next_cursor`。期刊和标题过滤适用于三个数据库，原始命中数和分页位置在过滤前确定。统一记录保留 DOI、PMID、摘要及数据库来源。运行内 DOI 或 PMID 重复命中的页面仍归档，重复条目指向既有证据 ID。
+
 模型可用 `write_research_notes` 独立记录或修订，也可在计划执行的科研行动中附带可选的 `notes`。每条说明包含类型（发现、解释、假设、反证、局限）、简洁文本、可选问题 ID 和支持证据 ID。只引用本次行动之前已存在的证据；无证据的假设明确标记。Controller 验证后存为版本化科研记录并写入 Notebook。模型可在获得重要发现、反证或新假设时自主记录，Controller 不规定频率或额外发起模型请求。
 
 ### 4.2 上下文构建
+
+V2 系统提示词、总结提示词、运行环境说明和工具描述由 `biodiscovery/v2/prompts/` 下的 Markdown 管理。启动新进程时读取文本，工具结构和动态上下文仍由 Python 构建。每次运行在 `prompts/<sha256>.json` 中保存实际使用的静态提示词及工具定义，`model_turns.jsonl` 的请求事件用 `prompt_sha256` 引用它。相同配置共用快照，研究数据、工具结果和 Skill 正文不写入提示词快照。
 
 每轮稳定提供：研究目标/背景/约束、获准发送的设计声明、运行时与对象绑定、工具和剩余预算。动态提供：活跃科研问题、近期实际工具调用及结果、相关科研发现及反证、产物索引、已使用的必要 Skill 内容、待评审提案。保留来源引用。
 

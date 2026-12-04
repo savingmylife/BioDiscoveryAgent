@@ -1,5 +1,6 @@
 """Offline presentation checks using the locally recorded study."""
 import json
+from hashlib import sha256
 import re
 import tempfile
 import unittest
@@ -59,6 +60,18 @@ class ResearchPresentationTest(unittest.TestCase):
                 trace = [json.loads(line) for line in (root / "run/model_turns.jsonl").read_text().splitlines()]
                 self.assertEqual([(event["turn"], event["kind"]) for event in trace if event.get("phase") == "summary"],
                                  [(2, "request"), (2, "response")])
+                request_events = [event for event in trace if event["kind"] == "request"]
+                self.assertEqual(len(request_events), 2)
+                self.assertEqual(len(list((root / "run/prompts").glob("*.json"))), 2)
+                for event, request in zip(request_events, requests):
+                    digest = event["prompt_sha256"]
+                    data = (root / "run/prompts" / f"{digest}.json").read_bytes()
+                    self.assertEqual(sha256(data).hexdigest(), digest)
+                    snapshot = json.loads(data)
+                    self.assertEqual(snapshot["system"], request["system"])
+                    self.assertEqual(snapshot.get("tools"), request.get("tools"))
+                    self.assertNotIn("检查供体结构", data.decode())
+                    self.assertNotIn("尚未核对配对。", data.decode())
                 book = nbformat.read(root / "run/research.ipynb", as_version=4)
                 text = book.cells[-1].source
                 self.assertIn("研究总结", text)

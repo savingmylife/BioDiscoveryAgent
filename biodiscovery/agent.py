@@ -12,7 +12,7 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
 from .memory import Memory
-from .v2.model import ConfiguredModel, append_trace, model_limits, redact_credentials
+from .v2.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
 from .v2.report import synthesis_context
@@ -61,7 +61,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     try:
         write_json(output / "workflow.json", manifest)
         write_json(output / "design.json", design)
-        for name in ("executions", "artifacts"):
+        for name in ("executions", "artifacts", "prompts"):
             (output / name).mkdir()
         memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"])
         runtime = RRuntime(output, kernel, mode=mode, limits=limits, approve=approve, notebook=notebook)
@@ -163,7 +163,7 @@ def summarize_study(model, output, report, manifest, calls):
         return dict(status="skipped", error_type="ContextBudgetExceeded"), dict(calls=0, responses=[])
 
     def audit(kind, payload):
-        append_trace(output / "model_turns.jsonl", dict(turn=calls + 1, phase="summary", kind=kind, payload=payload))
+        append_model_trace(output, dict(turn=calls + 1, phase="summary", kind=kind, payload=payload))
 
     try:
         text, usage = model.summarize(context, audit=audit, output_tokens=output_tokens)

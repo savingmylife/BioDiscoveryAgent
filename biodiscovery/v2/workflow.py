@@ -12,10 +12,11 @@ from langgraph.graph import END, START, StateGraph
 
 from .model import (
     EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, REVIEW,
-    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, append_trace, redact_credentials,
+    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
-from ..literature import search_literature
+from .prompts import prompt
+from ..literature import DATABASE_NAMES, publication_keys, search_literature
 from .artifacts import view_file
 from .runtime import ApprovalRequired, digest, execution_status, write_json
 
@@ -41,6 +42,7 @@ class State(TypedDict, total=False):
     error_type: str
     questions: list
     evidence: list
+    literature_seen: dict
     loaded: dict
     active_guide: dict
 
@@ -364,25 +366,21 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                        questions={key: {**item, "question": item["question"][:600], "reason": item["reason"][:240]}
                                   for key, item in questions.items() if item["status"] != "abandoned"},
                        research_notes=related_notes(open_questions),
-                       memory_access="Use read_memory when offered for earlier records, exact IDs and revisions.",
+                       memory_access=prompt("runtime.memory_access"),
                        evidence=public_facts(state, active, configured), proposal=state.get("proposal"), review=state.get("review"),
                        literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
         if skills is not None:
             context.update(skill_index=skills.index, guides=state["loaded"])
         if runtime.mode != "trusted":
-            skill_note = "Standalone Skill examples do not change these bindings. " if skills is not None else ""
+            skill_note = (prompt("runtime.skill_note") + " ") if skills is not None else ""
             context["r_session"] = {
-                "obj": "The study's Seurat object is already loaded as the R variable obj. Analyze it directly.",
-                "design": "The R list design holds the user's complete declared experimental design, including any role-to-column mappings.",
-                "instructions": ("Use obj and design directly in this same live R session. Choose what to inspect. "
-                                 f"{skill_note}"
-                                 "A question ID is optional. Keep complete expression matrices, metadata and intermediate objects in R. Inspect selected results as needed and page large outputs from local records."),
+                "obj": prompt("runtime.obj"),
+                "design": prompt("runtime.design"),
+                "instructions": prompt("runtime.instructions", skill_note=skill_note),
             }
             if skills is not None:
-                context["r_session"]["skill_resources"] = (
-                    "Skill files are held by the controller. Use read_skill_resource for referenced text."
-                )
+                context["r_session"]["skill_resources"] = prompt("runtime.skill_resources")
         guide = state.get("active_guide")
         if state["stage"] == "research" and guide and 0 < state["calls"] - guide["turn"] <= 3:
             context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}
@@ -465,7 +463,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         attempt = state["calls"] + 1
 
         def audit(kind, payload):
-            append_trace(root / "model_turns.jsonl", dict(turn=attempt, kind=kind, payload=payload))
+            append_model_trace(root, dict(turn=attempt, kind=kind, payload=payload))
 
         usage = None
         previous = exchanges[-1] if exchanges else None
@@ -698,12 +696,28 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
                               artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
             elif name == "search_literature":
+                database = args.get("database", "europe_pmc")
                 try:
                     hits = search_literature(**args)
                 except (URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as exc:
-                    raise ValueError(f"Europe PMC lookup failed ({type(exc).__name__})") from exc
-                result = {**hits, "records": [{**p, "abstract": (p["abstract"] or "")[:1000]}
-                                              for p in hits["records"]]}
+                    raise ValueError(f"{DATABASE_NAMES[database]} lookup failed ({type(exc).__name__})") from exc
+                label = hits.get("database", DATABASE_NAMES[database])
+                seen = dict(state.get("literature_seen", {}))
+                records, duplicates = [], []
+                for paper in hits["records"]:
+                    keys = publication_keys(paper)
+                    refs = list(dict.fromkeys(seen[key] for key in keys if key in seen))
+                    if refs:
+                        duplicates.append({**paper, "evidence_ids": refs})
+                        for key in keys:
+                            seen.setdefault(key, refs[0])
+                    else:
+                        records.append(paper)
+                hits = {**hits, "records": records, "duplicates": duplicates}
+                result = {**hits, **{
+                    group: [{**paper, "abstract": (paper.get("abstract") or "")[:1000]} for paper in hits[group]]
+                    for group in ("records", "duplicates")
+                }}
                 location = f"artifacts/{uuid4().hex}.json"
                 script = f"executions/{uuid4().hex}.py"
                 source = Path(__file__).resolve().parents[1] / "literature.py"
@@ -713,12 +727,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                               purpose=args["query"], params=args, artifact=location,
                               sha256=digest(root / location), script=script, script_sha256=digest(root / script),
                               inputs={}, facts=hits)
-                if hits["records"]:
+                if records:
                     eid = memory.save_memory("evidence", record, [], ["verified", "literature"])
                     update["evidence"] = [*state["evidence"], eid]
+                    seen.update({key: eid for paper in records for key in publication_keys(paper)})
                     result = dict(evidence_id=eid, facts=result)
-                    runtime.notebook.note(f"**Europe PMC retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
+                    runtime.notebook.note(f"**{label} retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
                                           cell_id=record_cell_id(eid), kind="literature", evidence_id=eid)
+                else:
+                    result["retrieval"] = location
+                    runtime.notebook.note(f"**{label} retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
+                                          kind="literature")
+                update["literature_seen"] = seen
             elif name in runtime.operations or name == "execute_r":
                 key = args.get("question_id")
                 if key and key not in state["questions"]:

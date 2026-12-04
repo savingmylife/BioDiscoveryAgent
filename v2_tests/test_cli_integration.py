@@ -21,6 +21,7 @@ from biodiscovery.agent import main, run_study
 from biodiscovery.memory import Memory
 from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.model import ConfiguredModel
+from biodiscovery.v2.prompts import prompt
 from biodiscovery.v2.runtime import RRuntime, digest, write_json
 from biodiscovery.v2.skills import Skills
 from v2_tests.test_workflow import Actions, accept, action, incomplete, question, reanalyze
@@ -105,6 +106,20 @@ class CliIntegration(unittest.TestCase):
                 self.assertEqual(tools, [tool for tool in baseline if tool["name"] not in skill_tools])
                 self.assertFalse({"skill_index", "guides", "recent_guide"} & context.keys())
                 self.assertNotIn("skill_resources", context["r_session"])
+            for name in ("enabled", "disabled"):
+                run = root / name
+                trace = [json.loads(line) for line in (run / "model_turns.jsonl").read_text().splitlines()]
+                sent = [event for event in trace if event["kind"] == "driver_context"]
+                snapshot_ids = {event["prompt_sha256"] for event in sent}
+                self.assertEqual(len(snapshot_ids), 2)  # Research and critic expose different tools.
+                self.assertEqual(len(list((run / "prompts").glob("*.json"))), len(snapshot_ids))
+                for event in sent:
+                    snapshot = json.loads((run / "prompts" / f"{event['prompt_sha256']}.json").read_text())
+                    self.assertEqual(snapshot["tools"], event["payload"]["tools"])
+                    context_text = snapshot["context_text"]
+                    self.assertEqual(context_text["memory_access"], prompt("runtime.memory_access"))
+                    self.assertEqual(context_text["r_session"], event["payload"]["context"]["r_session"])
+                    self.assertEqual("skill_resources" in context_text["r_session"], name == "enabled")
             for _, _, previous in disabled.turns[1:3]:
                 self.assertTrue(previous["result"]["is_error"])
                 self.assertIn("Tool was not offered", previous["result"]["content"])
