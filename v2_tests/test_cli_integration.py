@@ -445,7 +445,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         def revise_notes(ctx):
             refs["hypothesis"] = next(item["record_id"] for item in ctx["research_notes"]
                                       if item["kind"] == "hypothesis")
-            refs["second"] = next(key for key in ctx["evidence"] if key != refs["first"])
+            refs["second"] = next(key for key, item in ctx["evidence"].items()
+                                  if key != refs["first"] and not item.get("partial_result"))
             return "set_question", dict(
                 question_id=refs["question"], question="Which value should the report cite?",
                 reason="The comparison needs review.", status="unresolved",
@@ -458,7 +459,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         def proposal(ctx):
             return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
                                           interpretation="The fixture counts differed.", limitations="Synthetic count only.",
-                                          evidence=list(ctx["evidence"]))
+                                          evidence=[key for key, item in ctx["evidence"].items()
+                                                    if not item.get("partial_result")])
 
         class Reader(Actions):
             def turn(self, ctx, tools, last):
@@ -496,8 +498,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         report = run_study(self.data, self.run, "Track fixture counts", {}, model, mode="reviewed",
                            approve=lambda *args: True, kernel=self.kernel, budget=16)
         self.assertEqual(report["status"], "COMPLETED", report)
-        self.assertEqual(len(report["evidence"]), 3)
-        self.assertEqual(set(report["accepted_proposal"]["evidence"]), set(report["evidence"]))
+        self.assertEqual(len(report["evidence"]), 4)
+        self.assertEqual(set(report["accepted_proposal"]["evidence"]),
+                         {key for key, item in report["evidence"].items() if not item.get("partial_result")})
         self.assertEqual(model.turns[13][0]["phase"], "research")
         self.assertIn("review", [tool["name"] for tool in model.turns[-1][1]])
         self.assertIn("execute_r", [tool["name"] for tool in model.turns[-1][1]])
@@ -507,6 +510,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
 
         self.assertIn("fixture error", reply(5)["text"])
         self.assertEqual(reply(5)["status"], "code_error")
+        self.assertTrue(reply(5)["partial_result"])
         latest, = reply(9)["records"]
         original, = reply(10)["records"]
         self.assertEqual(reply(9)["next_offset"], 1)
@@ -533,7 +537,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(cells[original["source"]["cell_id"]].metadata.version, 1)
         self.assertEqual(cells[latest["source"]["cell_id"]].metadata.version, 2)
         failed = memory.read_memory(reply(5)["execution_id"])
-        self.assertNotIn("evidence_id", failed["content"])
+        self.assertEqual(failed["status"], "code_error")
+        self.assertEqual(failed["content"]["evidence_id"], reply(5)["evidence_id"])
         self.assertEqual(cells[failed["content"]["cell_id"]].metadata.status, "code_error")
 
     def test_r_load_error_finalizes_before_contacting_the_model(self):
@@ -773,7 +778,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             return action("execute_r", purpose="Exercise the session", code=code, files=[])
 
         model = Actions([
-            execute('baseline <- ncol(obj); stop("fixture failure")'),
+            execute('baseline <- ncol(obj); cat("printed before failure"); stop("fixture failure")'),
             execute('cat(baseline - ncol(obj))'),
             execute('Sys.sleep(8)'),
         ])
@@ -797,10 +802,14 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(errors.metadata.status, "code_error")
         self.assertIn("fixture failure", errors.outputs[-1].evalue)
         self.assertIn("partial assignments", model.turns[1][2]["result"]["content"])
+        partial = report["evidence"][errors.metadata.evidence_id]
+        self.assertTrue(partial["partial_result"])
+        self.assertEqual(partial["facts"]["output"], "printed before failure")
+        self.assertEqual(partial["status"], "code_error")
         self.assertEqual(repair.outputs[0].text, "0")
         self.assertEqual(timeout.metadata.status, "timed_out")
         self.assertEqual(timeout.metadata.execution_id, report["executions"][-1]["execution_id"])
-        self.assertEqual(len(report["evidence"]), 1)
+        self.assertEqual(len(report["evidence"]), 2)
 
 
 @unittest.skipUnless(os.getenv("BDA_TEST_R_KERNEL"), "select a local R kernel with SeuratObject")

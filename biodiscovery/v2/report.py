@@ -175,7 +175,9 @@ def report_markdown(report, manifest):
             links.append(f"[Recorded output]({quote(path)})")
         links.extend(f"[{file['name']}]({quote(file['path'])})" for file in record.get("files", []))
         links_text = " · ".join(links)
+        scope = " · Partial output before an R error" if record.get("partial_result") else ""
         lines.append(f'- <a id="evidence-{label.lower()}"></a>**{label}** · {prose(record["purpose"])}'
+                     + scope
                      + (f" · {links_text}" if links_text else ""))
     lines += ["", "[Research notebook](research.ipynb) · [Machine-readable report](report.json)"]
     return "\n".join(lines) + "\n"

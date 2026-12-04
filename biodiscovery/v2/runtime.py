@@ -328,7 +328,7 @@ class RRuntime:
         _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
                              question_id=question_id, allow_code_error=True)
         error = cell.metadata.get("error")
-        text, images, output_index = self._capture_outputs(cell)
+        text, observed_text, visible_output, images, output_index = self._capture_outputs(cell)
         snapshots = list(images)
         for name, prior in before.items() if error is None else ():
             try:
@@ -340,29 +340,42 @@ class RRuntime:
         for item in snapshots:
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
                         media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
-        facts = dict(output=text[:self.output_chars], truncated=len(text) > self.output_chars, error=error, file_errors=issues,
+        partial_result = cell.metadata["status"] == "code_error" and visible_output
+        output = observed_text if partial_result else text
+        facts = dict(output=output[:self.output_chars], truncated=len(output) > self.output_chars, error=error, file_errors=issues,
                      files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         write_json(self.root / artifact, facts)
-        visible_output = bool(text.strip() or snapshots)
+        visible_output = visible_output or bool(snapshots)
         if cell.metadata["status"] == "completed" and not visible_output:
             cell.metadata["status"] = "no_visible_output"
         cell.metadata.update(artifact=str(artifact), files=snapshots, **output_index)
+        if partial_result:
+            cell.metadata["partial_result"] = True
         self.notebook.save()
         return dict(**cell.metadata, cell_id=cell.id, visible_output=visible_output,
-                    operation="execute_r", scope="recorded R output",
+                    operation="execute_r", scope="R output before the recorded error" if partial_result else "recorded R output",
                     sha256=digest(self.root / artifact), inputs=self.inputs, facts=facts)
 
     def _capture_outputs(self, cell):
         outputs = cell.outputs
         parts, images = [], []
+        before_error = True
+        observed_parts = 0
+        visible_output = False
         for out in outputs:
+            if out["output_type"] == "error":
+                before_error = False
             value = out.get("text") or out.get("data", {}).get("text/plain") or out.get("evalue")
             if out.get("output_type") == "error" and out.get("traceback"):
                 value = "\n".join([out.get("evalue", ""), *out["traceback"]])
             if value:
                 parts.append(str(value))
-            if "image/png" in out.get("data", {}):
+            if before_error:
+                observed_parts = len(parts)
+                if out.get("name") != "stderr" and value and str(value).strip():
+                    visible_output = True
+            if before_error and "image/png" in out.get("data", {}):
                 blob = base64.b64decode("".join(out.data["image/png"].split()), validate=True)
                 artifact_id = uuid4().hex
                 name = f"plot-{artifact_id}.png"
@@ -377,9 +390,10 @@ class RRuntime:
             stream.write(text)
         blocks = transcript.with_suffix(".outputs.json")
         write_json(self.root / blocks, outputs)
-        return text, images, dict(transcript=str(transcript), output_blocks=str(blocks),
-                                  transcript_sha256=digest(self.root / transcript),
-                                  output_blocks_sha256=digest(self.root / blocks))
+        output_index = dict(transcript=str(transcript), output_blocks=str(blocks),
+                            transcript_sha256=digest(self.root / transcript),
+                            output_blocks_sha256=digest(self.root / blocks))
+        return text, "\n".join(parts[:observed_parts]), visible_output or bool(images), images, output_index
 
     def observe(self, operation, purpose, *, execution_id=None, question_id=None):
         expression = self.operations[operation]
@@ -393,7 +407,7 @@ class RRuntime:
                              question_id=question_id)
         output = self.root / artifact
         facts = json.loads(output.read_text())
-        _, _, output_index = self._capture_outputs(cell)
+        _, _, _, _, output_index = self._capture_outputs(cell)
         cell.metadata.update(artifact=str(artifact), **output_index)
         self.notebook.save()
         return dict(**cell.metadata, cell_id=cell.id, operation=operation, scope="observed cell metadata only",

@@ -55,7 +55,13 @@ def verify(memory, root, key):
     data = record["content"]
     if execution_id := data.get("execution_id"):
         execution = memory.read_memory(execution_id)
-        if (execution["kind"] != "analysis" or execution["status"] != "completed"
+        partial = "partial_output" in record["tags"]
+        expected_status = "code_error" if partial else "completed"
+        if (execution["kind"] != "analysis" or execution["status"] != expected_status
+                or bool(data.get("partial_result")) != partial
+                or bool(execution["content"].get("partial_result")) != partial
+                or (partial and (data.get("status") != "code_error" or data["facts"].get("error") is None
+                                 or not data.get("visible_output")))
                 or execution_id not in record["refs"]
                 or execution["content"].get("evidence_id") != key
                 or any(execution["content"].get(field) != data[field] for field in (
@@ -109,6 +115,8 @@ def memory_summary(record, run_id, excerpt_limit):
             entry["truncated"] = len(detail) > excerpt_limit or bool(facts.get("truncated"))
             if "limitations" in facts:
                 entry["limitations"] = facts["limitations"]
+        if body.get("partial_result"):
+            entry.update(partial_result=True, execution_status="code_error", error=body["facts"]["error"])
         if body.get("files"):
             entry["artifacts"] = [{name: item[name] for name in ("artifact_id", "name", "media_type")}
                                   for item in body["files"]]
@@ -169,7 +177,7 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
         for batch in feedback:
             for call, body, error in batch:
                 calls.add(call["id"])
-                if error or not isinstance(body, dict):
+                if not isinstance(body, dict) or (error and not body.get("partial_result")):
                     continue
                 args = call["input"]
                 if call["name"] == "read_execution_output" and body.get("offset") == 0:
@@ -233,7 +241,7 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
         observations = {
             (body["execution_id"], body["facts"]["output"])
             for batch in feedback for call, body, error in batch
-            if not error and call["name"] == "execute_r" and body.get("evidence_id")
+            if call["name"] == "execute_r" and isinstance(body, dict) and body.get("evidence_id")
         }
         drop = next((i for i, batch in enumerate(feedback) if batch and all(
             not error and call["name"] == "read_execution_output" and body.get("offset") == 0
@@ -241,7 +249,7 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
         )), None)
         if drop is None:
             drop = next((i for i, batch in enumerate(feedback[:-1]) if not any(
-                not error and isinstance(body, dict) and body.get("evidence_id")
+                isinstance(body, dict) and body.get("evidence_id") and "facts" in body
                 and call["name"] != "read_artifact" for call, body, error in batch
             )), None)
         if drop is None:
@@ -315,6 +323,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             facts = record["facts"]
             brief = dict(operation=record["operation"], purpose=record["purpose"][:240],
                          limitations=facts.get("limitations", []))
+            if record.get("partial_result"):
+                brief.update(partial_result=True, execution_status="code_error", error=facts["error"])
             if configured:
                 detail = facts.get("output")
                 if detail is None:
@@ -665,6 +675,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                               truncated=len(chunk) > limit, execution_id=execution["id"],
                               status=execution["status"], output_source=field, cell_id=rec["cell_id"],
                               next_offset=offset + limit if len(chunk) > limit else None)
+                if rec.get("partial_result"):
+                    result.update(partial_result=True, evidence_id=rec["evidence_id"])
             elif name == "read_artifact":
                 parent = verify_reference(state, args["evidence_id"])
                 item = next((x for x in parent.get("files", [])
@@ -737,7 +749,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                   reason=f"R output exceeded the {runtime.limits.capture_mb} MiB capture limit. "
                                          "Read the captured portion or query a smaller page in R.")
                     is_error = True
-                elif record["facts"].get("error") is not None:
+                elif record["facts"].get("error") is not None and not record.get("partial_result"):
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
                                          "R returned an ordinary error")
                     result = dict(status="code_error", execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
@@ -748,13 +760,22 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result = dict(status="no_visible_output", execution_id=op, facts=record["facts"],
                                   note="No visible output. Variables may have changed; inspect a compact summary in this session.")
                 else:
-                    eid = memory.save_memory("evidence", record, [op, *question_refs], ["verified"])
-                    memory.update_memory(op, dict(status="completed", content=dict(request=args, evidence_id=eid, **record)),
+                    partial = record.get("partial_result", False)
+                    tags = ["verified", "partial_output"] if partial else ["verified"]
+                    eid = memory.save_memory("evidence", record, [op, *question_refs], tags)
+                    status = "code_error" if partial else "completed"
+                    memory.update_memory(op, dict(status=status, content=dict(request=args, evidence_id=eid, **record)),
                                          "Recorded output " + eid)
                     runtime.notebook.executions[op].metadata["evidence_id"] = eid
                     runtime.notebook.save()
                     update["evidence"] = [*state["evidence"], eid]
                     result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
+                    if partial:
+                        is_error = True
+                        result.update(status=status, partial_result=True, note=(
+                            "Cite this evidence only for output produced before the recorded error. "
+                            "The execution failed and may have left partial assignments."
+                        ))
                     image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
                                   and a["bytes"] <= image_bytes), None)
                     if image:
