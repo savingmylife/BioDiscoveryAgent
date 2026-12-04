@@ -283,7 +283,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     budget = manifest["budget"]
     history_size = settings["history_items"]
     note_count = settings["context_notes"]
-    tools = deepcopy([PLAN, SKILL, SKILL_RESOURCE, *(OBSERVE if runtime.mode == "trusted" else [EXECUTE]),
+    tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
+                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE]),
                       MEMORY, READ, OUTPUT, *([LITERATURE] if manifest.get("literature") else []), FINISH, REVIEW])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     schemas["read_artifact"]["properties"]["limit"]["maximum"] = settings["page_rows"]
@@ -361,8 +362,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", []), design=public_design, phase=state["stage"],
-                       remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
-                       guides=state["loaded"],
+                       remaining_calls=manifest["budget"] - state["calls"],
                        questions={key: {**item, "question": item["question"][:600], "reason": item["reason"][:240]}
                                   for key, item in questions.items() if item["status"] != "abandoned"},
                        research_notes=related_notes(open_questions),
@@ -370,15 +370,21 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                        evidence=public_facts(state, active, configured), proposal=state.get("proposal"), review=state.get("review"),
                        literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
+        if skills is not None:
+            context.update(skill_index=skills.index, guides=state["loaded"])
         if runtime.mode != "trusted":
+            skill_note = "Standalone Skill examples do not change these bindings. " if skills is not None else ""
             context["r_session"] = {
                 "obj": "The study's Seurat object is already loaded as the R variable obj. Analyze it directly.",
                 "design": "The R list design holds the user's complete declared experimental design, including any role-to-column mappings.",
                 "instructions": ("Use obj and design directly in this same live R session. Choose what to inspect. "
-                                 "Standalone Skill examples do not change these bindings. "
+                                 f"{skill_note}"
                                  "A question ID is optional. Keep complete expression matrices, metadata and intermediate objects in R. Inspect selected results as needed and page large outputs from local records."),
-                "skill_resources": "Skill files are held by the controller. Use read_skill_resource for referenced text.",
             }
+            if skills is not None:
+                context["r_session"]["skill_resources"] = (
+                    "Skill files are held by the controller. Use read_skill_resource for referenced text."
+                )
         guide = state.get("active_guide")
         if state["stage"] == "research" and guide and 0 < state["calls"] - guide["turn"] <= 3:
             context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}

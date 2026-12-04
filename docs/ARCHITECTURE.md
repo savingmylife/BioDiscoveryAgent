@@ -137,6 +137,8 @@ Kernel 不得取得 API 密钥等秘密。输入与运行产物分离；研究�
 
 采用 `skills/<name>/SKILL.md` 的名称、描述及按需资源结构。启动时仅索引元数据；正文、脚本和参考资料按模型请求读取。加载状态保留到科研需要的范围，正文有界，长资源可继续分页。未选择的 Skill 不执行，不自动加载所有 Skill。
 
+CLI 使用 `--no-skills` 时跳过 Skill 索引，并从模型上下文和工具列表中移除 Skill 入口。运行清单的 `skills_enabled` 记录该设置。
+
 现有 `dataset-profiling`、`metadata-query`、`expression-query` 已适配持久化 `obj` 和 `design`。继续将 Skill 定位为方法学知识、适用条件、统计原则、代码示例和可选资源，而非固定分析接口。独立 Rscript 可作为离线参考，不要求模型定位文件或重载数据。新合规 Skill 应能被索引而不改主循环；禁止为了覆盖每种分析创建相同职责的专用 Python 工具。
 
 ## 7. 科研状态、记忆与证据

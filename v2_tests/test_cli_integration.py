@@ -81,6 +81,35 @@ class CliIntegration(unittest.TestCase):
         self.assertEqual(status, 0)
         self.assertEqual(driver.turns[0][0]["goal"], "Inspect obj@meta.data")
 
+    def test_no_skills_skips_indexing_and_rejects_unoffered_skill_calls(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            data = root / "study.rds"
+            data.touch()
+            base = ["--research-goal", "Assess design", "--use-configured-model", "--literature"]
+            enabled = Actions([incomplete, accept])
+            disabled = Actions([action("load_skill", name="dataset-profiling"),
+                                action("read_skill_resource", name="dataset-profiling", path="SKILL.md", offset=0),
+                                incomplete, accept])
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=enabled):
+                self.assertEqual(main([str(data), str(root / "enabled"), *base]), 0)
+            with patch("biodiscovery.agent.ConfiguredModel", return_value=disabled), patch(
+                "biodiscovery.agent.Skills"
+            ) as skills:
+                self.assertEqual(main([str(data), str(root / "disabled"), *base, "--no-skills"]), 0)
+                skills.assert_not_called()
+
+            skill_tools = {"load_skill", "read_skill_resource"}
+            for context, tools, _ in disabled.turns:
+                baseline = enabled.turns[-1 if context["phase"] == "critic" else 0][1]
+                self.assertEqual(tools, [tool for tool in baseline if tool["name"] not in skill_tools])
+                self.assertFalse({"skill_index", "guides", "recent_guide"} & context.keys())
+                self.assertNotIn("skill_resources", context["r_session"])
+            for _, _, previous in disabled.turns[1:3]:
+                self.assertTrue(previous["result"]["is_error"])
+                self.assertIn("Tool was not offered", previous["result"]["content"])
+            self.assertFalse(json.loads((root / "disabled" / "workflow.json").read_text())["skills_enabled"])
+
     def test_reviewed_refusal_precedes_generated_cell(self):
         def request(ctx):
             return "execute_r", dict(question_id=next(iter(ctx["questions"])), purpose="Inspect", code="dim(obj)", files=[])
@@ -608,7 +637,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                                     constraints="Use aggregate values", design=design))
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
                 exit_code = main([str(self.data), str(self.run), "--research", str(config), "--kernel", self.kernel,
-                                  "--mode", "reviewed", "--use-configured-model"])
+                                  "--mode", "reviewed", "--use-configured-model", "--no-skills"])
         self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
         self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
         second_context = json.loads(requests[1]["messages"][0]["content"])
@@ -627,7 +656,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(first_context["background"], "Synthetic cells")
         self.assertEqual(first_context["constraints"], "Use aggregate values")
         self.assertEqual(first_context["questions"], {})
-        self.assertEqual(first_context["guides"], {})
+        for payload in requests:
+            self.assertNotIn("skill text", payload["system"])
+            self.assertFalse({"load_skill", "read_skill_resource"} & {tool["name"] for tool in payload["tools"]})
         self.assertEqual(first_context["runtime"]["mode"], "reviewed")
         self.assertIn("obj", first_context["r_session"])
         self.assertIn("design", first_context["r_session"])
