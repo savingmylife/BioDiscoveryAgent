@@ -25,6 +25,8 @@ class State(TypedDict, total=False):
     usage: list
     history: list
     last: dict | list
+    exchanges: list
+    omitted_exchanges: int
     actions: list
     request_retries: int
     request_feedback: str
@@ -253,9 +255,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def decide(state):
         context = build_context(state)
         offered = available(state)
-        previous = state.get("last")
+        configured = isinstance(model, ConfiguredModel)
+        last = state.get("last")
+        exchanges = [last] if last else []
+        if configured and "exchanges" in state:
+            exchanges = list(state["exchanges"])
+        omitted = state.get("omitted_exchanges", 0)
+        if omitted:
+            context["omitted_tool_exchanges"] = omitted
         output_tokens = state.get("output_tokens", model_settings["output_tokens"])
-        previous_text = previous
 
         def text_reply(reply):
             result = reply["result"]
@@ -263,26 +271,36 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 return {**reply, "result": {**result, "content": result["content"][:1]}}
             return reply
 
-        if previous:
-            previous_text = ([text_reply(reply) for reply in previous] if isinstance(previous, list)
-                             else text_reply(previous))
+        text_exchanges = [
+            [text_reply(reply) for reply in exchange] if isinstance(exchange, list) else text_reply(exchange)
+            for exchange in exchanges
+        ]
 
         def fits():
-            payload = json.dumps([context, offered, previous_text], ensure_ascii=False)
+            feedback = text_exchanges if configured else text_exchanges[0] if text_exchanges else None
+            payload = json.dumps([context, offered, feedback], ensure_ascii=False)
             if len(payload) > context_limit:
                 return False
             # Estimate input size without a provider-specific tokenizer. Reserve
             # space for fixed instructions, response tokens and attached images.
-            if isinstance(model, ConfiguredModel):
+            if configured:
                 non_ascii = sum(not ch.isascii() for ch in payload)
                 estimate = (len(payload) - non_ascii + 2) // 3 + non_ascii
-                messages = previous if isinstance(previous, list) else [previous] if previous else []
-                images = sum(isinstance(reply["result"]["content"], list) for reply in messages)
-                return estimate + 1024 + 2048 * images + output_tokens <= model_settings["context_tokens"]
+                images = sum(block["type"] == "image"
+                             for exchange in exchanges
+                             for reply in (exchange if isinstance(exchange, list) else [exchange])
+                             for block in (reply["result"]["content"] if isinstance(reply["result"]["content"], list) else []))
+                return (estimate + 1024 + 24 * len(exchanges) + 2048 * images + output_tokens
+                        <= model_settings["context_tokens"])
             return True
 
         while not fits():
-            if len(context["history"]) > 1:
+            if configured and exchanges:
+                exchanges.pop(0)
+                text_exchanges.pop(0)
+                omitted += 1
+                context["omitted_tool_exchanges"] = omitted
+            elif len(context["history"]) > 1:
                 context["history"] = context["history"][1:]
             elif "recent_guide" in context:
                 context.pop("recent_guide")
@@ -293,8 +311,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 discard = next((key for key in context["evidence"] if key not in cited), next(iter(context["evidence"])))
                 context["evidence"].pop(discard)
                 context["evidence_in_memory"] = True
-            elif previous_text:
-                previous_text = previous = None
+            elif exchanges:
+                exchanges.clear()
+                text_exchanges.clear()
                 context["previous_exchange_omitted"] = True
             elif context["evidence"]:
                 context["evidence"].clear()
@@ -313,9 +332,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             append_trace(root / "model_turns.jsonl", dict(turn=attempt, kind=kind, payload=payload))
 
         usage = None
+        previous = exchanges[-1] if exchanges else None
         try:
-            if isinstance(model, ConfiguredModel):
-                actions, usage = model.turn(context, offered, previous, audit=audit, output_tokens=output_tokens)
+            if configured:
+                actions, usage = model.turn(context, offered, previous, older_exchanges=exchanges[:-1],
+                                            audit=audit, output_tokens=output_tokens)
             else:
                 audit("driver_context", dict(context=context, tools=offered, previous=previous))
                 actions, usage = model.turn(context, offered, previous)
@@ -349,8 +370,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
                 feedback += " Request complete tool calls with shorter code or fewer actions if needed."
             return dict(update, request_retries=retries + 1, request_feedback=feedback, output_tokens=output_tokens)
-        return dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
-                    request_retries=0, request_feedback="", output_tokens=output_tokens)
+        update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
+                      request_retries=0, request_feedback="", output_tokens=output_tokens)
+        if configured:
+            update.update(exchanges=exchanges, omitted_exchanges=omitted)
+        return update
 
     def log_reply(call, result, is_error, png=None):
         content = json.dumps(result, ensure_ascii=False)
@@ -712,6 +736,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                           stop_phase="tool_execution", error_type=type(error).__name__)
         if replies:
             update["last"] = replies[0] if len(replies) == 1 else replies
+            if "exchanges" in state:
+                update["exchanges"] = [*state["exchanges"], update["last"]]
         if state["calls"] >= budget and "status" not in update:
             update.update(status="BUDGET_EXHAUSTED", reason="Model request budget exhausted; findings and open questions retained")
         return update

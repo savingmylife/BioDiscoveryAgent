@@ -236,6 +236,78 @@ class WorkflowTests(unittest.TestCase):
 
 
 class GatewayTest(unittest.TestCase):
+    def test_configured_request_timeout(self):
+        env = dict(ANTHROPIC_MODEL="fixture", ANTHROPIC_BASE_URL="http://fixture.invalid",
+                   ANTHROPIC_API_KEY="fixture")
+        with patch.dict("os.environ", env, clear=True), patch("biodiscovery.v2.model.load_dotenv"), patch(
+            "biodiscovery.v2.model.Anthropic"
+        ) as client:
+            ConfiguredModel()
+            self.assertEqual(client.call_args.kwargs["timeout"], 300)
+            with patch.dict("os.environ", {"BDA_MODEL_TIMEOUT_SECONDS": "42.5"}):
+                ConfiguredModel()
+            self.assertEqual(client.call_args.kwargs["timeout"], 42.5)
+            with patch.dict("os.environ", {"BDA_MODEL_TIMEOUT_SECONDS": "nan"}):
+                with self.assertRaisesRegex(ValueError, "BDA_MODEL_TIMEOUT_SECONDS"):
+                    ConfiguredModel()
+
+    def test_workflow_retains_multiple_exchanges_and_compacts_oldest_under_pressure(self):
+        def run(root, limit):
+            requests = []
+            root.mkdir()
+            dataset = root / "test.rds"
+            dataset.touch()
+
+            def serve(request):
+                requests.append(json.loads(request.content))
+                turn = len(requests)
+                if turn == 3:
+                    return httpx.Response(503, json={"error": {"type": "overloaded_error", "message": "offline"}})
+                calls = [dict(type="tool_use", id=f"call-{turn}", name="unknown", input={"padding": "x" * 6000})]
+                if turn == 1:
+                    calls = [
+                        dict(type="tool_use", id="question", name="set_question", input={
+                            "question": "Is replication adequate?", "status": "investigating",
+                            "reason": "Check the design.",
+                            "notes": [dict(kind="limitation", text="Replication is uncertain.")],
+                        }),
+                        *calls,
+                    ]
+                return httpx.Response(200, json=dict(id=f"msg-{turn}", type="message", role="assistant",
+                    model="fixture", stop_reason="tool_use", content=calls, usage=dict(input_tokens=12, output_tokens=7)))
+
+            gateway = object.__new__(ConfiguredModel)
+            gateway.name = "fixture"
+            with patch.dict("os.environ", {"BDA_CONTEXT_CHARS": str(limit), "BDA_MODEL_RETRIES": "2"}), Anthropic(
+                api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                http_client=httpx.Client(transport=httpx.MockTransport(serve)),
+            ) as gateway.client:
+                report = run_study(dataset, root / "run", "Check replication", {}, gateway, budget=5)
+            self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
+            return requests
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            full = run(root / "full", 196608)
+            messages = full[4]["messages"]
+            self.assertEqual([m["role"] for m in messages], ["user", "assistant", "user", "assistant",
+                                                           "user", "assistant", "user"])
+            ids = [["question", "call-1"], ["call-2"], ["call-4"]]
+            for expected, calls, results in zip(ids, messages[1::2], messages[2::2]):
+                self.assertEqual([b["id"] for b in calls["content"]], expected)
+                self.assertEqual([b["tool_use_id"] for b in results["content"]], expected)
+            self.assertEqual(full[2]["messages"][1:], full[3]["messages"][1:])
+
+            limit = len(json.dumps(full[4]["tools"])) + len(messages[0]["content"]) + 8000
+            bounded = run(root / "bounded", limit)
+        for request in bounded[2:]:
+            context = json.loads(request["messages"][0]["content"])
+            self.assertEqual(context["goal"], "Check replication")
+            self.assertIn("Replication is uncertain.", json.dumps(context["research_notes"]))
+        self.assertEqual(bounded[2]["messages"][1:], bounded[3]["messages"][1:])
+        self.assertEqual(bounded[4]["messages"][1:], messages[-2:])
+        self.assertEqual(json.loads(bounded[4]["messages"][0]["content"])["omitted_tool_exchanges"], 2)
+
     def test_invalid_sdk_responses_preserve_usage_without_dispatch(self):
         from biodiscovery.v2.model import ModelProtocolError
         for count, stop in ((0, "end_turn"), (1, "max_tokens")):
