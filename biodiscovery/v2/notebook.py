@@ -26,8 +26,11 @@ class ResearchNotebook:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def note(self, source, **metadata):
-        self.book.cells.append(nbformat.v4.new_markdown_cell(source, metadata=metadata))
+    def note(self, source, *, cell_id=None, **metadata):
+        cell = nbformat.v4.new_markdown_cell(source, metadata=metadata)
+        if cell_id is not None:
+            cell.id = cell_id
+        self.book.cells.append(cell)
         self.save()
 
     def start(self, manifest):

@@ -270,6 +270,31 @@ class RRuntime:
         _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
                              question_id=question_id, allow_code_error=True)
         error = cell.metadata.get("error")
+        text, images, output_index = self._capture_outputs(cell)
+        snapshots = list(images)
+        issues = []
+        for name in files if error is None else ():
+            try:
+                snapshots.append(archive_file(self.exchange, name, self.root, self.limits.file_mb << 20))
+            except (ValueError, OSError) as exc:
+                issues.append(f"{name}: {type(exc).__name__}")
+        for item in snapshots:
+            item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
+                        media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
+        facts = dict(output=text[:6000], truncated=len(text)>6000, error=error, file_errors=issues,
+                     files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
+        artifact = Path("artifacts") / (uuid4().hex + ".json")
+        write_json(self.root / artifact, facts)
+        visible_output = bool(text.strip() or snapshots)
+        if error is None and not visible_output:
+            cell.metadata["status"] = "no_visible_output"
+        cell.metadata.update(artifact=str(artifact), files=snapshots, **output_index)
+        self.notebook.save()
+        return dict(**cell.metadata, cell_id=cell.id, visible_output=visible_output,
+                    operation="execute_r", scope="recorded R output",
+                    sha256=digest(self.root / artifact), inputs=self.inputs, facts=facts)
+
+    def _capture_outputs(self, cell):
         outputs = cell.outputs
         parts, images = [], []
         for out in outputs:
@@ -280,38 +305,22 @@ class RRuntime:
                 parts.append(str(value))
             if "image/png" in out.get("data", {}):
                 blob = base64.b64decode("".join(out.data["image/png"].split()), validate=True)
-                name = f"plot-{uuid4().hex}.png"
+                artifact_id = uuid4().hex
+                name = f"plot-{artifact_id}.png"
                 path = self.root / "artifacts" / name
                 with path.open("xb") as dest:
                     dest.write(blob)
-                images.append(dict(name=name, path=str(path.relative_to(self.root)), sha256=digest(path), bytes=len(blob)))
-        snapshots = list(images)
-        issues = []
-        for name in files if error is None else ():
-            try:
-                snapshots.append(archive_file(self.exchange, name, self.root, self.limits.file_mb << 20))
-            except (ValueError, OSError) as exc:
-                issues.append(f"{name}: {type(exc).__name__}")
+                images.append(dict(artifact_id=artifact_id, name=name, path=str(path.relative_to(self.root)),
+                                   sha256=digest(path), bytes=len(blob)))
         text = "\n".join(parts)
         transcript = Path("artifacts") / (uuid4().hex + ".txt")
         with (self.root / transcript).open("x", encoding="utf-8") as stream:
             stream.write(text)
         blocks = transcript.with_suffix(".outputs.json")
         write_json(self.root / blocks, outputs)
-        for item in snapshots:
-            item.update(execution_id=cell.metadata["execution_id"],
-                        media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
-        facts = dict(output=text[:6000], truncated=len(text)>6000, error=error, file_errors=issues,
-                     files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
-        artifact = Path("artifacts") / (uuid4().hex + ".json")
-        write_json(self.root / artifact, facts)
-        cell.metadata.update(artifact=str(artifact), transcript=str(transcript), output_blocks=str(blocks),
-                             files=snapshots)
-        self.notebook.save()
-        return dict(**cell.metadata, cell_id=cell.id, visible_output=bool(outputs or snapshots),
-                    operation="execute_r", scope="recorded R output",
-                    sha256=digest(self.root / artifact), inputs=self.inputs, facts=facts,
-                    transcript_sha256=digest(self.root / transcript), output_blocks_sha256=digest(self.root / blocks))
+        return text, images, dict(transcript=str(transcript), output_blocks=str(blocks),
+                                  transcript_sha256=digest(self.root / transcript),
+                                  output_blocks_sha256=digest(self.root / blocks))
 
     def observe(self, operation, purpose, *, execution_id=None, question_id=None):
         expression = self.operations[operation]
@@ -325,7 +334,8 @@ class RRuntime:
                              question_id=question_id)
         output = self.root / artifact
         facts = json.loads(output.read_text())
-        cell.metadata["artifact"] = str(artifact)
+        _, _, output_index = self._capture_outputs(cell)
+        cell.metadata.update(artifact=str(artifact), **output_index)
         self.notebook.save()
         return dict(**cell.metadata, cell_id=cell.id, operation=operation, scope="observed cell metadata only",
                     inputs=self.inputs, sha256=digest(output), facts=facts)

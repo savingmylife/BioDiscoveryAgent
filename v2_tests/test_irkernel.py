@@ -74,6 +74,24 @@ class RIntegration(unittest.TestCase):
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["evidence"], {})
 
+    def test_artifact_changed_after_proposal_is_rejected_at_review(self):
+        def finish(ctx):
+            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+                interpretation="Observed group sizes.", limitations="Descriptive.", evidence=list(ctx["evidence"]))
+
+        def tamper(ctx):
+            self.assertEqual(ctx["phase"], "critic")
+            next((self.out / "artifacts").glob("*.outputs.json")).write_text('[{"changed": true}]')
+            return accept(ctx)
+
+        model = Actions([question, inspect, finish, tamper])
+        report = run_study(self.path, self.out, "Assess study design", DESIGN, model, kernel=self.kernel)
+        self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(report["reason"], "Evidence integrity check failed")
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertEqual(report["pending_proposal"]["limitations"], "Descriptive.")
+        self.assertIsNone(report["last_review"])
+
     def test_session_persistence_real_image_error_timeout_limits_and_clean_environment(self):
         self.out.mkdir()
         (self.out / "executions").mkdir()

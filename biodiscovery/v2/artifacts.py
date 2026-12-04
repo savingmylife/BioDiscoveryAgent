@@ -32,7 +32,8 @@ def archive_file(directory, name, root, max_bytes):
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return dict(name=name, path=str(path.relative_to(root)), sha256=h.hexdigest(), bytes=size)
+    return dict(artifact_id=path.name, name=name, path=str(path.relative_to(root)),
+                sha256=h.hexdigest(), bytes=size)
 
 
 def view_file(root, item, offset, limit, columns):
@@ -67,19 +68,21 @@ def view_file(root, item, offset, limit, columns):
                     more = True
                     break
                 rows.append(record)
-        return dict(name=item["name"], columns=selected, offset=offset, rows=rows, more=more), None
+        return dict(name=item["name"], columns=selected, offset=offset, rows=rows, more=more,
+                    offset_unit="rows", next_offset=offset + len(rows) if more else None), None
     if ext in (".txt", ".json", ".md", ".log"):
         with path.open(encoding="utf-8") as f:
-            # Offset and limit address lines; the character budget also bounds a single long line.
-            for _ in range(offset):
-                if not f.readline(8001):
-                    break
+            # Offsets count characters so a page can end in the middle of a long line.
+            f.read(offset)
             chunks = []
             for _ in range(limit):
                 line = f.readline(8000 - sum(map(len, chunks)))
                 if not line:
                     break
                 chunks.append(line)
-            return dict(name=item["name"], offset=offset, text="".join(chunks), more=bool(f.read(1))), None
+            content = "".join(chunks)
+            more = bool(f.read(1))
+            return dict(name=item["name"], offset=offset, text=content, more=more,
+                        offset_unit="characters", next_offset=offset + len(content) if more else None), None
     return dict(name=item["name"], bytes=item["bytes"], sha256=item["sha256"],
                 note="Binary artifact archived. Use R to extract a smaller representation."), None

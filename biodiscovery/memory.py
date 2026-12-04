@@ -5,7 +5,7 @@ from uuid import uuid4
 
 
 class Memory:
-    kinds = {"dataset", "analysis", "evidence", "hypothesis", "literature", "critique"}
+    kinds = {"dataset", "analysis", "evidence", "hypothesis", "literature", "critique", "research_note"}
 
     def __init__(self, path, dataset_id, run_id):
         self.db = sqlite3.connect(path)
@@ -49,14 +49,25 @@ class Memory:
                             (key, old["version"] + 1, old["kind"], json.dumps(body, allow_nan=False), reason))
         return self.read_memory(key)
 
-    def search_memory(self, query="", kind=None, limit=20):
-        if not 1 <= limit <= 100:
-            raise ValueError("limit outside 1..100")
-        rows = self.db.execute("""SELECT id FROM records r WHERE version=(
-            SELECT MAX(version) FROM records WHERE id=r.id) AND (? IS NULL OR kind=?)
-            AND instr(lower(id || body),lower(?))>0 ORDER BY rowid DESC LIMIT ?""",
-                               (kind, kind, query, limit))
-        return [self.read_memory(row[0]) for row in rows]
+    def search_memory(self, query="", kind=None, limit=20, *, key=None, version=None,
+                      question_id=None, tag=None, status=None, offset=0):
+        """Latest records by default. An ID selects its revision history."""
+        if not 1 <= limit <= 100 or offset < 0 or (version is not None and key is None):
+            raise ValueError("Invalid memory page or version")
+        rows = self.db.execute("""SELECT id, version FROM records r
+            WHERE (:key IS NULL OR id=:key)
+            AND (:version IS NULL OR version=:version)
+            AND (:key IS NOT NULL OR version=(SELECT MAX(version) FROM records WHERE id=r.id))
+            AND (:kind IS NULL OR kind=:kind)
+            AND (:status IS NULL OR json_extract(body, '$.status')=:status)
+            AND (:tag IS NULL OR :tag IN (SELECT value FROM json_each(body, '$.tags')))
+            AND (:question IS NULL OR (kind='hypothesis' AND id=:question)
+                 OR :question IN (SELECT value FROM json_each(body, '$.refs')))
+            AND instr(lower(id || body || coalesce(reason, '')),lower(:query))>0
+            ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
+            dict(key=key, version=version, kind=kind, status=status, tag=tag, question=question_id,
+                 query=query, limit=limit, offset=offset))
+        return [self.read_memory(row["id"], row["version"]) for row in rows]
 
     def list_memory(self, kind=None, limit=20):
         return self.search_memory(kind=kind, limit=limit)

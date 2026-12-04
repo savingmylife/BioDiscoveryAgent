@@ -11,9 +11,13 @@ from typing import TypedDict
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
-from .model import EXECUTE, FINISH, LITERATURE, OBSERVE, PLAN, READ, REVIEW, SKILL, SKILL_RESOURCE, OUTPUT, ConfiguredModel, ModelProtocolError, append_trace
+from .model import (
+    EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, REVIEW,
+    SKILL, SKILL_RESOURCE, ConfiguredModel, ModelProtocolError, append_trace,
+)
 from ..literature import search_literature
 from .artifacts import view_file
+from .release import ReleaseBlocked, ReleaseCheck
 from .runtime import ApprovalRequired, digest, execution_status, write_json
 
 
@@ -25,12 +29,14 @@ class State(TypedDict, total=False):
     last: dict
     call: dict
     proposal: dict
+    proposal_id: str
     review: dict
     status: str
     reason: str
     questions: list
     evidence: list
     loaded: dict
+    active_guide: dict
 
 
 class IntegrityError(Exception):
@@ -39,9 +45,18 @@ class IntegrityError(Exception):
 
 def verify(memory, root, key):
     record = memory.read_memory(key)
-    if record["kind"] != "evidence" or record["tags"] != ["verified"]:
+    if record["kind"] != "evidence" or "verified" not in record["tags"]:
         raise ValueError("Expected a verified evidence ID")
     data = record["content"]
+    if execution_id := data.get("execution_id"):
+        execution = memory.read_memory(execution_id)
+        if (execution["kind"] != "analysis" or execution["status"] != "completed"
+                or execution_id not in record["refs"]
+                or execution["content"].get("evidence_id") != key
+                or any(execution["content"].get(field) != data[field] for field in (
+                    "cell_id", "script", "artifact", "sha256",
+                ))):
+            raise IntegrityError("Evidence does not match its recorded execution")
     path = root / data["artifact"]
     sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
     sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
@@ -52,6 +67,63 @@ def verify(memory, root, key):
             or json.loads(path.read_text()) != data["facts"]):
         raise IntegrityError("Registered computation or evidence has changed")
     return data
+
+
+def record_cell_id(key, version=1):
+    return f"{key}-v{version}"
+
+
+def memory_summary(record, run_id, excerpt_limit):
+    key, version = record["id"], record["version"]
+    kind, body = record["kind"], record["content"]
+    source = dict(run_id=run_id, notebook="research.ipynb")
+    entry = dict(record_id=key, version=version, kind=kind, status=record["status"],
+                 created=record["created"], refs=record["refs"], source=source)
+    if record["reason"]:
+        entry["revision_reason"] = record["reason"][:240]
+    if kind in {"analysis", "evidence"}:
+        source.update({name: body[name] for name in (
+            "execution_id", "cell_id", "script", "artifact", "transcript", "previous_execution_id",
+        ) if name in body})
+        if kind == "analysis":
+            source["execution_id"] = key
+        if body.get("evidence_id"):
+            source["evidence_id"] = body["evidence_id"]
+        if kind == "evidence":
+            entry["scope"] = body["scope"]
+            source["evidence_id"] = key
+            if "literature" in record["tags"]:
+                entry["kind"] = "literature"
+                source["cell_id"] = record_cell_id(key)
+        entry["operation"] = body["operation"]
+        entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
+        if "facts" in body:
+            facts = body["facts"]
+            detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
+            entry["excerpt"] = detail[:excerpt_limit]
+            entry["truncated"] = len(detail) > excerpt_limit or bool(facts.get("truncated"))
+            if "limitations" in facts:
+                entry["limitations"] = facts["limitations"]
+        if body.get("files"):
+            entry["artifacts"] = [{name: item[name] for name in ("artifact_id", "name", "media_type")}
+                                  for item in body["files"]]
+    else:
+        source["cell_id"] = record_cell_id(key, version)
+        if kind == "hypothesis":
+            entry.update(kind="question", question_status=body["status"], text=body["question"][:600],
+                         rationale=body["reason"][:240], truncated=len(body["question"]) > 600)
+        elif kind == "research_note":
+            entry.update(kind=body["kind"], text=body["text"], attribution="model",
+                         evidence_ids=body["evidence_ids"], support=body["support"])
+        elif kind == "critique":
+            entry.update(attribution="model", **{name: body[name][:600] for name in (
+                "interpretation", "limitations", "decision", "reason",
+            ) if name in body})
+            if "proposal" in record["tags"]:
+                entry.update(proposed_status=body["status"], outcome=body["outcome"])
+    if body.get("question_id"):
+        entry["question_id"] = body["question_id"]
+    return entry
 
 
 def context_limits():
@@ -78,6 +150,29 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     context_limit = settings["context_chars"]
     page_size = settings["output_chars"]
     skill_size = settings["skill_chars"]
+    release = ReleaseCheck(design)
+    run_id = manifest["run_id"]
+
+    def verify_reference(state, key):
+        if key not in state["evidence"]:
+            raise ValueError("Evidence must belong to this run")
+        return verify(memory, root, key)
+
+    def related_notes(active_questions):
+        candidates = []
+        for kind in NOTE_TYPES:
+            matches = memory.search_memory(kind="research_note", tag=kind, status="active", limit=12)
+            candidates.extend(matches)
+        candidates = [item for item in candidates
+                      if item["content"].get("question_id") is None
+                      or item["content"]["question_id"] in active_questions
+                      or item["content"]["kind"] in {"counterevidence", "limitation"}]
+        candidates.sort(key=lambda item: (
+            item["content"]["kind"] in {"counterevidence", "limitation"},
+            item["content"].get("question_id") in active_questions,
+            item["created"],
+        ), reverse=True)
+        return [memory_summary(item, run_id, page_size) for item in candidates[:8]]
 
     def public_facts(state, active_questions):
         result = {}
@@ -100,6 +195,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 brief["question_id"] = record["question_id"]
             if record.get("execution_id"):
                 brief["execution_id"] = record["execution_id"]
+            if record.get("cell_id"):
+                brief["cell_id"] = record["cell_id"]
             if record.get("files"):
                 brief["files"] = [f["name"] for f in record["files"]]
             result[key] = brief
@@ -107,21 +204,26 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
 
     def available(state):
         if state["stage"] == "critic":
-            return [REVIEW]
+            return [REVIEW] if state["calls"] >= manifest["budget"] - 1 else [MEMORY, READ, OUTPUT, REVIEW]
         if state["calls"] >= manifest["budget"] - 2:
             return [FINISH]
         skill_tools = [SKILL, SKILL_RESOURCE] if state["loaded"] else [SKILL]
-        compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE, READ, OUTPUT]
-        return [PLAN, *skill_tools, *compute, *([LITERATURE] if manifest.get("literature") else []), FINISH]
+        compute = OBSERVE if runtime.mode == "trusted" else [EXECUTE]
+        return [PLAN, *skill_tools, *compute, MEMORY, READ, OUTPUT,
+                *([LITERATURE] if manifest.get("literature") else []), FINISH]
 
     def build_context(state):
         questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
         active = {key for key, item in questions.items() if item["status"] == "investigating"}
+        open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", [])[-10:], design=public_design, phase=state["stage"],
                        remaining_calls=manifest["budget"] - state["calls"], skill_index=skills.index,
                        guides=state["loaded"],
-                       questions={key: item for key, item in questions.items() if item["status"] != "abandoned"},
+                       questions={key: {**item, "question": item["question"][:600], "reason": item["reason"][:240]}
+                                  for key, item in questions.items() if item["status"] != "abandoned"},
+                       research_notes=related_notes(open_questions),
+                       memory_access="Use read_memory when offered for earlier records, exact IDs and revisions.",
                        evidence=public_facts(state, active), proposal=state.get("proposal"), review=state.get("review"),
                        literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
@@ -138,6 +240,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                  "rows or columns labelled with individual donor IDs or cell barcodes."),
                 "skill_resources": "Skill files are held by the controller. Use read_skill_resource for referenced text.",
             }
+        guide = state.get("active_guide")
+        if state["stage"] == "research" and guide and 0 < state["calls"] - guide["turn"] <= 3:
+            context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}
         recent = state.get("history", [])[-2:]
         if len(recent) == 2 and all(item.get("no_progress") or item["error"] for item in recent):
             context["feedback"] = ("Two consecutive actions returned errors or no new observable result. "
@@ -161,12 +266,26 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         while overhead + len(json.dumps(context, ensure_ascii=False)) > context_limit:
             if context["history"]:
                 context["history"] = context["history"][1:]
+            elif "recent_guide" in context:
+                context.pop("recent_guide")
+            elif context["research_notes"]:
+                context["research_notes"].pop()
             else:
                 brief = next((item for item in excerpts if len(item.get("excerpt", "")) > 96), None)
                 if brief is None:
                     return dict(status="HUMAN_REQUIRED", reason="Required model context exceeds BDA_CONTEXT_CHARS")
                 brief.update(excerpt=brief["excerpt"][:96], truncated=True)
+        try:
+            release.check((context, previous_text))
+        except ReleaseBlocked as error:
+            return dict(status="HUMAN_REQUIRED", reason=str(error))
+
         def audit(kind, payload):
+            if kind == "response" or kind == "driver_action":
+                try:
+                    release.check(payload)
+                except ReleaseBlocked:
+                    payload = {"omitted": "outbound content check"}
             append_trace(root / "model_turns.jsonl", dict(turn=state["calls"] + 1, kind=kind, payload=payload))
         try:
             if isinstance(model, ConfiguredModel):
@@ -189,6 +308,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return dict(call=call, calls=state["calls"] + 1, usage=[*state["usage"], usage])
 
     def log_reply(call, result, is_error, png=None):
+        release.check(result)
         content = json.dumps(result, ensure_ascii=False)
         if png:
             content = [dict(type="text", text=content),
@@ -198,50 +318,135 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         append_trace(root / "tool_calls.jsonl", reply)
         return reply
 
+    def prepare_notes(state, notes):
+        revisions = set()
+        prepared = []
+        for note in notes:
+            question_id = note.get("question_id")
+            if question_id is not None and question_id not in state["questions"]:
+                raise ValueError("Unknown note question ID in this run")
+            evidence_ids = note.get("evidence_ids", [])
+            for key in evidence_ids:
+                verify_reference(state, key)
+            key, reason = note.get("note_id"), note.get("reason")
+            status = note.get("status", "active")
+            if not note["text"].strip():
+                raise ValueError("A research note requires nonblank text")
+            if key:
+                old = memory.read_memory(key)
+                if (old["kind"] != "research_note" or old["content"]["kind"] != note["kind"]
+                        or not reason or not reason.strip() or key in revisions):
+                    raise ValueError("A note revision requires its original kind, a reason and a unique note ID")
+                revisions.add(key)
+            elif status != "active" or reason is not None:
+                raise ValueError("A new note starts active. Give a revision reason with an existing note ID.")
+            body = dict(kind=note["kind"], text=note["text"], question_id=question_id,
+                        evidence_ids=evidence_ids, support="cited_evidence" if evidence_ids else "uncited")
+            refs = ([question_id] if question_id else []) + evidence_ids
+            prepared.append((key, body, refs, status, reason))
+        return prepared
+
+    def save_notes(notes):
+        saved = []
+        for key, body, refs, status, reason in notes:
+            if key:
+                record = memory.update_memory(key, dict(content=body, refs=refs, status=status), reason)
+                version = record["version"]
+            else:
+                key = memory.save_memory("research_note", body, refs, [body["kind"]])
+                version = 1
+            cell_id = record_cell_id(key, version)
+            lines = [f"**Model research note · {body['kind']}**", body["text"],
+                     f"Record {key} · version {version} · {status}"]
+            if reason:
+                lines.append(f"Revision reason  {reason}")
+            if body["question_id"]:
+                lines.append(f"Question  {body['question_id']}")
+            lines.append("Evidence  " + (", ".join(body["evidence_ids"]) or "none cited"))
+            runtime.notebook.note("\n\n".join(lines), cell_id=cell_id, kind="model_research_note",
+                                  record_id=key, version=version, status=status, note_type=body["kind"],
+                                  question_id=body["question_id"], evidence_ids=body["evidence_ids"],
+                                  support=body["support"])
+            saved.append(dict(record_id=key, version=version, cell_id=cell_id))
+        return saved
+
+    def read_memory(state, args):
+        category = args.get("kind")
+        kind, tag = {
+            "question": ("hypothesis", "question"), "literature": ("evidence", "literature"),
+            **{kind: ("research_note", kind) for kind in NOTE_TYPES},
+        }.get(category, (category, None))
+        question_id = args.get("question_id")
+        if question_id is not None and question_id not in state["questions"]:
+            raise ValueError("Unknown research question in this run")
+        key = args.get("record_id")
+        if key:
+            memory.read_memory(key, args.get("version"))
+        offset, limit = args.get("offset", 0), args.get("limit", 4)
+        rows = memory.search_memory(args.get("query", ""), kind, limit + 1, key=key,
+                                    version=args.get("version"), question_id=question_id, tag=tag, offset=offset)
+        for record in rows[:limit]:
+            if record["kind"] == "evidence":
+                verify_reference(state, record["id"])
+        return dict(records=[memory_summary(record, run_id, min(page_size, 600)) for record in rows[:limit]],
+                    offset=offset, offset_unit="records", limit=limit,
+                    next_offset=offset + limit if len(rows) > limit else None)
+
+    def guide_excerpt(name, page, turn):
+        text = page["text"][:1600]
+        offset = page["offset"]
+        next_offset = offset + len(text) if len(text) < len(page["text"]) else page["next_offset"]
+        return dict(name=name, path="SKILL.md", offset=offset, text=text, next_offset=next_offset, turn=turn)
+
     def apply(state):
         call = state["call"]
-        name, args = call["name"], call["input"]
+        name, raw_args = call["name"], call["input"]
+        args = {key: val for key, val in raw_args.items() if key != "notes"}
         # Reconstruct the offered tools at the time of the request.
         schemas = {t["name"]: t["input_schema"] for t in available(dict(state, calls=state["calls"] - 1))}
         update = {}
         is_error = False
         png = None
         no_progress = False
-        signature = hashlib.sha256(json.dumps([name, args],
+        signature = hashlib.sha256(json.dumps([name, raw_args],
                                               sort_keys=True).encode()).hexdigest()
         previous = (state.get("history") or [{}])[-1]
         try:
+            release.check(call)
             if name not in schemas:
                 raise ValueError("Tool unavailable in this phase or budget")
-            validate(args, schemas[name])
+            validate(raw_args, schemas[name])
             same_request = previous.get("signature") == signature
             if same_request and not previous.get("error") and name in {
-                    "load_skill", "read_skill_resource", "read_artifact", "read_execution_output"}:
+                    "load_skill", "read_skill_resource", "read_artifact", "read_execution_output", "read_memory"}:
                 no_progress = True
                 raise ValueError("This page was just returned. Use its contents or request a different page.")
             if same_request and previous.get("error"):
                 no_progress = True
                 raise ValueError("The same request just failed. Inspect the prior error and revise the request.")
+            notes = prepare_notes(state, raw_args.get("notes", []))
             if name == "set_question":
                 key = args.get("question_id")
                 body = {k: v for k, v in args.items() if k != "question_id"}
                 if key:
                     if key not in state["questions"]:
                         raise ValueError("Unknown question ID. Use an empty string to create a question; reuse a returned ID to revise it.")
-                    memory.update_memory(key, dict(content=body), args["reason"])
+                    version = memory.update_memory(key, dict(content=body), args["reason"])["version"]
                 else:
                     key = memory.save_memory("hypothesis", body, [], ["question"])
+                    version = 1
                     update["questions"] = [*state["questions"], key]
                 runtime.notebook.note(
                     f"**Model research question**  {body['question']}\n\n{body['status']} · {body['reason']}",
-                    kind="model_question", question_id=key,
+                    cell_id=record_cell_id(key, version), kind="model_question", question_id=key, version=version,
                 )
-                result = dict(question_id=key)
+                result = dict(question_id=key, version=version)
             elif name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
                 result = dict(body=body, resources=skills.resources(args["name"]), next_offset=page["next_offset"])
                 update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md"}}
+                update["active_guide"] = guide_excerpt(args["name"], page, state["calls"])
             elif name == "read_skill_resource":
                 if args["name"] not in state["loaded"]:
                     raise ValueError("Load the skill before reading its resources")
@@ -249,54 +454,70 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result = skills.resource(args["name"], args["path"], args["offset"], limit=min(page_size, skill_size))
                 except OSError as exc:
                     raise ValueError("Skill resource unavailable") from exc
+                if args["path"] == "SKILL.md":
+                    update["active_guide"] = guide_excerpt(args["name"], result, state["calls"])
+            elif name == "read_memory":
+                result = read_memory(state, args)
             elif name == "read_execution_output":
                 execution = memory.read_memory(args["execution_id"])
                 if execution["kind"] != "analysis" or "transcript" not in execution["content"]:
                     raise ValueError("Expected a recorded R execution in this run")
                 rec = execution["content"]
-                field = "output_blocks" if args.get("format") == "notebook_json" else "transcript"
+                if args.get("format") == "notebook_json":
+                    if isinstance(model, ConfiguredModel):
+                        raise ValueError("Raw notebook MIME is local. Use text or a registered artifact.")
+                    field, hash_field = "output_blocks", "output_blocks_sha256"
+                elif rec["operation"] in runtime.operations:
+                    field, hash_field = "artifact", "sha256"
+                else:
+                    field, hash_field = "transcript", "transcript_sha256"
                 path = root / rec[field]
-                if digest(path) != rec[field + "_sha256"]:
+                if not path.is_file() or digest(path) != rec[hash_field]:
                     raise IntegrityError("Execution output has changed")
-                with path.open(encoding="utf-8") as stream:
-                    stream.read(args["offset"])
-                    chunk = stream.read(page_size + 1)
+                with path.open(encoding="utf-8", newline="") as stream:
+                    output = stream.read()
+                release.check(output, raw=True)
+                chunk = output[args["offset"]:args["offset"] + page_size + 1]
                 result = dict(text=chunk[:page_size], offset=args["offset"], offset_unit="characters",
                               truncated=len(chunk) > page_size, execution_id=execution["id"],
-                              next_offset=args["offset"]+page_size if len(chunk)>page_size else None)
-            elif name in ("search_literature", "read_artifact"):
-                if name == "search_literature":
-                    try:
-                        hits = search_literature(**args)
-                    except (URLError, TimeoutError, OSError) as exc:
-                        raise ValueError(f"Europe PMC lookup failed ({type(exc).__name__})") from exc
-                    result = {**hits, "records": [{**p, "abstract": (p["abstract"] or "")[:1000]}
-                                                  for p in hits["records"]]}
-                    source = Path(__file__).resolve().parents[1] / "literature.py"
-                    inputs = {}
-                    refs = []
-                else:
-                    if args["evidence_id"] not in state["evidence"]:
-                        raise ValueError("Unknown evidence ID")
-                    parent = verify(memory, root, args["evidence_id"])
-                    item = next((x for x in parent.get("files", []) if x["name"] == args["name"]), None)
-                    if not item:
-                        raise ValueError("Unknown registered file")
-                    result, png = view_file(root, item, args["offset"], args["limit"], args["columns"])
-                    source = Path(__file__).with_name("artifacts.py")
-                    inputs = {item["path"]: item["sha256"]}
-                    refs = [args["evidence_id"]]
-                location = "artifacts/" + uuid4().hex + ".json"
-                script = "executions/" + uuid4().hex + ".py"
+                              status=execution["status"], output_source=field, cell_id=rec["cell_id"],
+                              next_offset=args["offset"] + page_size if len(chunk) > page_size else None)
+            elif name == "read_artifact":
+                parent = verify_reference(state, args["evidence_id"])
+                item = next((x for x in parent.get("files", [])
+                             if args["name"] in (x["name"], x["artifact_id"])), None)
+                if not item:
+                    raise ValueError("Unknown registered file")
+                path = root / item["path"]
+                if Path(item["name"]).suffix.lower() in {".csv", ".tsv", ".txt", ".json", ".md", ".log"}:
+                    if item["bytes"] > 2 << 20:
+                        raise ValueError("Text artifact exceeds the outbound inspection limit. Summarize it in R.")
+                    release.check(path.read_text(encoding="utf-8-sig"), raw=True)
+                page, png = view_file(root, item, args["offset"], args["limit"], args["columns"])
+                result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
+                              artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
+            elif name == "search_literature":
+                try:
+                    hits = search_literature(**args)
+                except (URLError, TimeoutError, OSError) as exc:
+                    raise ValueError(f"Europe PMC lookup failed ({type(exc).__name__})") from exc
+                result = {**hits, "records": [{**p, "abstract": (p["abstract"] or "")[:1000]}
+                                              for p in hits["records"]]}
+                location = f"artifacts/{uuid4().hex}.json"
+                script = f"executions/{uuid4().hex}.py"
+                source = Path(__file__).resolve().parents[1] / "literature.py"
                 (root / script).write_bytes(source.read_bytes())
-                write_json(root / location, result)
-                record = dict(operation=name, scope="retrieved bibliography" if name=="search_literature" else "artifact selection",
-                              purpose=args.get("query", args.get("name")), params=args, artifact=location,
+                write_json(root / location, hits)
+                record = dict(operation=name, scope="retrieved bibliography",
+                              purpose=args["query"], params=args, artifact=location,
                               sha256=digest(root / location), script=script, script_sha256=digest(root / script),
-                              inputs=inputs, facts=result)
-                eid = memory.save_memory("evidence", record, refs, ["verified"])
-                update["evidence"] = [*state["evidence"], eid]
-                result = dict(evidence_id=eid, facts=result)
+                              inputs={}, facts=hits)
+                if hits["records"]:
+                    eid = memory.save_memory("evidence", record, [], ["verified", "literature"])
+                    update["evidence"] = [*state["evidence"], eid]
+                    result = dict(evidence_id=eid, facts=result)
+                    runtime.notebook.note(f"**Europe PMC retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
+                                          cell_id=record_cell_id(eid), kind="literature", evidence_id=eid)
             elif name in runtime.operations or name == "execute_r":
                 key = args.get("question_id")
                 if key and (key not in state["questions"] or memory.read_memory(key)["content"]["status"] != "investigating"):
@@ -310,7 +531,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if recursive_listing and re.search(r"""['"]/(?:home|root|tmp|usr|opt|mnt|srv)?/?['"]""", code):
                         raise ValueError("Recursive system-directory discovery is unnecessary. Use obj and design "
                                          "in the current kernel to inspect the data.")
-                op = memory.save_memory("analysis", dict(operation=name, request=args),
+                op = memory.save_memory("analysis", dict(operation=name, request=args, question_id=key),
                                         question_refs, ["execution_started"])
                 try:
                     if name == "execute_r":
@@ -327,7 +548,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 except (Exception, KeyboardInterrupt) as error:
                     fault = execution_status(error)
                     cell = runtime.notebook.executions.get(op)
-                    content = dict(operation=name, request=args, execution_id=op)
+                    content = dict(operation=name, request=args, execution_id=op, question_id=key)
                     if cell is not None:
                         content.update(**cell.metadata, cell_id=cell.id)
                     memory.update_memory(op, dict(status=fault, content=content), type(error).__name__)
@@ -341,13 +562,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result = dict(status="code_error", execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
                     is_error = True
                 elif name == "execute_r" and not record["visible_output"]:
-                    memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)),
+                    memory.update_memory(op, dict(status="no_visible_output", content=dict(request=args, **record)),
                                          "No visible output")
                     result = dict(status="no_visible_output", execution_id=op, facts=record["facts"],
                                   note="No visible output. Variables may have changed; inspect a compact summary in this session.")
                 else:
                     eid = memory.save_memory("evidence", record, [op, *question_refs], ["verified"])
-                    memory.update_memory(op, dict(status="completed", content=dict(request=args, **record)), "Recorded output " + eid)
+                    memory.update_memory(op, dict(status="completed", content=dict(request=args, evidence_id=eid, **record)),
+                                         "Recorded output " + eid)
                     runtime.notebook.executions[op].metadata["evidence_id"] = eid
                     runtime.notebook.save()
                     update["evidence"] = [*state["evidence"], eid]
@@ -357,6 +579,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if image:
                         _, png = view_file(root, image, 0, 1, [])
                 if name == "execute_r":
+                    release.check((root / record["transcript"]).read_text(encoding="utf-8"), raw=True)
                     facts = result.get("facts", result)
                     output = facts["output"]
                     truncated = facts["truncated"] or len(output) > page_size
@@ -367,31 +590,41 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result.setdefault("status", "completed")
             elif name == "propose_finish":
                 refs = args["evidence"]
-                if set(refs) - set(state["evidence"]):
-                    raise ValueError("Evidence must belong to this run")
                 for key in refs:
-                    verify(memory, root, key)
+                    verify_reference(state, key)
                 if args["status"] == "COMPLETED" and (not refs or args["outcome"] == "UNRESOLVED"):
                     raise ValueError("Completion requires a reviewed, evidence-backed result")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
+                pid = memory.save_memory("critique", args, refs, ["proposal"])
                 runtime.notebook.note(
                     f"**Model interpretation submitted for review**\n\n{args['interpretation']}\n\n"
                     f"**Limitations**  {args['limitations']}\n\nEvidence  {', '.join(refs) if refs else 'none cited'}",
-                    kind="model_proposal", evidence=refs,
+                    cell_id=record_cell_id(pid), kind="model_proposal", proposal_id=pid, evidence=refs,
                 )
-                update.update(proposal=args, stage="critic")
-                result = "Submitted for final scientific review"
+                update.update(proposal=args, proposal_id=pid, stage="critic")
+                result = dict(proposal_id=pid, status="submitted_for_review")
             else:
-                memory.save_memory("critique", args, state["proposal"]["evidence"], ["scientific_review"])
+                refs = state["proposal"]["evidence"]
+                if args["decision"] == "accept":
+                    for key in refs:
+                        verify_reference(state, key)
+                rid = memory.save_memory("critique", args, [state["proposal_id"], *refs], ["scientific_review"])
                 runtime.notebook.note(f"**Model review · {args['decision']}**\n\n{args['reason']}",
-                                      kind="model_review", evidence=state["proposal"]["evidence"])
-                update["review"] = args
+                                      cell_id=record_cell_id(rid), kind="model_review", review_id=rid,
+                                      proposal_id=state["proposal_id"], evidence=refs)
+                update["review"] = dict(args, review_id=rid, proposal_id=state["proposal_id"])
                 if args["decision"] == "accept":
                     update.update(status=state["proposal"]["status"], reason=args["reason"])
                 else:
-                    update.update(stage="research", proposal={})
-                result = args
+                    update.update(stage="research", proposal={}, proposal_id="")
+                result = update["review"]
+            if notes:
+                saved = save_notes(notes)
+                result = dict(result, research_notes=saved)
+        except ReleaseBlocked as error:
+            # Keep the underlying execution and output local, without echoing the matched content.
+            return dict(update, status="HUMAN_REQUIRED", reason=str(error))
         except (ValueError, KeyError, ValidationError) as error:
             is_error = True
             result = str(error).split("\n")[0][:300]
@@ -399,9 +632,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             update.update(status="PARTIAL", reason="Repeated identical failing tool request")
         if state["calls"] >= manifest["budget"] and "status" not in update:
             update.update(status="BUDGET_EXHAUSTED", reason="No approved final proposal within the call budget")
-        update["last"] = log_reply(call, result, is_error, png)
+        try:
+            update["last"] = log_reply(call, result, is_error, png)
+        except ReleaseBlocked as error:
+            return dict(update, status="HUMAN_REQUIRED", reason=str(error))
         entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", ""))))[:240],
-                     evidence=update.get("evidence", [None])[-1], error=is_error, signature=signature, no_progress=no_progress)
+                     evidence=result.get("evidence_id") if isinstance(result, dict) else None,
+                     error=is_error, signature=signature, no_progress=no_progress)
         if isinstance(result, dict):
             for field in ("execution_id", "status"):
                 if field in result:

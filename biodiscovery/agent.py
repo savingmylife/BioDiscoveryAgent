@@ -17,7 +17,7 @@ from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
 from .v2.runtime import ApprovalRequired, RRuntime, digest, execution_status, write_json
 from .v2.skills import Skills
-from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
+from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, skills=None,
@@ -39,7 +39,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
         raise ValueError("Background and constraints must be strings")
     limits = limits or Limits()
     skills = skills or Skills()
-    manifest = dict(workflow="biodiscovery-v2-research-2", run_id=uuid4().hex, dataset=str(dataset),
+    manifest = dict(workflow="biodiscovery-v2-research-3", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature,
@@ -109,25 +109,49 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=12, s
                 state.update(status="FAILED", reason="Research question record could not be read")
         accepted = state.get("review", {}).get("decision") == "accept" and state["status"] in {
             "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"}
+        proposal = state.get("proposal") or None
+        last_review = state.get("review")
+        returned = None
+        if proposal is None and last_review and last_review["decision"] == "reanalyze":
+            returned = memory.read_memory(last_review["proposal_id"])["content"]
+        notes = {}
+        if memory is not None:
+            offset = 0
+            while page := memory.search_memory(kind="research_note", limit=100, offset=offset):
+                for item in page:
+                    key, revision = item["id"], item["version"]
+                    notes[key] = dict(**item["content"], status=item["status"], version=revision,
+                                      reason=item["reason"], cell_id=record_cell_id(key, revision))
+                offset += len(page)
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
-                      questions=questions,
-                      accepted_proposal=state.get("proposal") if accepted else None,
-                      last_review=state.get("review"), evidence=evidence,
+                      questions=questions, research_notes=notes, proposal_id=state.get("proposal_id") or None,
+                      accepted_proposal=proposal if accepted else None,
+                      pending_proposal=proposal if not accepted else None,
+                      returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error)
         lines = ["# Research report", "", goal, "", f"**{report['status']}**  {report['reason']}"]
         for key, question in report["questions"].items():
             lines += ["", f"- {question['question']} ({question['status']}, {key})"]
-        if accepted:
-            p = report["accepted_proposal"]
-            lines += ["", "## Reviewed interpretation", "", p["interpretation"], "", p["limitations"],
-                      "", f"Outcome: {p['outcome']}", "", "Cited evidence: " + ", ".join(p["evidence"])]
+        if p := (proposal or returned):
+            title = ("Reviewed model interpretation" if accepted else "Model proposal without approval"
+                     if proposal else "Model proposal returned for analysis")
+            lines += ["", f"## {title}", "", p["interpretation"], "", f"**Limitations**  {p['limitations']}",
+                      "", f"**Outcome**  {p['outcome']}", "", "Cited evidence  " + ", ".join(p["evidence"])]
+        if notes:
+            lines += ["", "## Model research notes", ""]
+            for key, item in notes.items():
+                refs = ", ".join(item["evidence_ids"]) or "uncited"
+                lines.append(f"- {item['kind']} · {item['status']} · {key} v{item['version']} · {refs}\n"
+                             f"  {item['text']}")
         if evidence:
-            lines += ["", "The records below document observed output and file integrity. Scientific interpretation requires review of the design and analysis."]
+            lines += ["", "The records below document output and file integrity. The scientific review is the model's assessment of the study."]
         for key, record in evidence.items():
             lines += ["", f"### {key}", "", record["purpose"], "", record["scope"],
-                      "", f"[{record['operation']}]({record['artifact']}) · [Source]({record['script']})",
-                      "", "```json", json.dumps(record["facts"], indent=2, ensure_ascii=False), "```"]
+                      "", f"[{record['operation']}]({record['artifact']}) · [Source]({record['script']})"]
+            if "execution_id" in record:
+                lines += ["", f"Execution `{record['execution_id']}` · Notebook cell `{record['cell_id']}`"]
+            lines += ["", "```json", json.dumps(record["facts"], indent=2, ensure_ascii=False), "```"]
         lines += ["", "[Notebook and execution records](research.ipynb)"]
         if cleanup_error and cleanup_error != state["reason"]:
             lines += ["", cleanup_error]

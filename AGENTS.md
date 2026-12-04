@@ -32,6 +32,7 @@ Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat
 | `biodiscovery/v2/metadata.R` | trusted 元数据 `inspect_design` / `compare_yield` |
 | `biodiscovery/v2/skills.py`、`skills/` | `Skills`、索引、方法学知识及资源 |
 | `biodiscovery/v2/artifacts.py` | `archive_file`、`view_file`，产物归档与有界读取 |
+| `biodiscovery/v2/release.py` | `ReleaseCheck`，V2 请求与可读输出的外发检查 |
 | `biodiscovery/v2/isolation.py` | `Limits`、`isolated_command`，隔离与资源限制 |
 | `biodiscovery/memory.py` | `Memory`，按 run 隔离的版本化 SQLite 科研记录 |
 | `biodiscovery/literature.py` | Europe PMC 真实检索 |

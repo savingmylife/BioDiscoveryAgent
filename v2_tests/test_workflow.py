@@ -86,6 +86,8 @@ class WorkflowTests(unittest.TestCase):
         report = self.study(model, budget=3)
         self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
         self.assertIsNone(report["accepted_proposal"])
+        self.assertEqual(report["returned_proposal"]["limitations"], "No observation.")
+        self.assertIn("No observation.", (self.out / "report.md").read_text())
         self.assertEqual([t["name"] for t in model.turns[-2][1]], ["propose_finish"])
         self.assertEqual([t["name"] for t in model.turns[-1][1]], ["review"])
         self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], 3)
@@ -93,11 +95,14 @@ class WorkflowTests(unittest.TestCase):
     def test_tools_validated_and_graph_checkpoint_readable(self):
         bad = action("propose_finish", status="COMPLETED", outcome="DESCRIPTIVE",
                      evidence=["foreign-evidence"], interpretation="Unverified", limitations="Unknown")
-        model = Actions([action("run_r", code="unregistered"), bad, incomplete, accept])
+        unbacked = action("propose_finish", status="COMPLETED", outcome="DESCRIPTIVE",
+                          evidence=[], interpretation="No measurements.", limitations="Unknown")
+        model = Actions([action("run_r", code="unregistered"), bad, unbacked, incomplete, accept])
         report = self.study(model)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA")
         self.assertTrue(model.turns[1][2]["result"]["is_error"])
         self.assertTrue(model.turns[2][2]["result"]["is_error"])
+        self.assertTrue(model.turns[3][2]["result"]["is_error"])
         book = nbformat.read(self.out / "research.ipynb", as_version=4)
         nbformat.validate(book)
         self.assertEqual(book.metadata.status, "INSUFFICIENT_DATA")
@@ -106,15 +111,63 @@ class WorkflowTests(unittest.TestCase):
             state = saver.get({"configurable": {"thread_id": report["run_id"]}})["channel_values"]
             self.assertEqual(state["status"], report["status"])
 
+    def test_invalid_notes_reject_action_before_any_mutation(self):
+        step = dict(question_id="", question="Assess replication?", status="investigating", reason="Check design.")
+        foreign = Memory(self.root / "foreign.sqlite", "another-dataset", "another-run")
+        self.addCleanup(foreign.db.close)
+        foreign_question = foreign.save_memory("hypothesis", {}, [], ["question"])
+        foreign_evidence = foreign.save_memory("evidence", {}, [], ["verified"])
+        foreign_note = foreign.save_memory("research_note", {"kind": "hypothesis"}, [], ["hypothesis"])
+        notes = [
+            dict(kind="hypothesis", text="Possibly replicated.", question_id=foreign_question),
+            dict(kind="finding", text="Observed replication.", evidence_ids=[foreign_evidence]),
+            dict(kind="hypothesis", text="Revision.", note_id=foreign_note, reason="New facts."),
+        ]
+        model = Actions([*[action("set_question", **step, notes=[dict(kind="limitation", text="Valid note."), note])
+                           for note in notes], incomplete, accept])
+        report = self.study(model)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+        self.assertEqual(report["questions"], {})
+        self.assertEqual(report["research_notes"], {})
+        self.assertTrue(all(turn[2]["result"]["is_error"] for turn in model.turns[1:4]))
+
+    def test_critic_reads_then_cannot_spend_last_call_on_another_lookup(self):
+        model = Actions([incomplete, action("read_memory", kind="critique"),
+                         action("read_memory", kind="analysis")])
+        report = self.study(model, budget=3)
+        self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertEqual(report["pending_proposal"]["limitations"], "No observation.")
+        self.assertIn("read_memory", [tool["name"] for tool in model.turns[1][1]])
+        self.assertEqual([tool["name"] for tool in model.turns[-1][1]], ["review"])
+        page = json.loads(model.turns[-1][2]["result"]["content"])
+        self.assertEqual(page["records"][0]["record_id"], report["proposal_id"])
+
+    def test_private_literature_query_is_stopped_and_diagnostics_omit_it(self):
+        marker = "study-sensitive-code"
+        model = Actions([action("search_literature", query=marker, limit=1)])
+        with patch("biodiscovery.v2.workflow.search_literature") as lookup:
+            report = run_study(self.dataset, self.out, "Assess replication", {"private_identifiers": [marker]},
+                               model, literature=True)
+        lookup.assert_not_called()
+        self.assertEqual(report["status"], "HUMAN_REQUIRED")
+        self.assertNotIn(marker, (self.out / "model_turns.jsonl").read_text())
+        self.assertIn("omitted", (self.out / "model_turns.jsonl").read_text())
+
     def test_skill_catalog_and_multiple_on_demand_guides(self):
         for name in ("first", "second", "unused"):
             path = self.root / name
             path.mkdir()
             (path / "SKILL.md").write_text(f"---\nname: {name}\ndescription: Description\n---\nBody for {name}")
-        model = Actions([action("load_skill", name="first"), action("load_skill", name="second"), incomplete, accept])
+        model = Actions([action("load_skill", name="first"), action("load_skill", name="second"),
+                         action("read_memory"), incomplete, accept])
         self.study(model, skills=Skills(self.root))
         self.assertEqual(model.turns[0][0]["guides"], {})
         self.assertEqual(set(model.turns[2][0]["guides"]), {"first", "second"})
+        self.assertNotIn("recent_guide", model.turns[2][0])
+        self.assertIn("Body for second", model.turns[3][0]["recent_guide"]["text"])
+        self.assertNotIn("Body for first", json.dumps(model.turns[3][0]))
+        self.assertNotIn("recent_guide", model.turns[-1][0])
         self.assertNotIn("Body for unused", json.dumps(model.turns))
 
     def test_context_trims_old_history_and_preserves_required_fields(self):

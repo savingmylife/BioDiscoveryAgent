@@ -14,11 +14,12 @@ from jupyter_client.kernelspec import KernelSpec, KernelSpecManager
 from nbclient import NotebookClient
 
 from biodiscovery.agent import main, run_study
+from biodiscovery.memory import Memory
 from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.model import ConfiguredModel
 from biodiscovery.v2.runtime import RRuntime, digest, write_json
 from biodiscovery.v2.skills import Skills
-from v2_tests.test_workflow import Actions, accept, action, incomplete, question
+from v2_tests.test_workflow import Actions, accept, action, incomplete, question, reanalyze
 
 
 class CliIntegration(unittest.TestCase):
@@ -204,6 +205,112 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                 page = json.loads(previous["result"]["content"])
                 self.assertEqual(page["facts"]["rows"], [{"cells": str(size)}])
 
+    def test_critic_recovers_earlier_results_and_versioned_notes_then_reanalyzes(self):
+        refs = {}
+
+        def record_notes(ctx):
+            refs["question"] = next(iter(ctx["questions"]))
+            refs["first"] = next(iter(ctx["evidence"]))
+            return "set_question", dict(
+                question_id=refs["question"], question="How does the fixture count change?",
+                reason="The first count is available.", status="investigating",
+                notes=[dict(kind="hypothesis", text="Counts may stay equal.", question_id=refs["question"]),
+                       dict(kind="finding", text="The initial cell count was ten.",
+                            question_id=refs["question"], evidence_ids=[refs["first"]])])
+
+        def revise_notes(ctx):
+            refs["hypothesis"] = next(item["record_id"] for item in ctx["research_notes"]
+                                      if item["kind"] == "hypothesis")
+            refs["second"] = next(key for key in ctx["evidence"] if key != refs["first"])
+            return "set_question", dict(
+                question_id=refs["question"], question="Which value should the report cite?",
+                reason="The comparison needs review.", status="unresolved",
+                notes=[dict(kind="hypothesis", note_id=refs["hypothesis"], status="abandoned",
+                            text="The equality hypothesis was withdrawn.", reason="The fixture incremented.",
+                            question_id=refs["question"], evidence_ids=[refs["first"], refs["second"]]),
+                       dict(kind="counterevidence", text="The derived count was one higher.",
+                            question_id=refs["question"], evidence_ids=[refs["first"], refs["second"]])])
+
+        def proposal(ctx):
+            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
+                                          interpretation="The fixture counts differed.", limitations="Synthetic count only.",
+                                          evidence=list(ctx["evidence"]))
+
+        class Reader(Actions):
+            def turn(self, ctx, tools, last):
+                if len(self.turns) == 11:
+                    overview = json.loads(last["result"]["content"])["records"][0]
+                    refs["artifact"] = overview["artifacts"][0]["artifact_id"]
+                return super().turn(ctx, tools, last)
+
+        model = Reader([
+            question,
+            lambda ctx: ("execute_r", dict(
+                purpose="Observe the initial count", question_id=next(iter(ctx["questions"])),
+                code='initial <- ncol(obj); write.csv(data.frame(cells=initial), "initial.csv", row.names=FALSE); cat(initial)',
+                files=["initial.csv"])),
+            record_notes,
+            action("execute_r", purpose="Update the fixture count",
+                   code='derived <- initial + 1L; cat("partial update"); stop("fixture error")', files=[]),
+            lambda ctx: ("read_execution_output", dict(execution_id=ctx["history"][-1]["execution_id"], offset=0)),
+            action("execute_r", purpose="Check the retained variable",
+                   code='write.csv(data.frame(cells=derived), "derived.csv", row.names=FALSE); cat(derived)',
+                   files=["derived.csv"]),
+            revise_notes,
+            proposal,
+            lambda ctx: ("read_memory", dict(record_id=refs["hypothesis"], limit=1)),
+            lambda ctx: ("read_memory", dict(record_id=refs["hypothesis"], limit=1, offset=1)),
+            lambda ctx: ("read_memory", dict(record_id=refs["first"], question_id=refs["question"],
+                                             kind="evidence", query="initial count")),
+            lambda ctx: ("read_artifact", dict(evidence_id=refs["first"], name=refs["artifact"], offset=0,
+                                               limit=1, columns=["cells"])),
+            reanalyze,
+            action("execute_r", purpose="Check the increment with another calculation", code="cat(derived - initial)", files=[]),
+            proposal,
+            accept,
+        ])
+        report = run_study(self.data, self.run, "Track fixture counts", {}, model, mode="reviewed",
+                           approve=lambda *args: True, kernel=self.kernel, budget=16)
+        self.assertEqual(report["status"], "COMPLETED", report)
+        self.assertEqual(len(report["evidence"]), 3)
+        self.assertEqual(set(report["accepted_proposal"]["evidence"]), set(report["evidence"]))
+        self.assertEqual(model.turns[13][0]["phase"], "research")
+        self.assertEqual([tool["name"] for tool in model.turns[-1][1]], ["review"])
+
+        def reply(turn):
+            return json.loads(model.turns[turn][2]["result"]["content"])
+
+        self.assertIn("fixture error", reply(5)["text"])
+        self.assertEqual(reply(5)["status"], "code_error")
+        latest, = reply(9)["records"]
+        original, = reply(10)["records"]
+        self.assertEqual(reply(9)["next_offset"], 1)
+        self.assertIsNone(reply(10)["next_offset"])
+        self.assertEqual((latest["version"], latest["status"]), (2, "abandoned"))
+        self.assertEqual((original["version"], original["support"]), (1, "uncited"))
+        self.assertEqual(reply(12)["facts"]["rows"], [{"cells": "10"}])
+        self.assertEqual(reply(12)["artifact_id"], refs["artifact"])
+        self.assertEqual(reply(11)["records"][0]["excerpt"], "10")
+        self.assertEqual(report["evidence"][refs["second"]]["facts"]["output"], "11")
+        notes = model.turns[13][0]["research_notes"]
+        self.assertIn("counterevidence", {item["kind"] for item in notes})
+        self.assertNotIn("hypothesis", {item["kind"] for item in notes})
+
+        manifest = json.loads((self.run / "workflow.json").read_text())
+        memory = Memory(self.run / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+        self.addCleanup(memory.db.close)
+        cells = {cell.id: cell for cell in nbformat.read(self.run / "research.ipynb", as_version=4).cells}
+        for key, evidence in report["evidence"].items():
+            execution_id = evidence["execution_id"]
+            self.assertEqual(memory.read_memory(execution_id)["content"]["evidence_id"], key)
+            self.assertEqual(cells[evidence["cell_id"]].metadata.evidence_id, key)
+            self.assertEqual((self.run / evidence["script"]).read_text(), cells[evidence["cell_id"]].source)
+        self.assertEqual(cells[original["source"]["cell_id"]].metadata.version, 1)
+        self.assertEqual(cells[latest["source"]["cell_id"]].metadata.version, 2)
+        failed = memory.read_memory(reply(5)["execution_id"])
+        self.assertNotIn("evidence_id", failed["content"])
+        self.assertEqual(cells[failed["content"]["cell_id"]].metadata.status, "code_error")
+
     def test_r_load_error_finalizes_before_contacting_the_model(self):
         invalid = self.root / "invalid.rds"
         invalid.write_text("not an RDS")
@@ -227,12 +334,14 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         requests = []
         codes = [
             'baseline <- ncol(obj); stopifnot(design$sampling$days[[2]] == 14, '
-            'design$sampling$records[[1]]$id == "private-unit-z")',
+            'nzchar(design$sampling$records[[1]]$id))',
             'cat("cell count change:", ncol(obj) - baseline); plot(1:3)',
         ]
         steps = iter([
             action("execute_r", purpose="Get the object size", code=codes[0], files=[]),
             action("execute_r", purpose="Recheck the object size", code=codes[1], files=[]),
+            lambda ctx: ("read_execution_output", dict(
+                execution_id=next(iter(ctx["evidence"].values()))["execution_id"], offset=0, format="notebook_json")),
             lambda ctx: ("propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE",
                                                interpretation="The cell count stayed stable.",
                                                limitations="Synthetic fixture.", evidence=list(ctx["evidence"]))),
@@ -277,6 +386,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         first_context = json.loads(first["messages"][0]["content"])
         self.assertNotIn("initial_observation", first_context)
         self.assertNotIn("private-", json.dumps(first_context))
+        self.assertNotIn("private-", json.dumps(requests))
         self.assertEqual(first_context["goal"], "Check object stability")
         self.assertEqual(first_context["background"], "Synthetic cells")
         self.assertEqual(first_context["constraints"], "Use aggregate values")
@@ -314,6 +424,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(rec["cell_id"], cells[-1].id)
         self.assertEqual(rec["files"][0]["execution_id"], rec["execution_id"])
         self.assertEqual(requests[2]["messages"][-1]["content"][0]["content"][1]["type"], "image")
+        blocked_mime = requests[3]["messages"][-1]["content"][0]
+        self.assertTrue(blocked_mime["is_error"])
+        self.assertIn("Raw notebook MIME is local", blocked_mime["content"])
 
         replay = self.root / "replay"
         replay.mkdir()
@@ -329,6 +442,53 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertIn("cell count change: 0", replay_cell.outputs[0]["text"])
         self.assertTrue(any("image/png" in out.get("data", {}) for out in replay_cell.outputs))
         self.assertEqual(digest(path), original_notebook)
+
+    def test_sdk_does_not_receive_recognizable_private_or_raw_output(self):
+        marker = "private-local-value"
+        design = {"private_identifiers": [marker], "target": "local-contrast-label"}
+        cases = [
+            ("late-value", 'cat(strrep("x", 6100), design$private_identifiers[[1]])', [], None, marker),
+            ("contrast", "cat(design$target)", [], None, design["target"]),
+            ("barcode", 'cat(paste0(strrep("A", 16), "-1"))', [], None, "A" * 16 + "-1"),
+            ("matrix", "print(matrix(seq_len(6), nrow=2))", [], None, "[,1]"),
+            ("table", 'write.csv(data.frame(value=c("public", design$private_identifiers[[1]])), '
+                      '"values.csv", row.names=FALSE)', ["values.csv"], "values.csv", marker),
+        ]
+        for label, code, files, filename, local_value in cases:
+            with self.subTest(label=label):
+                requests = []
+
+                def respond(request):
+                    payload = json.loads(request.content)
+                    requests.append(payload)
+                    if len(requests) == 1:
+                        name, args = "execute_r", dict(purpose="Inspect fixture output", code=code, files=files)
+                    else:
+                        context = json.loads(payload["messages"][0]["content"])
+                        name, args = "read_artifact", dict(evidence_id=next(iter(context["evidence"])),
+                            name=filename, offset=0, limit=1, columns=["value"])
+                    return httpx.Response(200, json=dict(
+                        id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
+                        content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=args)],
+                        usage=dict(input_tokens=12, output_tokens=7)))
+
+                model = object.__new__(ConfiguredModel)
+                model.name = "fixture"
+                run = self.root / label
+                with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                               http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
+                    report = run_study(self.data, run, "Check outbound inspection", design, model, mode="reviewed",
+                                       approve=lambda *args: True, kernel=self.kernel)
+                self.assertEqual(report["status"], "HUMAN_REQUIRED", report)
+                self.assertEqual(len(requests), 2 if filename else 1)
+                self.assertNotIn(local_value, json.dumps(requests))
+                self.assertNotIn(local_value, (run / "model_turns.jsonl").read_text())
+                tool_log = run / "tool_calls.jsonl"
+                if tool_log.exists():
+                    self.assertNotIn(local_value, tool_log.read_text())
+                evidence, = report["evidence"].values()
+                source = evidence["files"][0]["path"] if filename else evidence["transcript"]
+                self.assertIn(local_value, (run / source).read_text())
 
     def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
         def execute(code):

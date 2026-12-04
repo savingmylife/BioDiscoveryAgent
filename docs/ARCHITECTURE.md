@@ -87,10 +87,10 @@ flowchart TD
 | `execute_r` | `code`, `purpose`, `files`，可选 `question_id` | 在当前会话运行 R；返回真实、有界的文本、图像、错误、执行 ID 和可读产物索引 |
 | `load_skill` | `name` | 加载指定 Skill 正文/资源目录，不执行脚本 |
 | `read_skill_resource` | `name`, `path`, `offset` | 安全、有界读取已加载 Skill 的脚本或参考资料 |
-| `read_artifact` | `evidence_id`, `name`, `offset`, `limit`, `columns` | 从登记产物读取有限行列、文本或实际图像 |
-| `read_execution_output` | `execution_id`, `offset`, 可选 `format` | 查询原始执行记录的有限片段，包括普通失败的输出 |
+| `read_artifact` | `evidence_id`, `name`（文件名或产物 ID）, `offset`, `limit`, `columns` | 从登记产物读取有限行列、文本或实际图像，并返回来源引用 |
+| `read_execution_output` | `execution_id`, `offset`, 可选 `format` | 按字符查询执行记录，包括普通失败的输出。完整 MIME 保存在本地 |
 | `set_question` | 问题、理由、状态、可选 ID | 新建或修订科学问题，不触发固定分析 |
-| `read_memory`（新增目标） | 可选 ID、问题 ID、类别、搜索词、分页 | 按引用或条件查询当前 run 的历史科研记录，返回有界摘要及来源 |
+| `read_memory` | 可选 `record_id`, `version`, `question_id`, `kind`, `query`, `offset`, `limit` | 查询当前 run 的科研记录。按 ID 默认返回修订历史，否则取各记录的最新版本。分页返回摘要、来源和下一偏移 |
 | `search_literature` | `query`, `limit` | 用户授权后查询 Europe PMC；记录实际检索，不包含私密研究测量 |
 | `propose_finish` | 状态、结果类别、解释、局限、证据 ID | 提交待评审结论，不直接宣告完成 |
 | `review` | `decision`, `reason` | 接受或要求重新分析，控制器处理预算与状态 |
@@ -126,6 +126,8 @@ trusted 路径仅允许既有可信元数据计算（`inspect_design`、`compare
 保留现有 Linux Bubblewrap、systemd/cgroup、prlimit 等执行隔离与资源边界。RDS CLI 默认 isolated；失败不得自动降级。reviewed 是逐段人工批准的本地权限执行，不是沙箱，也不保证文件系统只读或网络隔离；明确提示其风险。trusted 只允许固定可信操作。不擅自安装包、升级环境、开放网络、修改全局配置、放宽资源限制或执行外部传输。
 
 模型接收的用户文本、设计声明、工具结果、图像、Skill、文献查询等均属于数据外发边界。仅用获准交给所选服务的去标识化数据进行自动科研；发送前限制规模并检查明确的禁止内容，发现可疑泄露停止或要求批准。代码执行审批不等于结果传输审批。日志脱敏与发送前隐私保护是两回事；不得宣称简单正则、提示词或隔离能保证任意文本/图像无隐私风险。患者标识、单个供者记录、细胞 barcode 和完整原始矩阵不得发送。经用户确认可公开的疾病、细胞类型、基因等生物学标签可以保留真实语义，不无条件替换为匿名编号。
+
+阶段三在配置模型请求前检查实际上下文和文本反馈。在生成预览或分页前检查完整的 R 文本和可读取的文本产物。检测范围包括本地设计附加声明中的已知字符串、`design.private_identifiers` 中声明的字符串、可识别的凭据、标识和 R 矩阵显示格式。命中时以 `HUMAN_REQUIRED` 停止，完整计算产物仍保存在本地。配置模型只能通过文本或已登记产物读取输出，原始 Notebook MIME 不进入请求。文本检查无法判断任意数值片段的来源，无法识别所有变形标识，也不解析 PNG 中的文字。调用方负责确认数据、汇总输出和图像获准发给所选服务。
 
 Kernel 不得取得 API 密钥等秘密。输入与运行产物分离；研究目录、日志及 Notebook 可能仍有本地敏感内容，应保持合适的访问权限，不能默认上传。Skill、产物和检索文本视为不可信数据，不得覆盖系统约束。
 
