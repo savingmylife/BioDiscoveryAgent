@@ -16,7 +16,7 @@ from jupyter_client.kernelspec import NoSuchKernel
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
-from .artifacts import archive_file, fingerprint_file
+from .artifacts import PNG_SIGNATURE, archive_file, fingerprint_file
 from .notebook import ResearchNotebook
 
 
@@ -338,8 +338,14 @@ class RRuntime:
             except OSError as exc:
                 issues.append(f"{name}: {type(exc).__name__}")
         for item in snapshots:
+            media_type = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
+            if media_type == "image/png" and not item.get("inline"):
+                with (self.root / item["path"]).open("rb") as stream:
+                    if stream.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
+                        media_type = "application/octet-stream"
+                        issues.append(f"{item['name']}: Invalid PNG signature")
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
-                        media_type=mimetypes.guess_type(item["name"])[0] or "application/octet-stream")
+                        media_type=media_type)
         partial_result = cell.metadata["status"] == "code_error" and visible_output
         output = observed_text if partial_result else text
         facts = dict(output=output[:self.output_chars], truncated=len(output) > self.output_chars, error=error, file_errors=issues,
@@ -377,13 +383,15 @@ class RRuntime:
                     visible_output = True
             if before_error and "image/png" in out.get("data", {}):
                 blob = base64.b64decode("".join(out.data["image/png"].split()), validate=True)
+                if not blob.startswith(PNG_SIGNATURE):
+                    continue
                 artifact_id = uuid4().hex
                 name = f"plot-{artifact_id}.png"
                 path = self.root / "artifacts" / name
                 with path.open("xb") as dest:
                     dest.write(blob)
                 images.append(dict(artifact_id=artifact_id, name=name, path=str(path.relative_to(self.root)),
-                                   sha256=digest(path), bytes=len(blob)))
+                                   sha256=digest(path), bytes=len(blob), inline=True))
         text = "\n".join(parts)
         transcript = Path("artifacts") / (uuid4().hex + ".txt")
         with (self.root / transcript).open("x", encoding="utf-8") as stream:

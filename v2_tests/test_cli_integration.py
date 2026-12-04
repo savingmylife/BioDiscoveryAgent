@@ -1,3 +1,4 @@
+import base64
 import io
 import json
 import os
@@ -565,11 +566,14 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         codes = [
             'baseline <- ncol(obj); stopifnot(design$sampling$days[[2]] == 14, '
             'nzchar(design$sampling$records[[1]]$id))',
-            'cat("cell count change:", ncol(obj) - baseline); plot(1:3)',
+            'cat("cell count change:", ncol(obj) - baseline); '
+            'png("comparison.PNG"); barplot(c(2, 5)); invisible(dev.off()); plot(1:3)',
         ]
         steps = iter([
             action("execute_r", purpose="Get the object size", code=codes[0], files=[]),
-            action("execute_r", purpose="Recheck the object size", code=codes[1], files=[]),
+            action("execute_r", purpose="Recheck the object size", code=codes[1], files=["comparison.PNG"]),
+            lambda ctx: ("read_artifact", dict(evidence_id=next(iter(ctx["evidence"])),
+                                               name="comparison.PNG", offset=0, limit=1, columns=[])),
             lambda ctx: ("read_execution_output", dict(
                 execution_id=next(iter(ctx["evidence"].values()))["execution_id"], offset=0, format="notebook_json")),
             lambda ctx: ("propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
@@ -656,8 +660,31 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(rec["execution_id"], cells[-1].metadata.execution_id)
         self.assertEqual(rec["cell_id"], cells[-1].id)
         self.assertEqual(rec["files"][0]["execution_id"], rec["execution_id"])
-        self.assertEqual(requests[2]["messages"][-1]["content"][0]["content"][1]["type"], "image")
-        blocked_mime = requests[3]["messages"][-1]["content"][0]
+        inline, named = rec["files"]
+        notebook_png = next(out.data["image/png"] for out in cells[-1].outputs if "image/png" in out.get("data", {}))
+        self.assertEqual(base64.b64decode(notebook_png), (self.run / inline["path"]).read_bytes())
+        for request, item in ((requests[2], inline), (requests[3], named)):
+            assistant, results = request["messages"][-2:]
+            result, = results["content"]
+            self.assertEqual(result["tool_use_id"], assistant["content"][0]["id"])
+            text, image = result["content"]
+            self.assertEqual(image["type"], "image")
+            self.assertEqual(image["source"]["type"], "base64")
+            self.assertEqual(image["source"]["media_type"], "image/png")
+            raw = base64.b64decode(image["source"]["data"], validate=True)
+            self.assertTrue(raw.startswith(b"\x89PNG\r\n\x1a\n"))
+            self.assertEqual(raw, (self.run / item["path"]).read_bytes())
+            metadata = json.loads(text["text"])
+            returned = metadata.get("attached_image", metadata)
+            self.assertEqual(returned["artifact_id"], item["artifact_id"])
+        markdown = (self.run / "report.md").read_text()
+        self.assertIn("## Figures", markdown)
+        for number, item in enumerate(rec["files"], 1):
+            self.assertIn(f"![Figure {number}]({item['path']})", markdown)
+        self.assertIn(f"![Archived figure 1]({named['path']})", "\n".join(
+            cell.source for cell in notebook.cells if cell.metadata.get("kind") == "archived_figures"
+        ))
+        blocked_mime = requests[4]["messages"][-1]["content"][0]
         self.assertTrue(blocked_mime["is_error"])
         self.assertIn("Raw notebook MIME is local", blocked_mime["content"])
 

@@ -31,6 +31,14 @@ def execution_anchor(record):
     return f"execution-{record['execution_number']:03d}"
 
 
+def png_figures(record):
+    return [item for item in record.get("files", []) if item.get("media_type") == "image/png"]
+
+
+def figure_markdown(item, caption):
+    return f"![{caption}]({quote(item['path'])})"
+
+
 def interpretation_markdown(text):
     # Recover paragraph breaks in an explicitly numbered inline model narrative.
     if re.search(r"^\s*(?:#|```|~~~)", text, re.MULTILINE):
@@ -162,6 +170,14 @@ def report_markdown(report, manifest):
     if report.get("cleanup_error") and report["cleanup_error"] != report["reason"]:
         lines += ["", prose(report["cleanup_error"])]
 
+    figures = [(labels[key], record, item) for key, record in report["evidence"].items()
+               for item in png_figures(record)]
+    if figures:
+        lines += ["", "## Figures", ""]
+        for number, (label, record, item) in enumerate(figures, 1):
+            caption = f"Figure {number}"
+            lines += [figure_markdown(item, caption), "",
+                      f"**{caption}** · {prose(record['purpose'])} · [{label}](#evidence-{label.lower()})", ""]
     if labels:
         lines += ["", "## Evidence index", ""]
     for key, record in report["evidence"].items():

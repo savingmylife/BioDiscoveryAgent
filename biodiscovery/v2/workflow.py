@@ -776,10 +776,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                             "Cite this evidence only for output produced before the recorded error. "
                             "The execution failed and may have left partial assignments."
                         ))
-                    image = next((a for a in record.get("files", []) if a["name"].endswith(".png")
+                    image = next((a for a in record.get("files", []) if a["media_type"] == "image/png"
                                   and a["bytes"] <= image_bytes), None)
                     if image:
                         _, png = view_file(root, image, 0, 1, [], image_bytes=image_bytes)
+                        result["attached_image"] = {"artifact_id": image["artifact_id"], "name": image["name"]}
                 if name == "execute_r" and record["status"] != "output_restricted":
                     facts = result.get("facts", result)
                     output = facts["output"]

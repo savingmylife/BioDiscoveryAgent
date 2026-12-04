@@ -6,7 +6,7 @@ from uuid import uuid4
 
 import nbformat
 
-from .report import displayed_proposal, evidence_labels, execution_anchor
+from .report import displayed_proposal, evidence_labels, execution_anchor, figure_markdown, png_figures
 
 
 def analysis_heading(record):
@@ -116,7 +116,7 @@ class ResearchNotebook:
         cells = []
         for cell in self.book.cells:
             kind = cell.metadata.get("kind")
-            if kind in {"analysis_purpose", "run_end"}:
+            if kind in {"analysis_purpose", "archived_figures", "run_end"}:
                 continue
             if kind == "run_start" and not cell.source.endswith("## Analysis record"):
                 cell.source += "\n\n## Analysis record"
@@ -138,6 +138,17 @@ class ResearchNotebook:
                 for key, link in references.items():
                     cell.source = cell.source.replace(key, link)
             cells.append(cell)
+            if cell.cell_type == "code":
+                figures = [item for item in png_figures(cell.metadata)
+                           if not item.get("inline") and item["name"] != f"plot-{item['artifact_id']}.png"]
+                if figures:
+                    source = "\n\n".join(["#### Archived figures", *(
+                        figure_markdown(item, f"Archived figure {number}")
+                        for number, item in enumerate(figures, 1)
+                    )])
+                    cells.append(nbformat.v4.new_markdown_cell(source, metadata=dict(
+                        kind="archived_figures", execution_id=cell.metadata["execution_id"],
+                    )))
         self.book.cells = cells
         lines = ["## Run outcome", f"**{report['status']}**  {report['reason']}"]
         if cleanup_error:

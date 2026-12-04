@@ -9,6 +9,9 @@ import stat
 from uuid import uuid4
 
 
+PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+
+
 def _inspect_file(directory, name, max_bytes, dest=None):
     if not name or name in (".", "..") or Path(name).name != name:
         raise ValueError("Expected a filename in the kernel working directory")
@@ -42,7 +45,9 @@ def fingerprint_file(directory, name, max_bytes):
 
 
 def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
-    path = root / "artifacts" / uuid4().hex
+    artifact_id = uuid4().hex
+    suffix = ".png" if Path(name).suffix.lower() == ".png" else ""
+    path = root / "artifacts" / (artifact_id + suffix)
     dest = path.open("xb")
     try:
         with dest:
@@ -52,7 +57,7 @@ def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
     except BaseException:
         path.unlink(missing_ok=True)
         raise
-    return dict(artifact_id=path.name, name=name, path=str(path.relative_to(root)),
+    return dict(artifact_id=artifact_id, name=name, path=str(path.relative_to(root)),
                 sha256=sha256, bytes=size)
 
 
@@ -62,8 +67,11 @@ def view_file(root, item, offset, limit, columns, *, page_chars=24000, image_byt
     if ext == ".png":
         if item["bytes"] > image_bytes:
             raise ValueError(f"PNG exceeds the {image_bytes >> 20} MiB image budget; render a smaller image")
-        blob = path.read_bytes()
-        if not blob.startswith(b"\x89PNG\r\n\x1a\n"):
+        with path.open("rb") as stream:
+            blob = stream.read(image_bytes + 1)
+        if len(blob) > image_bytes:
+            raise ValueError(f"PNG exceeds the {image_bytes >> 20} MiB image budget; render a smaller image")
+        if not blob.startswith(PNG_SIGNATURE):
             raise ValueError("Invalid PNG")
         return dict(name=item["name"], bytes=len(blob)), base64.b64encode(blob).decode()
     if ext in (".csv", ".tsv"):
