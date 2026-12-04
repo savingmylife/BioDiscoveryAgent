@@ -285,7 +285,7 @@ class CovidRun08Integration(unittest.TestCase):
             [r("ordinary-error", 'saved_cells <- ncol(obj); stop("repair this query")'),
              r("dependent-action", 'stop("dependent action ran")')],
             [tool("invalid-parameter", "execute_r", purpose="Missing code", files=[])],
-            [tool("reframe", "set_question", question="Can this design support inference?",
+            [tool("reframe", "set_question", operation="create", question="Can this design support inference?",
                   reason="Check experimental units after observing the metadata schema.", status="investigating",
                   notes=[dict(kind="limitation", text="A schema alone does not establish independent replication.")])],
             [tool("ask-critic", "propose_finish", status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
@@ -466,7 +466,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             refs["question"] = next(iter(ctx["questions"]))
             refs["first"] = next(iter(ctx["evidence"]))
             return "set_question", dict(
-                question_id=refs["question"], question="How does the fixture count change?",
+                operation="update", question_id=refs["question"], question="How does the fixture count change?",
                 reason="The first count is available.", status="investigating",
                 notes=[dict(kind="hypothesis", text="Counts may stay equal.", question_id=refs["question"]),
                        dict(kind="finding", text="The initial cell count was ten.",
@@ -478,7 +478,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             refs["second"] = next(key for key, item in ctx["evidence"].items()
                                   if key != refs["first"] and not item.get("partial_result"))
             return "set_question", dict(
-                question_id=refs["question"], question="Which value should the report cite?",
+                operation="update", question_id=refs["question"], question="Which value should the report cite?",
                 reason="The comparison needs review.", status="unresolved",
                 notes=[dict(kind="hypothesis", note_id=refs["hypothesis"], status="abandoned",
                             text="The equality hypothesis was withdrawn.", reason="The fixture incremented.",

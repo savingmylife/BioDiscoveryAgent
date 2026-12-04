@@ -30,7 +30,7 @@ class ResearchPresentationTest(unittest.TestCase):
                     if len(requests) == 1:
                         reason, blocks = "tool_use", [dict(
                             type="tool_use", id="question", name="set_question",
-                            input=dict(question="供体是否可比？", reason="查看设计", status="investigating",
+                            input=dict(operation="create", question="供体是否可比？", reason="查看设计", status="investigating",
                                        notes=[dict(kind="limitation", text="尚未核对配对。")]),
                         )]
                     else:

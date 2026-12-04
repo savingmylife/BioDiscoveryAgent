@@ -15,9 +15,11 @@ def schema(name, description, fields):
 
 TEXT = {"type": "string", "minLength": 1}
 REFS = {"type": "array", "items": TEXT, "uniqueItems": True}
-PLAN = schema("set_question", "Create or revise a scientific question. Omit question_id to create; provide an existing ID to revise.",
-              dict(question_id={"type": "string"}, question=TEXT, reason=TEXT,
+PLAN = schema("set_question", "Create a new scientific question with operation=create and omit question_id. "
+              "For any change to an existing question, including resolving it, use operation=update and its original question_id.",
+              dict(operation={"enum": ["create", "update"]}, question_id=TEXT, question=TEXT, reason=TEXT,
                    status={"enum": ["investigating", "unresolved", "abandoned", "resolved"]}))
+PLAN["input_schema"]["required"].remove("question_id")
 OBSERVE = [schema(name, description, dict(question_id=TEXT, purpose=TEXT)) for name, description in (
     ("inspect_design", "Summarize observed cell and experimental unit counts, replication and batch overlap."),
     ("compare_yield", "Describe the difference in mean captured cell counts per observed unit in two groups. "
@@ -25,7 +27,7 @@ OBSERVE = [schema(name, description, dict(question_id=TEXT, purpose=TEXT)) for n
 EXECUTE = schema("execute_r", "Execute a cell in the persistent R kernel. obj is a Seurat object; design contains the declared field names and groups. Inspect authorized data as needed. Choose any suitable R plotting method. Inline plots are archived, and you can declare PNGs saved in the working directory. The first eligible PNG is attached; use read_artifact to view others. Variables persist even after ordinary errors.",
                  dict(question_id=TEXT, purpose=TEXT, code={"type":"string","minLength":1},
                       files={"type":"array","items":{"type":"string"},"uniqueItems":True}))
-for tool in (PLAN, EXECUTE, *OBSERVE):
+for tool in (EXECUTE, *OBSERVE):
     tool["input_schema"]["required"].remove("question_id")
     tool["input_schema"]["properties"]["question_id"] = {"type": "string"}
 EXECUTE["input_schema"]["properties"]["intent"] = dict(

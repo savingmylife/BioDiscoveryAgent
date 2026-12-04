@@ -38,7 +38,7 @@ def action(tool, **args):
     return lambda ctx: (tool, args)
 
 
-question = action("set_question", question_id="", question="Is the planned comparison identifiable?",
+question = action("set_question", operation="create", question="Is the planned comparison identifiable?",
                   status="investigating", reason="Assess the design.")
 incomplete = action("propose_finish", request_review=True, status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
                     interpretation="Missing study metadata.", evidence=[], limitations="No observation.")
@@ -64,7 +64,7 @@ class WorkflowTests(unittest.TestCase):
 
     def test_review_returns_to_analysis_and_preserves_question_version(self):
         def revise(ctx):
-            return "set_question", dict(question_id=next(iter(ctx["questions"])), question="How many units?",
+            return "set_question", dict(operation="update", question_id=next(iter(ctx["questions"])), question="How many units?",
                                         status="investigating", reason=ctx["review"]["reason"])
         model = Actions([question, incomplete, reanalyze, revise, inspect, incomplete, accept])
         with patch("biodiscovery.v2.runtime.MetadataRuntime.observe", side_effect=CellTimeoutError("timeout")) as calc:
@@ -119,7 +119,7 @@ class WorkflowTests(unittest.TestCase):
             self.assertEqual(state["status"], report["status"])
 
     def test_invalid_notes_reject_action_before_any_mutation(self):
-        step = dict(question_id="", question="Assess replication?", status="investigating", reason="Check design.")
+        step = dict(operation="create", question="Assess replication?", status="investigating", reason="Check design.")
         foreign = Memory(self.root / "foreign.sqlite", "another-dataset", "another-run")
         self.addCleanup(foreign.db.close)
         foreign_question = foreign.save_memory("hypothesis", {}, [], ["question"])
@@ -137,6 +137,83 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual(report["questions"], {})
         self.assertEqual(report["research_notes"], {})
         self.assertTrue(all(turn[2]["result"]["is_error"] for turn in model.turns[1:4]))
+
+    def test_question_updates_require_original_id_and_preserve_linked_evidence(self):
+        ids = {}
+        resolution = dict(question="Is the planned comparison identifiable?", status="resolved",
+                          reason="The design has been assessed.")
+
+        def resolve(ctx):
+            ids.update(question=next(iter(ctx["questions"])), evidence=next(iter(ctx["evidence"])))
+            return "set_question", dict(
+                operation="update", question_id=ids["question"], **resolution,
+                notes=[dict(kind="finding", text="The source was recorded.", question_id=ids["question"],
+                            evidence_ids=[ids["evidence"]])],
+            )
+
+        model = Actions([
+            question,
+            action("set_question", **resolution),
+            action("set_question", operation="update", **resolution),
+            action("set_question", operation="update", question_id="foreign", **resolution),
+            lambda ctx: ("set_question", dict(operation="create", question_id=next(iter(ctx["questions"])),
+                                               **resolution)),
+            action("search_literature", query="fixture query", limit=1),
+            resolve,
+            lambda ctx: ("read_memory", dict(record_id=ids["question"])),
+            incomplete, accept,
+        ])
+        with patch("biodiscovery.v2.workflow.search_literature", return_value={
+            "records": [{"title": "Fixture", "abstract": None}],
+        }):
+            report = self.study(model, literature=True)
+        for _, _, previous in model.turns[2:6]:
+            self.assertTrue(previous["result"]["is_error"])
+        self.assertEqual(report["questions"], {ids["question"]: resolution})
+        self.assertEqual(report["open_questions"], [])
+        revisions = json.loads(model.turns[8][2]["result"]["content"])["records"]
+        self.assertEqual([(item["record_id"], item["version"], item["question_status"]) for item in revisions],
+                         [(ids["question"], 2, "resolved"), (ids["question"], 1, "investigating")])
+        note, = report["research_notes"].values()
+        self.assertEqual(note["question_id"], ids["question"])
+        self.assertEqual(note["evidence_ids"], [ids["evidence"]])
+
+    def test_resolved_question_notes_remain_visible_and_retrievable_under_cap(self):
+        ids = {}
+
+        def resolve(ctx):
+            ids["resolved"] = next(iter(ctx["questions"]))
+            return "set_question", dict(
+                operation="update", question_id=ids["resolved"], question="Is the comparison identifiable?",
+                reason="The design was assessed.", status="resolved",
+                notes=[dict(kind=kind, text=f"Recorded {kind}.", question_id=ids["resolved"])
+                       for kind in ("finding", "interpretation", "hypothesis")],
+            )
+
+        def write_active_note(ctx):
+            key = next(key for key in ctx["questions"] if key != ids["resolved"])
+            return "write_research_notes", dict(notes=[
+                dict(kind="finding", text="Finding for the open question.", question_id=key),
+            ])
+
+        model = Actions([
+            question, resolve,
+            action("set_question", operation="create", question="Can we improve the design?",
+                   status="investigating", reason="Consider next steps."),
+            write_active_note,
+            lambda ctx: ("read_memory", dict(question_id=ids["resolved"])),
+            incomplete, accept,
+        ])
+        with patch.dict("os.environ", {"BDA_CONTEXT_NOTES": "3"}):
+            self.study(model)
+        resolved_notes = model.turns[2][0]["research_notes"]
+        self.assertEqual({note["kind"] for note in resolved_notes}, {"finding", "interpretation", "hypothesis"})
+        self.assertTrue(all(note["question_id"] == ids["resolved"] for note in resolved_notes))
+        capped = model.turns[4][0]["research_notes"]
+        self.assertEqual(len(capped), 3)
+        self.assertEqual(capped[0]["text"], "Finding for the open question.")
+        page = json.loads(model.turns[5][2]["result"]["content"])["records"]
+        self.assertEqual({note["kind"] for note in page}, {"question", "finding", "interpretation", "hypothesis"})
 
     def test_independent_note_write_and_revision_share_evidence_and_versions(self):
         refs = {}
@@ -319,7 +396,7 @@ class GatewayTest(unittest.TestCase):
                 states = [item.checkpoint["channel_values"] for item in reversed(list(saver.list(config)))
                           if "branch:to:decide" in item.checkpoint["channel_values"]]
 
-            for limit in (manifest["context_limits"]["context_chars"], 40000, 34000):
+            for limit in (manifest["context_limits"]["context_chars"], 40500, 34000):
                 with self.subTest(context_chars=limit):
                     requests = []
 
@@ -431,7 +508,7 @@ class GatewayTest(unittest.TestCase):
                 if turn == 1:
                     calls = [
                         dict(type="tool_use", id="question", name="set_question", input={
-                            "question": "Is replication adequate?", "status": "investigating",
+                            "operation": "create", "question": "Is replication adequate?", "status": "investigating",
                             "reason": "Check the design.",
                             "notes": [dict(kind="limitation", text="Replication is uncertain.")],
                         }),

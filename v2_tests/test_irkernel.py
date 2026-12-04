@@ -43,7 +43,7 @@ class RIntegration(unittest.TestCase):
                                            interpretation="Equal observed capture.", limitations="Observed units only.",
                                            evidence=[eid])
         def revise(ctx):
-            return "set_question", dict(question_id=next(iter(ctx["questions"])), question="How large is the difference?",
+            return "set_question", dict(operation="update", question_id=next(iter(ctx["questions"])), question="How large is the difference?",
                                          reason=ctx["review"]["reason"], status="investigating")
         model = Actions([question, inspect, incomplete, reanalyze, revise, contrast, finish, accept])
         report = run_study(self.path, self.out, "Assess cell capture", DESIGN, model, kernel=self.kernel)

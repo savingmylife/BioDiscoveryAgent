@@ -307,10 +307,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         for kind in NOTE_TYPES:
             matches = memory.search_memory(kind="research_note", tag=kind, status="active", limit=note_count)
             candidates.extend(matches)
-        candidates = [item for item in candidates
-                      if item["content"].get("question_id") is None
-                      or item["content"]["question_id"] in active_questions
-                      or item["content"]["kind"] in {"counterevidence", "limitation"}]
         candidates.sort(key=lambda item: (
             item["content"]["kind"] in {"counterevidence", "limitation"},
             item["content"].get("question_id") in active_questions,
@@ -623,12 +619,16 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             notes = prepare_notes(state, raw_args.get("notes", []))
             if name == "set_question":
                 key = args.get("question_id")
-                body = {k: v for k, v in args.items() if k != "question_id"}
-                if key:
+                body = {field: args[field] for field in ("question", "reason", "status")}
+                if args["operation"] == "update":
+                    if key is None:
+                        raise ValueError("Updating a question requires its original question_id.")
                     if key not in state["questions"]:
-                        raise ValueError("Unknown question ID. Use an empty string to create a question; reuse a returned ID to revise it.")
+                        raise ValueError("Unknown question ID. Use an existing question_id from this run to update.")
                     version = memory.update_memory(key, dict(content=body), args["reason"])["version"]
                 else:
+                    if key is not None:
+                        raise ValueError("Creating a question requires omitting question_id. Use operation=update for an existing question.")
                     key = memory.save_memory("hypothesis", body, [], ["question"])
                     version = 1
                     update["questions"] = [*state["questions"], key]

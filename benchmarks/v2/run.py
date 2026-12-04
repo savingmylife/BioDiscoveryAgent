@@ -26,7 +26,7 @@ class FixtureModel:
         if context["phase"] == "critic":
             name, args = "review", dict(decision="accept", reason="The aggregate observation supports the scoped description.")
         elif not context["questions"]:
-            name, args = "set_question", dict(question_id="", question=context["goal"], status="investigating",
+            name, args = "set_question", dict(operation="create", question=context["goal"], status="investigating",
                                               reason="Identify the observed-unit contrast.")
         elif not context["evidence"]:
             name, args = "compare_yield", dict(question_id=next(iter(context["questions"])),

@@ -89,7 +89,7 @@ flowchart TD
 | `read_skill_resource` | `name`, `path`, `offset` | 安全、有界读取已加载 Skill 的脚本或参考资料 |
 | `read_artifact` | `evidence_id`, `name`（文件名或产物 ID）, `offset`, `limit`, `columns` | 从登记产物读取有限行列、文本或实际图像，并返回来源引用 |
 | `read_execution_output` | `execution_id`, `offset`, 可选 `format` | 按字符查询执行记录，包括普通失败的输出。完整 MIME 保存在本地 |
-| `set_question` | 问题、理由、状态、可选 ID | 新建或修订科学问题，不触发固定分析 |
+| `set_question` | `operation`、问题、理由、状态、问题 ID（更新时必填） | 用 `create` 创建，用 `update` 和原 ID 修订科学问题，不触发固定分析 |
 | `read_memory` | 可选 `record_id`, `version`, `question_id`, `kind`, `query`, `offset`, `limit` | 查询当前 run 的科研记录。按 ID 默认返回修订历史，否则取各记录的最新版本。分页返回摘要、来源和下一偏移 |
 | `write_research_notes` | `notes` | 独立记录或修订科研笔记，使用同一套证据校验和版本记录 |
 | `search_literature` | `query`, `limit` | 用户授权后查询 Europe PMC；记录实际检索，不包含私密研究测量 |
