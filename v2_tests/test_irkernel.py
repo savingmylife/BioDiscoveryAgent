@@ -67,7 +67,7 @@ class RIntegration(unittest.TestCase):
         def tamper(ctx):
             next((self.out / "artifacts").glob("*.json")).write_text("{}")
             return "propose_finish", dict(request_review=True, status="COMPLETED", outcome="DESCRIPTIVE",
-                interpretation="A claim.", limitations="Unknown.", evidence=list(ctx["evidence"]))
+                interpretation="A claim.", limitations="Unknown.", evidence=["E01"])
         model = Actions([question, inspect, tamper, accept])
         report = run_study(self.path, self.out, "Assess study design", DESIGN, model, kernel=self.kernel)
         self.assertEqual(report["status"], "FAILED")

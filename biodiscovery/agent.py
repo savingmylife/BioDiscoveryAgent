@@ -12,10 +12,10 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
 from .memory import Memory
-from .v2.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials
+from .v2.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials, retryable_request
 from .v2.isolation import Limits
 from .v2.notebook import ResearchNotebook
-from .v2.report import synthesis_context
+from .v2.report import evidence_labels, synthesis_context
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
 from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
@@ -23,13 +23,21 @@ from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
               mode="trusted", limits=None, approve=None, literature=False, background="", constraints="",
-              summarize_on_budget_exhaustion=False):
+              finalization_budget=None, summarize_on_budget_exhaustion=False):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
         raise ValueError("Provide a research direction and a local .rds or .h5ad file")
     if not isinstance(design, dict) or type(budget) is not int or budget < 1:
         raise ValueError("Expected a design object and a positive model request budget")
+    can_summarize = callable(getattr(model, "summarize", None))
+    if finalization_budget is None:
+        finalization_budget = min(1, budget - 1) if can_summarize else 0
+    if (type(finalization_budget) is not int or not 0 <= finalization_budget < budget
+            or finalization_budget and not can_summarize):
+        raise ValueError("Finalization requires a summarizer and a reserve smaller than the total budget")
+    if summarize_on_budget_exhaustion and not finalization_budget:
+        raise ValueError("Budget synthesis requires at least one reserved request")
     if json.loads(json.dumps(design, allow_nan=False)) != design:
         raise ValueError("Design must contain JSON objects, arrays and scalar values")
     for key in ("unit_field", "group_field", "batch_field", "reference", "target"):
@@ -41,11 +49,11 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         raise ValueError("Background and constraints must be strings")
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
-    manifest = dict(workflow="biodiscovery-v2-research-3", run_id=uuid4().hex, dataset=str(dataset),
+    manifest = dict(workflow="biodiscovery-v2.1", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature, skills_enabled=skills is not None,
-                    summarize_on_budget_exhaustion=summarize_on_budget_exhaustion,
+                    finalization_budget=finalization_budget,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
                         "nbformat", "anndata", "anthropic")})
@@ -139,12 +147,17 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                                       if item["status"] in {"investigating", "unresolved"}],
                       returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
-                      cleanup_error=cleanup_error,
+                      cleanup_error=cleanup_error, execution_recovery=state.get("recovery", {}),
+                      recovery_episodes=state.get("recovery_episodes", []),
                       **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
-        if summarize_on_budget_exhaustion and report["status"] == "BUDGET_EXHAUSTED" and isinstance(model, ConfiguredModel):
-            summary, usage["summary"] = summarize_study(model, output, report, manifest, usage["calls"])
+        if state["stage"] == "finalization" and report["status"] in {"BUDGET_EXHAUSTED", "PARTIAL"}:
+            notebook.book.metadata["phase"] = "finalization"
+            notebook.save()
+            summary, responses = summarize_study(model, output, report, manifest, usage["calls"])
             report["summary"] = summary
+            usage.update(calls=usage["calls"] + len(responses),
+                         responses=[*usage["responses"], *responses], finalization_calls=len(responses))
         write_json(output / "report.json", report)
         write_json(output / "usage.json", usage)
         notebook.finish(report)
@@ -158,21 +171,30 @@ def summarize_study(model, output, report, manifest, calls):
     try:
         context, output_tokens = synthesis_context(report, manifest)
     except (Exception, KeyboardInterrupt) as error:
-        return dict(status="unavailable", error_type=type(error).__name__), dict(calls=0, responses=[])
+        return dict(status="unavailable", error_type=type(error).__name__), []
     if context is None:
-        return dict(status="skipped", error_type="ContextBudgetExceeded"), dict(calls=0, responses=[])
+        return dict(status="skipped", error_type="ContextBudgetExceeded"), []
+    available = min(manifest["finalization_budget"], manifest["budget"] - calls,
+                    manifest["model_limits"]["retries"] + 1)
+    responses = []
+    failure = dict(status="skipped", error_type="BudgetExhausted")
+    for turn in range(calls + 1, calls + available + 1):
+        def audit(kind, payload):
+            append_model_trace(output, dict(turn=turn, phase="finalization", kind=kind, payload=payload))
 
-    def audit(kind, payload):
-        append_model_trace(output, dict(turn=calls + 1, phase="summary", kind=kind, payload=payload))
-
-    try:
-        text, usage = model.summarize(context, audit=audit, output_tokens=output_tokens)
-    except (Exception, KeyboardInterrupt) as error:
-        return dict(status="unavailable", error_type=type(error).__name__), dict(
-            calls=1, responses=[getattr(error, "usage", None)],
-        )
-    return dict(status="completed", text=redact_credentials(text),
-                evidence=[item["id"] for item in context["evidence"]]), dict(calls=1, responses=[usage])
+        try:
+            text, usage = model.summarize(context, audit=audit, output_tokens=output_tokens)
+        except (Exception, KeyboardInterrupt) as error:
+            failure = dict(status="unavailable", error_type=type(error).__name__)
+            responses.append(getattr(error, "usage", None))
+            if not retryable_request(error):
+                break
+        else:
+            responses.append(usage)
+            labels = {label: key for key, label in evidence_labels(report).items()}
+            return dict(status="completed", text=redact_credentials(text),
+                        evidence=[labels[item["id"]] for item in context["evidence"]]), responses
+    return failure, responses
 
 
 def approve_cell(code, purpose, files):
@@ -196,8 +218,10 @@ def main(argv=None):
     p.add_argument("--design", type=Path, help="Design JSON; overrides the JSON design")
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
+    p.add_argument("--finalization-budget", type=int,
+                   help="Model calls reserved within --budget for Notebook synthesis (default: 1 if budget permits)")
     p.add_argument("--summarize-on-budget-exhaustion", action="store_true",
-                   help="Allow one separately recorded, prose-only summary for report.json after the research budget is exhausted")
+                   help=argparse.SUPPRESS)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
     p.add_argument("--literature", action="store_true", help="Authorize public search terms to Europe PMC")
@@ -226,6 +250,7 @@ def main(argv=None):
                            kernel=args.kernel, mode=mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
                            literature=args.literature, no_skills=args.no_skills,
+                           finalization_budget=args.finalization_budget,
                            summarize_on_budget_exhaustion=args.summarize_on_budget_exhaustion)
     except (OSError, ValueError) as exc:
         p.error(str(exc))

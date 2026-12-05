@@ -332,7 +332,7 @@ class CovidRun08Integration(unittest.TestCase):
                            http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
                 report = run_study(repo / "example/covid19.rds", run, "Exercise autonomous exploration", design, model,
                                    mode="isolated", kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"],
-                                   budget=len(steps), limits=Limits(memory_mb=4096))
+                                   budget=len(steps), finalization_budget=0, limits=Limits(memory_mb=4096))
             usage = json.loads((run / "usage.json").read_text())
             book = nbformat.read(run / "research.ipynb", as_version=4)
             nbformat.validate(book)
@@ -783,9 +783,13 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                 self.assertTrue(all(cell.metadata.status == "completed" for cell in code))
             context = json.loads(payload["messages"][0]["content"])
             name, arguments = next(steps)(context)
+            blocks = [dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=arguments)]
+            if len(requests) == 1:
+                blocks = [dict(type="text", text="Use the observed object size as a baseline."),
+                          *blocks, dict(type="text", text="This describes the fixture only.")]
             return httpx.Response(200, json=dict(
                 id="msg", type="message", role="assistant", model="fixture", stop_reason="tool_use",
-                content=[dict(type="tool_use", id=f"tool{len(requests)}", name=name, input=arguments)],
+                content=blocks,
                 usage=dict(input_tokens=12, output_tokens=7)))
 
         model = object.__new__(ConfiguredModel)
@@ -856,7 +860,15 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(script.read_text(), cell.source)
             self.assertEqual(digest(script), cell.metadata.script_sha256)
         self.assertEqual(notebook.metadata.status, "COMPLETED")
-        self.assertNotIn("The cell count stayed stable", "\n".join(cell.source for cell in notebook.cells))
+        proposal, = [cell for cell in notebook.cells if cell.metadata.get("kind") == "model_proposal"]
+        self.assertEqual(proposal.metadata.review_status, "accepted")
+        self.assertIn("The cell count stayed stable", proposal.source)
+        self.assertIn("Synthetic fixture.", proposal.source)
+        texts = [cell for cell in notebook.cells if cell.metadata.get("kind") == "model_response"]
+        self.assertEqual([cell.source for cell in texts],
+                         ["Use the observed object size as a baseline.", "This describes the fixture only."])
+        self.assertLess(notebook.cells.index(texts[0]), notebook.cells.index(cells[2]))
+        self.assertLess(notebook.cells.index(cells[2]), notebook.cells.index(texts[1]))
         report = json.loads((self.run / "report.json").read_text())
         self.assertEqual(report["accepted_proposal"]["interpretation"], "The cell count stayed stable.")
         key, = report["evidence"]
@@ -933,7 +945,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                        http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
             report = run_study(self.data, self.run, "Check authorised aggregate labels", design, model,
-                               mode="reviewed", approve=lambda *args: True, kernel=self.kernel, budget=4)
+                               mode="reviewed", approve=lambda *args: True, kernel=self.kernel, budget=4,
+                               finalization_budget=0)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertEqual(len(requests), 4)
         first_context = requests[0]["messages"][0]["content"]
@@ -972,7 +985,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             http_client=httpx.Client(transport=httpx.MockTransport(respond)),
         ) as model.client:
             report = run_study(self.data, self.run, "Inspect obj@meta.data", {}, model, mode="reviewed",
-                               approve=lambda *args: True, kernel=self.kernel, budget=4)
+                               approve=lambda *args: True, kernel=self.kernel, budget=4, finalization_budget=0)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertNotIn(secret, json.dumps(requests))
         self.assertNotIn(secret, (self.run / "model_turns.jsonl").read_text())
@@ -1000,6 +1013,69 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(page["next_offset"], 16)
         self.assertIn("[1] 2 3", model.turns[3][2]["result"]["content"])
         self.assertEqual(len(report["evidence"]), 2)
+
+    def test_repeated_r_errors_keep_kernel_and_bound_diagnosis(self):
+        def diagnose(ctx):
+            recovery = ctx["execution_recovery"]
+            self.assertTrue(recovery["repeated"])
+            self.assertEqual(recovery["consecutive"], 2)
+            self.assertEqual(len({item["execution_id"] for item in recovery["failures"]}), 2)
+            error, independent, skipped = model.turns[2][2]
+            self.assertTrue(error["result"]["is_error"])
+            self.assertFalse(independent["result"]["is_error"])
+            self.assertIn("R state are uncertain", skipped["result"]["content"])
+            return "execute_r", dict(code='cat(retained); writeLines("fixture", "result.txt")',
+                                     purpose="Check retained state.", files=["result.txt"], question_id="Q01")
+
+        def read_alias(ctx):
+            evidence = next(item for item in ctx["evidence"].values() if item.get("artifacts"))
+            return "read_artifact", dict(evidence_id=evidence["evidence_ref"],
+                                         name=evidence["artifacts"][0]["artifact_ref"])
+
+        def finish_with_alias(ctx):
+            reply = json.loads(model.turns[-1][2]["result"]["content"])
+            self.assertEqual(reply["facts"]["text"].strip(), "fixture")
+            evidence = next(item for item in ctx["evidence"].values() if item.get("artifacts"))
+            self.assertIn("17", evidence["excerpt"])
+            return "propose_finish", dict(status="COMPLETED", outcome="DESCRIPTIVE", evidence=[evidence["evidence_ref"]],
+                                           interpretation="The assignment survived the R errors.",
+                                           limitations="Synthetic fixture.")
+
+        def failed_execution():
+            return action("execute_r", code='retained <- 17; stop("repeatable fixture failure")',
+                          purpose="Preserve a value before failing.")
+
+        def run(output, driver):
+            return run_study(self.data, output, "Check error recovery", {}, driver, budget=12, no_skills=True,
+                             kernel=self.kernel, mode="reviewed", approve=lambda *_: True)
+
+        class RecoveryActions(Actions):
+            def turn(self, ctx, tools, last):
+                call, usage = super().turn(ctx, tools, last)
+                if len(self.turns) == 2:
+                    return [call, dict(type="tool_use", id="inspect-error-notebook", name="read_notebook",
+                                       input=dict(independent=True)),
+                            dict(type="tool_use", id="skip-r", name="execute_r",
+                                 input=dict(code="retained <- 999", purpose="Check independent execution.",
+                                            independent=True))], usage
+                return call, usage
+
+        model = RecoveryActions([question, failed_execution(), failed_execution(), diagnose, read_alias, finish_with_alias])
+        report = run(self.run, model)
+        self.assertEqual(report["status"], "COMPLETED", report["reason"])
+        book = nbformat.read(self.run / "research.ipynb", as_version=4)
+        proposal, = [cell for cell in book.cells if cell.metadata.get("kind") == "model_proposal"]
+        self.assertEqual(proposal.metadata.review_status, "unreviewed")
+        self.assertIn("The assignment survived", proposal.source)
+        self.assertIn("Synthetic fixture.", proposal.source)
+        self.assertIn("](#evidence-", proposal.source)
+        self.assertEqual(digest(self.data), self.original)
+
+        exhausted = Actions([failed_execution()] * 5)
+        stopped = run(self.root / "recovery-exhausted", exhausted)
+        self.assertEqual((stopped["status"], stopped["stop_phase"]), ("PARTIAL", "execution_recovery"))
+        self.assertEqual(len(exhausted.turns), 5)
+        self.assertEqual(len(stopped["execution_recovery"]["failures"]), 5)
 
     def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
         def execute(code):

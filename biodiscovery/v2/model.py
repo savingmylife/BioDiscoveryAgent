@@ -2,6 +2,7 @@
 import hashlib
 import json
 import os
+from dataclasses import dataclass
 from math import isfinite
 
 from anthropic import APIConnectionError, APIResponseValidationError, Anthropic
@@ -10,9 +11,10 @@ from dotenv import load_dotenv
 from .prompts import prompt, snapshot_prompt
 
 
-def schema(name, description, fields):
+def schema(name, description, fields, *, optional=()):
     return dict(name=name, description=description, input_schema=dict(
-        type="object", properties=fields, required=list(fields), additionalProperties=False))
+        type="object", properties=fields, required=[key for key in fields if key not in optional],
+        additionalProperties=False))
 
 
 TEXT = {"type": "string", "minLength": 1}
@@ -26,7 +28,7 @@ OBSERVE = [schema(name, description, dict(question_id=TEXT, purpose=TEXT)) for n
     ("compare_yield", prompt("tools.compare_yield")))]
 EXECUTE = schema("execute_r", prompt("tools.execute_r"),
                  dict(question_id=TEXT, purpose=TEXT, code={"type":"string","minLength":1},
-                      files={"type":"array","items":{"type":"string"},"uniqueItems":True}))
+                      files={"type":"array","items":{"type":"string"},"uniqueItems":True}), optional=("files",))
 for tool in (EXECUTE, *OBSERVE):
     tool["input_schema"]["required"].remove("question_id")
     tool["input_schema"]["properties"]["question_id"] = {"type": "string"}
@@ -35,7 +37,7 @@ EXECUTE["input_schema"]["properties"]["intent"] = dict(
     description=prompt("tools.analysis_intent"))
 READ = schema("read_artifact", prompt("tools.read_artifact"),
               dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
-                   limit={"type":"integer","minimum":1}, columns=REFS))
+                   limit={"type":"integer","minimum":1}, columns=REFS), optional=("offset", "limit", "columns"))
 LITERATURE = schema(
     "search_literature",
     prompt("tools.search_literature"),
@@ -44,13 +46,13 @@ LITERATURE = schema(
          database={"enum": ["europe_pmc", "pubmed", "semantic_scholar"]},
          cursor={"type": "string", "minLength": 1, "maxLength": 2048}),
 )
-LITERATURE["input_schema"]["required"] = ["query", "limit"]
+LITERATURE["input_schema"]["required"] = ["query"]
 SKILL = schema("load_skill", prompt("tools.load_skill"), dict(name=TEXT))
 PAGE = {"type": "integer", "minimum": 0}
 SKILL_RESOURCE = schema("read_skill_resource", prompt("tools.read_skill_resource"),
                         dict(name=TEXT, path=TEXT, offset=PAGE))
 OUTPUT = schema("read_execution_output", prompt("tools.read_execution_output"),
-                dict(execution_id=TEXT, offset=PAGE))
+                dict(execution_id=TEXT, offset=PAGE), optional=("offset",))
 OUTPUT["input_schema"]["properties"]["limit"] = {"type": "integer", "minimum": 1}
 OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_json"]}
 WRITE_MARKDOWN = schema("write_markdown", prompt("notebook.write_markdown"),
@@ -62,7 +64,7 @@ READ_NOTEBOOK["input_schema"]["required"] = []
 FINISH = schema("propose_finish", prompt("tools.propose_finish"),
                 dict(status={"enum": ["COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"]},
                      outcome={"enum": ["DESCRIPTIVE", "NO_OBSERVED_DIFFERENCE", "UNRESOLVED"]},
-                     interpretation=TEXT, limitations=TEXT, evidence=REFS))
+                     interpretation=TEXT, limitations=TEXT, evidence=REFS), optional=("evidence",))
 FINISH["input_schema"]["properties"]["interpretation"] = {
     **TEXT, "description": prompt("tools.interpretation"),
 }
@@ -135,6 +137,17 @@ def append_trace(path, event):
 def append_model_trace(root, event):
     if event["kind"] in {"request", "driver_context"}:
         event["prompt_sha256"] = snapshot_prompt(root / "prompts", event["payload"])
+    if event["kind"] == "request":
+        payload = event["payload"]
+        context = json.loads(payload["messages"][0]["content"])
+        memory = {key: context.pop(key) for key in ("evidence", "research_notes", "notes", "memory_access") if key in context}
+        history = dict(replay=payload["messages"][1:], recent=context.pop("history", []))
+        components = dict(system=payload["system"], tools=payload.get("tools", []),
+                          research_state=context, memory=memory, history=history)
+        event["request_bytes"] = {
+            key: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+            for key, value in components.items()
+        }
     append_trace(root / "model_turns.jsonl", event)
 
 
@@ -149,11 +162,40 @@ def model_limits():
     return limits
 
 
+@dataclass
+class ModelResponse:
+    blocks: list[dict]
+    usage: dict | None
+    stop_reason: str | None
+
+    @property
+    def calls(self):
+        return [block for block in self.blocks if isinstance(block, dict) and block.get("type") == "tool_use"]
+
+    @classmethod
+    def from_message(cls, message):
+        fields = {"text": {"type", "text"}, "tool_use": {"type", "id", "name", "input"}}
+        blocks = [block.model_dump(include=fields[block.type], mode="json")
+                  for block in message.content if block.type in fields]
+        blocks = [redact_credentials(block) if block["type"] == "text" else block for block in blocks]
+        return cls(blocks, message.usage.model_dump() if message.usage else None,
+                   message.stop_reason)
+
+
+def exchange_messages(exchange):
+    return [
+        {"role": "assistant", "content": exchange["blocks"]},
+        {"role": "user", "content": [reply["result"] for reply in exchange["replies"]]
+         or "Continue from the current research state."},
+    ]
+
+
 class ModelProtocolError(ValueError):
-    def __init__(self, reason, usage=None, *, truncated=False):
+    def __init__(self, reason, usage=None, *, truncated=False, response=None):
         super().__init__(reason)
         self.usage = usage
         self.truncated = truncated
+        self.response = response
 
 
 def retryable_request(error):
@@ -177,9 +219,7 @@ class ConfiguredModel:
         messages = [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
         exchanges = [*older_exchanges, previous] if previous else older_exchanges
         for exchange in exchanges:
-            replies = exchange if isinstance(exchange, list) else [exchange]
-            messages.extend([{"role": "assistant", "content": [reply["call"] for reply in replies]},
-                             {"role": "user", "content": [reply["result"] for reply in replies]}])
+            messages.extend(exchange_messages(exchange))
         effort = os.getenv("BDA_MODEL_EFFORT")
         options = {"extra_body": {"output_config": {"effort": effort}}} if effort else {}
         untrusted = prompt(
@@ -191,15 +231,14 @@ class ConfiguredModel:
             system += "\n\n# Research Notebook\n\n" + prompt("notebook.guidance", preserve_layout=True)
         payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"], messages=messages,
             system=system,
-            tools=tools, **options, tool_choice={"type": "any"})
-        msg = self._request(payload, audit)
-        calls = [block for block in msg.content if block.type == "tool_use"]
-        usage = msg.usage.model_dump() if msg.usage is not None else None
-        if not calls or msg.stop_reason not in {"tool_use", "end_turn"}:
-            raise ModelProtocolError(f"Expected complete tool calls; stop={msg.stop_reason}", usage,
-                                     truncated=msg.stop_reason == "max_tokens")
-        actions = [call.model_dump(include={"id", "name", "input", "type"}) for call in calls]
-        return actions[0] if len(actions) == 1 else actions, usage
+            tools=tools, **options, tool_choice={"type": "auto"})
+        response = ModelResponse.from_message(self._request(payload, audit))
+        if (response.stop_reason not in {"tool_use", "end_turn"}
+                or response.stop_reason == "tool_use" and not response.calls
+                or not (response.calls or any(block.get("text", "").strip() for block in response.blocks))):
+            raise ModelProtocolError(f"Expected a complete public response; stop={response.stop_reason}",
+                                     response.usage, truncated=response.stop_reason == "max_tokens", response=response)
+        return response
 
     def summarize(self, context, *, audit, output_tokens):
         payload = dict(

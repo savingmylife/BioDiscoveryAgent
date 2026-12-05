@@ -14,7 +14,7 @@ from biodiscovery.v2.model import ConfiguredModel
 
 
 class ResearchPresentationTest(unittest.TestCase):
-    def test_budget_summary_is_separate_and_preserves_the_run_status(self):
+    def test_budget_summary_is_in_notebook_and_preserves_the_run_status(self):
         for stop in ("end_turn", "max_tokens"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -39,8 +39,8 @@ class ResearchPresentationTest(unittest.TestCase):
                 model.name = "fixture"
                 with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                                http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
-                    report = run_study(dataset, root / "run", "检查供体结构", {}, model, budget=1,
-                                       summarize_on_budget_exhaustion=True)
+                    report = run_study(dataset, root / "run", "检查供体结构", {}, model, budget=2,
+                                       finalization_budget=1)
                 self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
                 self.assertEqual(len(requests), 2)
                 self.assertIn("tools", requests[0])
@@ -50,11 +50,11 @@ class ResearchPresentationTest(unittest.TestCase):
                 self.assertEqual(context["goal"], "检查供体结构")
                 self.assertEqual(context["notes"][0]["text"], "尚未核对配对。")
                 usage = json.loads((root / "run/usage.json").read_text())
-                self.assertEqual(usage["calls"], 1)
-                self.assertEqual(usage["summary"]["calls"], 1)
-                self.assertEqual(usage["summary"]["responses"][0]["input_tokens"], 17)
+                self.assertEqual(usage["calls"], 2)
+                self.assertEqual(usage["finalization_calls"], 1)
+                self.assertEqual(usage["responses"][1]["input_tokens"], 17)
                 trace = [json.loads(line) for line in (root / "run/model_turns.jsonl").read_text().splitlines()]
-                self.assertEqual([(event["turn"], event["kind"]) for event in trace if event.get("phase") == "summary"],
+                self.assertEqual([(event["turn"], event["kind"]) for event in trace if event.get("phase") == "finalization"],
                                  [(2, "request"), (2, "response")])
                 request_events = [event for event in trace if event["kind"] == "request"]
                 self.assertEqual(len(request_events), 2)
@@ -70,12 +70,14 @@ class ResearchPresentationTest(unittest.TestCase):
                     self.assertNotIn("尚未核对配对。", data.decode())
                 book = nbformat.read(root / "run/research.ipynb", as_version=4)
                 self.assertEqual(book.metadata.status, "BUDGET_EXHAUSTED")
-                self.assertEqual(len(book.cells), 1)
-                self.assertIn("Run status: BUDGET_EXHAUSTED", book.cells[0].source)
-                self.assertNotIn("配对", book.cells[0].source)
+                self.assertIn("Run status: BUDGET_EXHAUSTED", book.cells[-1].source)
                 if stop == "end_turn":
+                    self.assertEqual(len(book.cells), 2)
+                    self.assertEqual(book.cells[0].source, "配对结构仍待核对。")
                     self.assertEqual(report["summary"]["status"], "completed")
                     self.assertEqual(report["summary"]["text"], "配对结构仍待核对。")
                 else:
+                    self.assertEqual(len(book.cells), 1)
+                    self.assertIn("Budget synthesis incomplete", book.cells[-1].source)
                     self.assertEqual(report["summary"]["status"], "unavailable")
                 self.assertFalse((root / "run/report.md").exists())

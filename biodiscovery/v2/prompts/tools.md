@@ -1,22 +1,27 @@
 # Tools
 
+## independent
+
+Set true only if this action can run safely without any earlier action in this response.
+
 ## set_question
 
 Create a new scientific question with operation=create and omit question_id. For any change to an
-existing question, including resolving it, use operation=update and its original question_id.
+existing question, including resolving it, use operation=update and its original UUID or Q reference.
 
 ## execute_r
 
 Execute a cell in the persistent R kernel. obj is a Seurat object; design contains the declared
 field names and groups. Inspect authorized data as needed. Choose any suitable R plotting method.
-Inline plots are archived, and you can declare PNGs saved in the working directory. The first
+Inline plots are archived, and you can optionally list files saved in the working directory. The first
 eligible PNG is attached; use read_artifact to view others. Variables persist even after ordinary
 errors.
 
 ## read_artifact
 
 Read a CSV/TSV page, text/JSON excerpt or actual PNG from an earlier execution. Identify the file by
-name or artifact ID using the name field.
+name, artifact ID or short artifact reference using the name field. Use the parent evidence UUID or reference.
+Offset, limit and columns may be omitted to read the first bounded page.
 
 ## search_literature
 
@@ -35,12 +40,13 @@ executing it. Offset counts characters.
 
 ## read_execution_output
 
-Page through a recorded R execution by ID. Offset counts characters. Original notebook_json MIME
+Page through a recorded R execution by ID. Offset counts characters and defaults to zero. Original notebook_json MIME
 blocks are local-only.
 
 ## propose_finish
 
-Finish with an interpretation, evidence and limitations, or request optional scientific review.
+Finish with an interpretation and limitations, or request optional scientific review. Cite existing evidence
+UUIDs or E references. A completed result requires evidence.
 
 ## interpretation
 

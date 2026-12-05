@@ -30,6 +30,7 @@ class ResearchNotebook:
         self.executions = {}
         self.previous = None
         self.evidence = {}
+        self.proposals = {}
 
     def save(self):
         for cell in self.executions.values():
@@ -63,6 +64,13 @@ class ResearchNotebook:
         script = self.root / "executions" / f"{number:03d}.R"
         with script.open("x", encoding="utf-8") as stream:
             stream.write(source)
+        if origin == "model" and purpose.strip():
+            for preceding in reversed(self.book.cells):
+                if preceding.metadata.get("kind") in {"model_markdown", "model_response"}:
+                    break
+                if preceding.cell_type == "code":
+                    self.note(purpose, kind="analysis_purpose", execution_id=execution_id, attribution="model")
+                    break
         cell = nbformat.v4.new_code_cell(source, metadata=dict(
             execution_id=execution_id, execution_number=number, previous_execution_id=self.previous,
             script=str(script.relative_to(self.root)), purpose=purpose, origin=origin,
@@ -84,13 +92,35 @@ class ResearchNotebook:
         cell = self.note(markdown, kind="model_markdown", evidence_ids=evidence_ids)
         return dict(cell_id=cell.id, index=len(self.book.cells) - 1)
 
+    def record_public_text(self, text, turn, block, stop_reason, *, phase, incomplete=False):
+        if text.strip():
+            self.note(text, kind="model_response", attribution="model", phase=phase,
+                      model_turn=turn, response_block=block, stop_reason=stop_reason, incomplete=incomplete)
+
+    def record_proposal(self, proposal_id, proposal, review_status, status, *, verified=None):
+        refs = [key for key in proposal["evidence"] if key in self.evidence and (verified is None or key in verified)]
+        parts = [f"**Model interpretation · {review_status} · {status}**", proposal["interpretation"],
+                 "**Limitations**\n\n" + proposal["limitations"]]
+        if refs:
+            parts.append(" · ".join(f"[{self.evidence[key]}](#evidence-{key})" for key in refs))
+        source = "\n\n".join(parts)
+        if cell := self.proposals.get(proposal_id):
+            cell.source = source
+            cell.metadata.update(review_status=review_status, status=status, evidence_ids=refs)
+            self.save()
+        else:
+            self.proposals[proposal_id] = self.note(source, kind="model_proposal", attribution="model",
+                                                    proposal_id=proposal_id, review_status=review_status,
+                                                    status=status, evidence_ids=refs)
+
     def read_notebook(self, *, offset, limit, cell_id=None, source_budget):
         def describe(cell, index, source_offset, source_length):
             meta = cell.metadata
             end = source_offset + source_length
             entry = dict(index=index, cell_id=cell.id, cell_type=cell.cell_type,
                          source=cell.source[source_offset:end], source_truncated=end < len(cell.source))
-            for key in ("kind", "origin", "execution_id", "status", "evidence_id", "evidence_ids", "partial_result"):
+            for key in ("kind", "origin", "execution_id", "status", "evidence_id", "evidence_ids",
+                        "partial_result", "review_status"):
                 if key in meta:
                     entry[key] = meta[key]
             if cell.cell_type == "code":
@@ -147,17 +177,29 @@ class ResearchNotebook:
     def finish(self, report):
         manifest = self.manifest
         self.book.metadata.update(status=report["status"], reason=report["reason"])
-        references = "[Run configuration](workflow.json) · [Design](design.json) · [Run record](report.json)"
+        references = "[Run configuration](workflow.json) · [Design](design.json)"
         status = f"**Run status: {report['status']}**"
         for field, review_status in (
             ("accepted_proposal", "accepted"), ("unreviewed_proposal", "unreviewed"),
             ("pending_proposal", "pending"), ("returned_proposal", "returned for analysis"),
         ):
-            if report.get(field):
+            if proposal := report.get(field):
                 status += f" · Scientific review: {review_status}"
+                pid = report["proposal_id"] or (report.get("last_review") or {}).get("proposal_id")
+                self.record_proposal(pid, proposal, review_status, report["status"], verified=report["evidence"])
                 break
-        if report["status"] in {"FAILED", "HUMAN_REQUIRED"}:
+        if report["status"] in {"FAILED", "HUMAN_REQUIRED", "BUDGET_EXHAUSTED"}:
             status += f"\n\n{report['reason']}"
+        if summary := report.get("summary"):
+            self.book.metadata["finalization_status"] = summary["status"]
+            if summary["status"] == "completed":
+                refs = [key for key in summary["evidence"] if key in self.evidence]
+                links = " · ".join(f"[{self.evidence[key]}](#evidence-{key})" for key in refs)
+                self.note(summary["text"] + ("\n\n" + links if links else ""), kind="budget_synthesis",
+                          attribution="model", status=report["status"], review_status="unreviewed",
+                          evidence_ids=refs)
+            else:
+                status += "\n\nBudget synthesis incomplete. Recorded results are retained."
         replay = ""
         if self.executions:
             bindings = " Also set `BDA_METADATA` to the recorded metadata CSV." if manifest["format"] == "h5ad" else ""
