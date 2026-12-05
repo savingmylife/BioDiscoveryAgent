@@ -6,18 +6,18 @@
 
 ## 自主运行
 
-从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。`--use-configured-model` 启用 SDK；缺省 `restricted` 还要求审批将发送给该服务的完整请求。使用 `--approve-disclosure` 在本地审阅请求和图像，再用审批 ID 批准。仅在已明确授权全部选定运行数据外发时使用 `--disclosure authorized`。
+从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。`--use-configured-model` 显式授权向已配置的服务发送研究数据及结果。调用者负责在启动前确认所选数据可以发送给该服务。
 
 ```bash
 python -m biodiscovery.agent example/covid19.rds "outputs/covid19-auto-$(date +%Y%m%d-%H%M%S)" \
-  --research example/covid19.research.json --use-configured-model --approve-disclosure
+  --research example/covid19.research.json --use-configured-model
 ```
 
-RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和生效的资源限制。隔离失败时终端显示启动原因。R 内核使用只读输入、独立网络命名空间、受限目录和清理后的环境。已授权全部所选运行数据外发时，可显式选择逐 cell 审批的 `--mode reviewed`。H5AD 入口保留 `trusted` 元数据操作。
+RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和生效的资源限制。隔离失败时终端显示启动原因。R 内核使用只读输入、独立网络命名空间、受限目录和清理后的环境。`--mode reviewed` 对本地 R 执行逐 cell 审批。H5AD 入口保留 `trusted` 元数据操作。
 
 V2.3 无需打开新的发现开关。模型从本轮能力索引和同一 R 会话的简要运行信息选择工具。包清单、文档和对象结构由模型按需读取。[能力发现和长程 CLI 示例](development/2026-12-06-v2.3-capability-discovery.md)
 
-普通 R 错误、查询错误和可恢复输出限制留在运行记录中，R 会话保留。经外发策略批准后才向模型返回。超时、内核退出和安全违规停止运行。授权模式中的文献检索需要通过 `--literature` 单独启用。
+普通 R 错误、查询错误和可恢复输出限制进入运行记录和模型反馈，R 会话保留。超时、内核退出和安全违规停止运行。文献检索需要通过 `--literature` 单独启用。
 
 ## 模型资源配置
 

@@ -1,4 +1,4 @@
-import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -44,12 +44,8 @@ def local_help(package, topic):
                      "enable a locally installed isolated Seurat R kernel")
 class CapabilityIntegration(unittest.TestCase):
     def test_live_capabilities_and_hundred_request_research_loop(self):
-        requests, approvals = [], []
+        requests = []
         fixture_errors = []
-
-        def approval(record, payload):
-            approvals.append(record)
-            return True
 
         def respond(request):
             payload = json.loads(request.content)
@@ -57,7 +53,6 @@ class CapabilityIntegration(unittest.TestCase):
             turn = len(requests)
             context = json.loads(payload["messages"][0]["content"])
             canonical = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
-            self.assertEqual(hashlib.sha256(canonical.encode()).hexdigest(), approvals[-1]["content_sha256"])
             for assistant, feedback in zip(payload["messages"][1::2], payload["messages"][2::2]):
                 self.assertEqual((assistant["role"], feedback["role"]), ("assistant", "user"))
                 self.assertEqual([b["id"] for b in assistant["content"] if b["type"] == "tool_use"],
@@ -74,7 +69,6 @@ class CapabilityIntegration(unittest.TestCase):
 
             if turn == 100:
                 self.assertNotIn("tools", payload)
-                self.assertEqual(approvals[-1]["source"]["phase"], "finalization")
                 self.assertEqual(context["proposal"]["review_state"], "Model proposal returned for analysis")
                 self.assertIn("E01", [item["id"] for item in context["evidence"]])
                 return reply([dict(type="text", text="Retained the synthetic evidence and the open comparison.")],
@@ -194,7 +188,7 @@ class CapabilityIntegration(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp, patch.dict(os.environ, {
             "BDA_CONTEXT_CHARS": "22000", "BDA_OUTPUT_CHARS": "1400",
-        }):
+        }), patch("sys.stdin", io.StringIO()), patch("builtins.input", side_effect=AssertionError("Unexpected prompt")):
             root = Path(tmp)
             dataset = root / "synthetic.rds"
             kernel = os.environ["BDA_TEST_R_KERNEL"]
@@ -207,14 +201,13 @@ class CapabilityIntegration(unittest.TestCase):
                            http_client=httpx.Client(transport=httpx.MockTransport(transport))) as gateway.client:
                 report = run_study(dataset, end, "Check long-horizon research engineering", {}, gateway,
                                    mode="isolated", kernel=kernel, budget=100, finalization_budget=2,
-                                   no_skills=True, approve_disclosure=approval)
+                                   no_skills=True)
             if fixture_errors:
                 raise fixture_errors[0]
             self.assertEqual(report["status"], "BUDGET_EXHAUSTED",
                              f"{report['reason']} after {len(requests)} requests")
             self.assertEqual(report["summary"]["status"], "completed")
             self.assertEqual(len(requests), 100)
-            self.assertEqual(len(approvals), 100)
             self.assertEqual(json.loads((end / "usage.json").read_text())["calls"], 100)
             self.assertEqual(digest(dataset), original)
             notebook = nbformat.read(end / "research.ipynb", as_version=4)

@@ -14,7 +14,7 @@ from langgraph.graph import END, START, StateGraph
 
 from .model import (
     ABANDON, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
-    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, DisclosureRequired, ModelProtocolError, ModelResponse,
+    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
     append_model_trace, append_trace, exchange_messages, redact_credentials,
     retryable_request,
 )
@@ -658,9 +658,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 for call in actions
             ) or len({call["id"] for call in actions}) != len(actions):
                 raise ModelProtocolError("Malformed tool calls or duplicate call IDs", usage, response=response)
-        except DisclosureRequired as error:
-            return dict(status="HUMAN_REQUIRED", reason=str(error), stop_phase="model_disclosure",
-                        error_type=type(error).__name__)
         except KeyboardInterrupt:
             return dict(status="HUMAN_REQUIRED", calls=attempt, usage=[*state["usage"], usage],
                         reason="Model request interrupted", stop_phase="model_request", error_type="KeyboardInterrupt")

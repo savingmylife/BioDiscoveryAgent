@@ -14,7 +14,7 @@ existing question, including resolving it, use operation=update and its original
 Execute a cell in the persistent R kernel. obj is a Seurat object; design contains the declared
 field names and groups. Inspect authorized data as needed. Choose any suitable R plotting method.
 Inline plots and supported new or modified files in the working directory are archived automatically.
-List files explicitly if needed. Eligible PNGs can be displayed subject to disclosure approval.
+List files explicitly if needed. Eligible PNGs can be included in model feedback.
 Variables persist after ordinary errors.
 
 ## recovery

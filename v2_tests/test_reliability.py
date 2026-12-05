@@ -10,7 +10,7 @@ from anthropic import Anthropic
 
 from biodiscovery.agent import run_study
 from biodiscovery.v2.artifacts import SCAN_ENTRIES, archive_file, scan_files
-from biodiscovery.v2.model import ConfiguredModel, Disclosure, DisclosureRequired, READ_NOTEBOOK
+from biodiscovery.v2.model import ConfiguredModel
 
 
 def reply(content, stop="tool_use"):
@@ -23,7 +23,7 @@ def tool(name, args, key=None):
 
 
 class ReliabilityTests(unittest.TestCase):
-    def study(self, responses, *, budget, reserve, disclosure="authorized", approve=None):
+    def study(self, responses, *, budget, reserve):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
         root = Path(temporary.name)
@@ -41,8 +41,7 @@ class ReliabilityTests(unittest.TestCase):
         with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                        http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
             report = run_study(data, root / "run", "Check a synthetic design", {}, gateway, no_skills=True,
-                               budget=budget, finalization_budget=reserve, disclosure=disclosure,
-                               approve_disclosure=approve)
+                               budget=budget, finalization_budget=reserve)
         return report, root / "run", requests
 
     def test_pending_proposal_uses_reserved_call_for_critic(self):
@@ -80,64 +79,6 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(report["status"], "PARTIAL")
         self.assertEqual([request["max_tokens"] for request in requests], [3000, 6000, 3000, 2500])
         self.assertTrue(all("output_config" not in request for request in requests))
-
-    def test_restricted_blocks_default_and_unapproved_synthesis_without_using_budget(self):
-        report, run, requests = self.study([], budget=2, reserve=1, disclosure="restricted")
-        self.assertEqual((report["status"], report["stop_phase"], requests), ("HUMAN_REQUIRED", "model_disclosure", []))
-        self.assertEqual(json.loads((run / "usage.json").read_text())["calls"], 0)
-
-        approved = []
-        def approve(record, payload):
-            approved.append(record)
-            return record["source"]["phase"] == "research"
-
-        report, run, requests = self.study([
-            lambda _: reply([dict(type="text", text="Public fixture.")], "end_turn"),
-        ], budget=2, reserve=1, disclosure="restricted", approve=approve)
-        self.assertEqual(report["summary"]["error_type"], "DisclosureRequired")
-        self.assertEqual(len(requests), 1)
-        self.assertNotEqual(approved[0]["content_sha256"], approved[1]["content_sha256"])
-        self.assertEqual(approved[1]["source"]["run_id"], report["run_id"])
-        self.assertIn("dataset_sha256", approved[1]["source"])
-        self.assertEqual(json.loads((run / "usage.json").read_text())["calls"], 1)
-
-    def test_disclosure_binds_history_images_critic_and_target_to_exact_request(self):
-        requests = []
-        challenges = []
-        def serve(request):
-            requests.append(json.loads(request.content))
-            return reply([dict(type="text", text="Fixture.")], "end_turn")
-
-        def approve(record, _):
-            challenges.append(record)
-            return len(challenges) == 1
-
-        gateway = object.__new__(ConfiguredModel)
-        gateway.name = "fixture"
-        gateway.disclosure = Disclosure("restricted", {"run_id": "fixture"}, approve)
-        with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
-                       http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
-            gateway.turn({"phase": "research"}, [READ_NOTEBOOK], None)
-            gateway.turn({"phase": "research"}, [READ_NOTEBOOK], None)
-            call = tool("read_notebook", {})
-            feedback = dict(type="tool_result", tool_use_id=call["id"], content=[
-                dict(type="text", text="SYNTHETIC_PRIVATE_OUTPUT_ERROR_MEMORY"),
-                dict(type="image", source=dict(type="base64", media_type="image/png", data="dGVzdA==")),
-            ])
-            exchange = dict(blocks=[call], replies=[dict(call=call, result=feedback)])
-            with self.assertRaises(DisclosureRequired):
-                gateway.turn({"phase": "research"}, [READ_NOTEBOOK], exchange)
-            with self.assertRaises(DisclosureRequired):
-                gateway.turn({"phase": "critic", "proposal": "SYNTHETIC_PRIVATE_PROPOSAL"}, [READ_NOTEBOOK], None)
-            with self.assertRaises(DisclosureRequired):
-                gateway.summarize({"notes": ["SYNTHETIC_PRIVATE_NOTE"]}, audit=None, output_tokens=3000)
-            gateway.client.base_url = "http://other.invalid"
-            with self.assertRaises(DisclosureRequired):
-                gateway.turn({"phase": "research"}, [READ_NOTEBOOK], None)
-        self.assertEqual(len(requests), 2)
-        self.assertEqual(challenges[0]["content_sha256"], challenges[-1]["content_sha256"])
-        self.assertNotEqual(challenges[0]["approval_id"], challenges[-1]["approval_id"])
-        self.assertNotIn("SYNTHETIC_PRIVATE", json.dumps(requests))
 
     def test_native_short_references_and_bounded_memory(self):
         note = dict(kind="finding", question_id="Q01", text="Fixture evidence remains incomplete. " * 11)

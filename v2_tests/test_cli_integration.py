@@ -73,13 +73,19 @@ class CliIntegration(unittest.TestCase):
 
             def configured_model():
                 self.assertIn("may be sent to the configured model service", stderr.getvalue())
-                self.assertIn("without per-request approval", stderr.getvalue())
+                self.assertIn("Confirm that the selected data may be sent", stderr.getvalue())
                 return driver
+
+            with patch("biodiscovery.agent.ConfiguredModel") as model, redirect_stderr(stderr):
+                with self.assertRaises(SystemExit) as error:
+                    main([str(dataset), str(root / "unauthorized"), "--research-goal", "Inspect metadata"])
+                self.assertEqual(error.exception.code, 2)
+                model.assert_not_called()
+            self.assertFalse((root / "unauthorized").exists())
 
             with patch("biodiscovery.agent.ConfiguredModel", side_effect=configured_model), redirect_stderr(stderr):
                 status = main([str(dataset), str(root / "run"), "--mode", "trusted",
-                               "--research-goal", "Inspect obj@meta.data", "--use-configured-model",
-                               "--disclosure", "authorized"])
+                               "--research-goal", "Inspect obj@meta.data", "--use-configured-model"])
         self.assertEqual(status, 0)
         self.assertEqual(driver.turns[0][0]["goal"], "Inspect obj@meta.data")
 
@@ -340,8 +346,7 @@ class CovidRun08Integration(unittest.TestCase):
                            http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
                 report = run_study(repo / "example/covid19.rds", run, "Exercise autonomous exploration", design, model,
                                    mode="isolated", kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"],
-                                   budget=len(steps), finalization_budget=0, limits=Limits(memory_mb=4096),
-                                   disclosure="authorized")
+                                   budget=len(steps), finalization_budget=0, limits=Limits(memory_mb=4096))
             usage = json.loads((run / "usage.json").read_text())
             book = nbformat.read(run / "research.ipynb", as_version=4)
             nbformat.validate(book)
@@ -842,8 +847,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                                     constraints="Use aggregate values", design=design))
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
                 exit_code = main([str(self.data), str(self.run), "--research", str(config), "--kernel", self.kernel,
-                                  "--mode", "reviewed", "--use-configured-model", "--no-skills",
-                                  "--disclosure", "authorized"])
+                                  "--mode", "reviewed", "--use-configured-model", "--no-skills"])
         self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
         self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
         second_context = json.loads(requests[1]["messages"][0]["content"])
@@ -986,7 +990,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                        http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
             report = run_study(self.data, self.run, "Check authorised aggregate labels", design, model,
                                mode="reviewed", approve=lambda *args: True, kernel=self.kernel, budget=4,
-                               finalization_budget=0, disclosure="authorized")
+                               finalization_budget=0)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertEqual(len(requests), 4)
         first_context = requests[0]["messages"][0]["content"]
@@ -1025,8 +1029,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             http_client=httpx.Client(transport=httpx.MockTransport(respond)),
         ) as model.client:
             report = run_study(self.data, self.run, "Inspect obj@meta.data", {}, model, mode="reviewed",
-                               approve=lambda *args: True, kernel=self.kernel, budget=4, finalization_budget=0,
-                               disclosure="authorized")
+                               approve=lambda *args: True, kernel=self.kernel, budget=4, finalization_budget=0)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertNotIn(secret, json.dumps(requests))
         self.assertNotIn(secret, (self.run / "model_turns.jsonl").read_text())
@@ -1268,46 +1271,6 @@ class InitialObservationIntegration(unittest.TestCase):
 @unittest.skipUnless(os.getenv("BDA_TEST_ISOLATED") and os.getenv("BDA_TEST_R_KERNEL"),
                      "enable the isolated test with a local Seurat kernelspec and working isolation backend")
 class IsolatedCliTest(unittest.TestCase):
-    def test_restricted_r_output_error_and_image_do_not_reach_sdk(self):
-        requests, screened = [], []
-
-        def respond(request):
-            requests.append(json.loads(request.content))
-            code = ('cat("SYNTHETIC_PRIVATE_OUTPUT"); img <- tempfile(fileext=".png"); png(img); plot(1:3); '
-                    'invisible(dev.off()); IRdisplay::display_png(file=img); stop("SYNTHETIC_PRIVATE_ERROR")')
-            return httpx.Response(200, json=dict(id="msg", type="message", role="assistant", model="fixture",
-                stop_reason="tool_use", content=[dict(type="tool_use", id="r", name="execute_r",
-                input=dict(code=code, purpose="Exercise output release."))], usage=dict(input_tokens=11, output_tokens=5)))
-
-        def approve(record, payload):
-            screened.append((record, payload))
-            return len(screened) == 1
-
-        with tempfile.TemporaryDirectory() as tmp:
-            root = Path(tmp)
-            dataset = root / "fixture.rds"
-            kernel = os.environ["BDA_TEST_R_KERNEL"]
-            create_seurat_fixture(dataset, kernel)
-            model = object.__new__(ConfiguredModel)
-            model.name = "fixture"
-            with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
-                           http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
-                report = run_study(dataset, root / "run", "Exercise a restricted fixture", {}, model,
-                                   mode="isolated", kernel=kernel, no_skills=True, budget=3,
-                                   approve_disclosure=approve)
-        self.assertEqual((report["status"], report["stop_phase"]), ("HUMAN_REQUIRED", "model_disclosure"))
-        self.assertEqual(len(requests), 1)
-        self.assertEqual(len(screened), 2)
-        self.assertNotIn("SYNTHETIC_PRIVATE", json.dumps(requests))
-        blocked = screened[1][1]
-        self.assertIn("SYNTHETIC_PRIVATE_OUTPUT", json.dumps(blocked))
-        self.assertIn("SYNTHETIC_PRIVATE_ERROR", json.dumps(blocked))
-        self.assertTrue(any(item["type"] == "image" for msg in blocked["messages"] if isinstance(msg["content"], list)
-                            for block in msg["content"] if block["type"] == "tool_result"
-                            for item in block["content"] if isinstance(block["content"], list)))
-        evidence, = report["evidence"].values()
-        self.assertTrue(evidence["partial_result"])
-
     def test_covid19_autonomous_session_recovers_after_errors_and_capture_limit(self):
         repo = Path(__file__).resolve().parents[1]
         dataset = repo / "example/covid19.rds"

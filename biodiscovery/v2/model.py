@@ -210,37 +210,6 @@ class ModelProtocolError(ValueError):
         self.response = response
 
 
-class DisclosureRequired(Exception):
-    """No request was sent to the configured service."""
-
-
-class Disclosure:
-    def __init__(self, mode, source, approve=None):
-        self.mode = mode
-        self.source = source
-        self.approve = approve
-        self.approved = set()
-
-    def authorize(self, destination, payload, audit):
-        if self.mode == "authorized":
-            return
-        context = json.loads(payload["messages"][0]["content"])
-        source = {**self.source, "phase": context.get("phase", "finalization")}
-        content = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
-        record = dict(destination=destination, model=payload["model"], source=source,
-                      content_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest())
-        approval_id = hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
-        record["approval_id"] = approval_id
-        if approval_id not in self.approved:
-            if self.approve is None or self.approve(json.loads(json.dumps(record)), json.loads(content)) is not True:
-                if audit:
-                    audit("disclosure_blocked", record)
-                raise DisclosureRequired("Model request requires approval for the exact disclosure and destination.")
-            self.approved.add(approval_id)
-            if audit:
-                audit("disclosure_approved", record)
-
-
 def retryable_request(error):
     status = getattr(error, "status_code", 0) or 0
     return (isinstance(error, (ModelProtocolError, APIConnectionError, APIResponseValidationError))
@@ -297,18 +266,10 @@ class ConfiguredModel:
 
     def _request(self, payload, audit):
         payload = redact_credentials(payload)
-        disclosure = getattr(self, "disclosure", None)
-        if disclosure is None:
-            raise DisclosureRequired("Configure model disclosure before sending a request.")
-        client = self.client
-        destination = str(client.base_url)
-        disclosure.authorize(destination, payload, audit)
-        if client is not self.client or destination != str(client.base_url):
-            raise DisclosureRequired("Model destination changed after disclosure authorization.")
         if audit:
             audit("request", payload)
         try:
-            msg = client.messages.create(**payload)
+            msg = self.client.messages.create(**payload)
         except Exception as exc:
             if audit:
                 audit("request_error", {"type": type(exc).__name__, "status": getattr(exc, "status_code", None)})
