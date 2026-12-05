@@ -142,7 +142,7 @@ class CliIntegration(unittest.TestCase):
             book = nbformat.read(root / "run" / "research.ipynb", as_version=4)
             nbformat.validate(book)
             self.assertEqual(book.metadata.status, "HUMAN_REQUIRED")
-            self.assertTrue(any(c.metadata.kind == "execution_refused" for c in book.cells))
+            self.assertIn("This R cell needs human approval", book.cells[-1].source)
             self.assertTrue(all(c.cell_type == "markdown" for c in book.cells))
             self.assertEqual(json.loads((root/"run"/"report.json").read_text())["status"], "HUMAN_REQUIRED")
 
@@ -193,7 +193,7 @@ class LaunchFailureIntegration(unittest.TestCase):
                         book = nbformat.read(run / "research.ipynb", as_version=4)
                         nbformat.validate(book)
                         self.assertEqual(book.metadata.status, "INITIALIZING")
-                        self.assertIn("Check startup", book.cells[0].source)
+                        self.assertEqual(book.cells, [])
                         raise message
 
                     with ExitStack() as stack:
@@ -579,8 +579,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(memory.read_memory(execution_id)["content"]["evidence_id"], key)
             self.assertEqual(cells[evidence["cell_id"]].metadata.evidence_id, key)
             self.assertEqual((self.run / evidence["script"]).read_text(), cells[evidence["cell_id"]].source)
-        self.assertEqual(cells[original["source"]["cell_id"]].metadata.version, 1)
-        self.assertEqual(cells[latest["source"]["cell_id"]].metadata.version, 2)
+        self.assertEqual(original["source"]["database"], "memory.sqlite")
+        self.assertEqual(latest["source"]["database"], "memory.sqlite")
+        self.assertFalse(any(cell.metadata.get("kind") == "model_research_note" for cell in cells.values()))
         failed = memory.read_memory(reply(5)["execution_id"])
         self.assertEqual(failed["status"], "code_error")
         self.assertEqual(failed["content"]["evidence_id"], reply(5)["evidence_id"])
@@ -601,6 +602,152 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual([cell.metadata.status for cell in cells], ["completed", "code_error"])
         self.assertEqual(cells[-1].outputs[-1].output_type, "error")
         self.assertEqual(notebook.metadata.status, "FAILED")
+
+    def test_notebook_narrative_is_written_as_research_happens(self):
+        def read_book():
+            return nbformat.read(self.run / "research.ipynb", as_version=4)
+
+        opening = "# Sample assignments in a synthetic study\n\n## Is a sample-level comparison feasible?\n\n" \
+                  "Check which cells have sample assignments before attempting a group comparison."
+        inspection = 'sample_ids <- obj[[design$unit_field]][, 1]; cat("Missing sample IDs:", sum(is.na(sample_ids)))'
+        check = 'cat("Assigned cells:", sum(!is.na(sample_ids))); stopifnot(!anyNA(sample_ids))'
+        repair = (
+            'assigned <- sample_ids[!is.na(sample_ids)]; cat("Observed samples:", length(unique(assigned))); '
+            'write.csv(as.data.frame(table(assigned)), "sample-coverage.csv", row.names=FALSE); '
+            'barplot(table(assigned), ylab="Assigned cells")'
+        )
+
+        def first_batch(ctx):
+            self.assertEqual([cell.cell_type for cell in read_book().cells], ["code", "code"])
+            return [
+                ("write_markdown", dict(markdown=opening)),
+                ("execute_r", dict(purpose="Inspect sample coverage.", code=inspection, files=[])),
+                ("execute_r", dict(purpose="Check the complete-case requirement.", code=check, files=[])),
+            ]
+
+        def inspect_notebook(ctx):
+            self.assertEqual(len(ctx["evidence"]), 2)
+            return "read_notebook", dict(offset=2, limit=3)
+
+        def read_title(ctx):
+            cells = model.reply()["cells"]
+            self.assertEqual(cells[0]["kind"], "model_markdown")
+            self.assertEqual(cells[1]["status"], "completed")
+            self.assertNotIn("outputs", cells[1])
+            self.assertEqual(model.reply()["next_offset"], 5)
+            return "read_notebook", dict(cell_id=cells[0]["cell_id"], offset=2, limit=24)
+
+        def change_direction(ctx):
+            result = model.reply()
+            self.assertEqual(result["cell"]["source"], opening[2:26])
+            self.assertEqual(result["next_offset"], 26)
+            book = read_book()
+            self.assertEqual(book.cells[2].source, opening)
+            error = [c for c in book.cells if c.cell_type == "code"][-1]
+            self.assertEqual(error.metadata.status, "code_error")
+            self.assertTrue(any(output.output_type == "error" for output in error.outputs))
+            partial, = [key for key, item in ctx["evidence"].items() if item.get("partial_result")]
+            coverage, = [key for key, item in ctx["evidence"].items() if not item.get("partial_result")]
+            self.assertIn("Missing sample IDs: 1", ctx["evidence"][coverage]["excerpt"])
+            self.assertIn("Assigned cells: 9", ctx["evidence"][partial]["excerpt"])
+            self.assertIn("Evidence covers output produced before the R error", book.cells[-1].source)
+            return [
+                ("write_research_notes", dict(notes=[dict(kind="limitation", evidence_ids=[coverage],
+                                                         text="Sample assignment is incomplete.")])),
+                ("write_markdown", dict(markdown="## Coverage among assigned cells\n\n"
+                    "One cell was unassigned and the complete-case check failed. Describe the assigned subset.",
+                    evidence_ids=[coverage, partial])),
+                ("execute_r", dict(purpose="Describe observed samples in the assigned subset.",
+                                   code=repair, files=["sample-coverage.csv"])),
+            ]
+
+        def conclude(ctx):
+            self.assertNotIn("Invalid evidence citation", "\n".join(
+                cell.source for cell in read_book().cells if cell.cell_type == "markdown"
+            ))
+            subset, = [key for key, item in ctx["evidence"].items() if "Observed samples:" in item["excerpt"]]
+            self.assertIn("Observed samples: 5", ctx["evidence"][subset]["excerpt"])
+            return [
+                ("write_markdown", dict(markdown="## What the coverage check establishes\n\n"
+                    "Five samples are represented in the assigned subset. Group comparability remains open "
+                    "because sample coverage and replication by group still need to be checked.", evidence_ids=[subset])),
+                ("propose_finish", dict(status="PARTIAL", outcome="DESCRIPTIVE", evidence=[subset],
+                    interpretation="Describe the five observed samples in the assigned subset.",
+                    limitations="Assignment and replication by group require separate checks.")),
+            ]
+
+        class NotebookActions(Actions):
+            def turn(self, ctx, tools, last):
+                self.turns.append((ctx, tools, last))
+                actions = next(self.actions)(ctx)
+                if isinstance(actions, tuple):
+                    actions = [actions]
+                return [dict(type="tool_use", id=f"call-{len(self.turns)}-{i}", name=name, input=args)
+                        for i, (name, args) in enumerate(actions)], None
+
+            def reply(self):
+                last = self.turns[-1][2]
+                if isinstance(last, list):
+                    last, = last
+                return json.loads(last["result"]["content"])
+
+        model = NotebookActions([
+            first_batch, inspect_notebook, read_title, change_direction,
+            action("write_markdown", markdown="Invalid evidence citation", evidence_ids=["foreign"]),
+            conclude,
+        ])
+        live = []
+
+        def approve(code, purpose, files):
+            live.append(read_book())
+            return True
+
+        report = run_study(self.data, self.run, "Assess readiness for a sample-level comparison", {"unit_field": "sample"},
+                           model, kernel=self.kernel, mode="reviewed", no_skills=True, approve=approve,
+                           background="Synthetic Seurat fixture with sample assignments and missing metadata.")
+        self.assertEqual(report["status"], "PARTIAL", report["reason"])
+        self.assertEqual(len(model.turns), 6)
+        self.assertEqual(live[0].cells[-1].source, opening)
+        self.assertEqual(live[2].cells[-1].metadata.kind, "model_markdown")
+        self.assertIn("complete-case check failed", live[2].cells[-1].source)
+        book = read_book()
+        nbformat.validate(book)
+        analyses = [cell for cell in book.cells if cell.metadata.get("origin") == "model"]
+        self.assertEqual([cell.source for cell in analyses], [inspection, check, repair])
+        self.assertEqual([cell.metadata.execution_number for cell in analyses], [3, 4, 5])
+        for cell in analyses:
+            self.assertEqual((self.run / cell.metadata.script).read_text(), cell.source)
+        author_cells = [cell for cell in book.cells if cell.metadata.get("kind") == "model_markdown"]
+        self.assertEqual(len(author_cells), 3)
+        self.assertLess(book.cells.index(analyses[1]), book.cells.index(author_cells[1]))
+        self.assertLess(book.cells.index(author_cells[1]), book.cells.index(analyses[2]))
+        self.assertLess(book.cells.index(analyses[2]), book.cells.index(author_cells[2]))
+        for key in author_cells[1].metadata.evidence_ids:
+            self.assertIn(f"](#evidence-{key})", author_cells[1].source)
+            self.assertTrue(any(f'id="evidence-{key}"' in cell.source for cell in book.cells))
+        self.assertIn("## What the coverage check establishes", author_cells[-1].source)
+        self.assertIn("Scientific review: unreviewed", book.cells[-1].source)
+        links = book.cells[book.cells.index(analyses[-1]) + 1]
+        self.assertIn("[sample-coverage.csv](artifacts/", links.source)
+        self.assertTrue(any("image/png" in out.get("data", {}) for out in analyses[-1].outputs))
+        self.assertNotIn("Sample assignment is incomplete.", "\n".join(cell.source for cell in book.cells))
+        self.assertEqual(len(report["research_notes"]), 1)
+        self.assertEqual(digest(self.data), self.original)
+
+        replay = self.root / "narrative-replay"
+        replay.mkdir()
+        replay_book = read_book()
+        env = dict(PATH="/usr/bin:/bin", HOME=str(replay), LANG="C.UTF-8",
+                   BDA_DATASET=str(self.data), BDA_DESIGN=str(self.run / "design.json"))
+        original = digest(self.run / "research.ipynb")
+        NotebookClient(replay_book, kernel_name=self.kernel, timeout=30, allow_errors=True).execute(
+            cwd=str(replay), env=env,
+        )
+        replay_cells = {cell.id: cell for cell in replay_book.cells}
+        self.assertTrue(any(out.output_type == "error" for out in replay_cells[analyses[1].id].outputs))
+        self.assertIn("Observed samples: 5", replay_cells[analyses[2].id].outputs[0].text)
+        self.assertEqual(digest(self.run / "research.ipynb"), original)
+        nbformat.write(replay_book, replay / "replay.ipynb")
 
     def test_offline_sdk_first_action_and_notebook_replay_in_a_new_directory(self):
         design = dict(unit_field="sample", group_field="arm", reference="private-ref",
@@ -674,6 +821,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertTrue(first["system"].startswith("# Identity and Objective\n\nYou are BioDiscoveryAgent"))
         self.assertIn("\n- Investigate the actual data before drawing conclusions.", first["system"])
         self.assertIn("# Autonomy and Completion", first["system"])
+        core = prompt("system.research", preserve_layout=True, untrusted="data")
+        self.assertEqual(first["system"], core + "\n\n# Research Notebook\n\n"
+                         + prompt("notebook.guidance", preserve_layout=True))
         for payload in requests[:-1]:
             self.assertEqual(payload["system"], first["system"])
         self.assertEqual(requests[-1]["system"], prompt("system.critic", untrusted="data"))
@@ -706,11 +856,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(script.read_text(), cell.source)
             self.assertEqual(digest(script), cell.metadata.script_sha256)
         self.assertEqual(notebook.metadata.status, "COMPLETED")
-        proposal = next(c for c in notebook.cells if c.metadata.get("kind") == "model_proposal")
-        self.assertIn("The cell count stayed stable", proposal.source)
-        self.assertIn('<a id="model-interpretation"></a>', notebook.cells[-1].source)
-        self.assertIn("The cell count stayed stable", notebook.cells[-1].source)
+        self.assertNotIn("The cell count stayed stable", "\n".join(cell.source for cell in notebook.cells))
         report = json.loads((self.run / "report.json").read_text())
+        self.assertEqual(report["accepted_proposal"]["interpretation"], "The cell count stayed stable.")
         key, = report["evidence"]
         self.assertEqual(cells[-1].metadata.evidence_id, key)
         rec = report["evidence"][key]
@@ -734,11 +882,9 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             metadata = json.loads(text["text"])
             returned = metadata.get("attached_image", metadata)
             self.assertEqual(returned["artifact_id"], item["artifact_id"])
-        for item in rec["files"]:
-            self.assertIn(f"]({item['path']})", notebook.cells[-1].source)
-        self.assertIn(f"![Archived figure 1]({named['path']})", "\n".join(
-            cell.source for cell in notebook.cells if cell.metadata.get("kind") == "archived_figures"
-        ))
+        sources = next(cell for cell in notebook.cells if cell.metadata.get("kind") == "execution_sources")
+        self.assertIn(f'id="evidence-{key}"', sources.source)
+        self.assertIn(f"![Recorded figure 1]({named['path']})", sources.source)
         blocked_mime = requests[4]["messages"][-1]["content"][0]
         self.assertTrue(blocked_mime["is_error"])
         self.assertIn("Raw notebook MIME is local", blocked_mime["content"])

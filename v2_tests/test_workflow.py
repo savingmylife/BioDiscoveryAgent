@@ -62,6 +62,31 @@ class WorkflowTests(unittest.TestCase):
     def study(self, model, **kwargs):
         return run_study(self.dataset, self.out, "Assess collection depth", DESIGN, model, **kwargs)
 
+    def test_notebook_tools_only_append_markdown_and_read_current_run(self):
+        title = "# Collection depth"
+
+        def attempt_edit(ctx):
+            book = nbformat.read(self.out / "research.ipynb", as_version=4)
+            return "write_markdown", {"markdown": "Replacement", "cell_id": book.cells[0].id}
+
+        model = Actions([
+            action("write_markdown", markdown=title), attempt_edit,
+            action("read_notebook", cell_id="foreign-cell"), action("read_notebook"), incomplete, accept,
+        ])
+        report = self.study(model, no_skills=True)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
+        self.assertTrue(model.turns[2][2]["result"]["is_error"])
+        self.assertTrue(model.turns[3][2]["result"]["is_error"])
+        reply = json.loads(model.turns[4][2]["result"]["content"])
+        cell, = reply["cells"]
+        self.assertEqual(cell["source"], title)
+        critic_tools = {tool["name"] for tool in model.turns[-1][1]}
+        self.assertIn("read_notebook", critic_tools)
+        self.assertNotIn("write_markdown", critic_tools)
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.cells[0].id, cell["cell_id"])
+        self.assertEqual(book.cells[0].source, title)
+
     def test_review_returns_to_analysis_and_preserves_question_version(self):
         def revise(ctx):
             return "set_question", dict(operation="update", question_id=next(iter(ctx["questions"])), question="How many units?",
@@ -92,7 +117,8 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["returned_proposal"]["limitations"], "No observation.")
         notebook = nbformat.read(self.out / "research.ipynb", as_version=4)
-        self.assertIn("No observation.", notebook.cells[-1].source)
+        self.assertIn("Run status: BUDGET_EXHAUSTED", notebook.cells[-1].source)
+        self.assertFalse(any(cell.metadata.get("kind") == "model_proposal" for cell in notebook.cells))
         self.assertFalse((self.out / "report.md").exists())
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-2][1]])
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-1][1]])
@@ -261,9 +287,7 @@ class WorkflowTests(unittest.TestCase):
         self.assertEqual((latest["version"], latest["reason"]), (2, "Narrow the wording."))
         self.assertEqual(latest["evidence_ids"], [refs["evidence"]])
         book = nbformat.read(self.out / "research.ipynb", as_version=4)
-        notes = [cell for cell in book.cells if cell.metadata.get("kind") == "model_research_note"]
-        self.assertEqual([cell.metadata.version for cell in notes], [1, 2])
-        self.assertTrue(all(cell.metadata.evidence_ids == [refs["evidence"]] for cell in notes))
+        self.assertFalse(any(cell.metadata.get("kind") == "model_research_note" for cell in book.cells))
         self.assertEqual(json.loads((self.out / "usage.json").read_text())["calls"], len(model.turns))
 
     def test_critic_can_use_last_call_for_lookup(self):

@@ -67,7 +67,7 @@ flowchart TD
 
 1. `decide` 向模型提供目标、当前科研状态、真实观察和剩余预算，接收完整的工具响应。
 2. `apply` 依次校验并执行工具调用，保存每项结果或失败原因。批内任一项失败时，后续项暂缓，由模型根据反馈决定是否重发。
-3. 更新状态及证据索引；模型显式提交的科研说明关联既有证据，记录到记忆和 Notebook。将有界工具反馈与当前状态传回模型。
+3. 更新状态及证据索引。结构化说明写入科研记忆，模型通过 Markdown 工具撰写 Notebook 正文，两类记录均可关联既有证据。将有界工具反馈与当前状态传回模型。
 4. 模型自行决定继续观察、分析、修正代码、使用 Skill、修订问题、检索文献、寻求人工信息或提交结论。
 
 以上为软件循环，不是固定科研步骤。第一轮可直接 `execute_r`，也可加载 Skill、提出问题等；允许零个 Skill、没有预先登记问题的探索或分析。科学问题及正式检验尽可能关联，但不得以未创建问题 ID 为由禁止实际数据观察或合理分析。不得自动执行某个疾病、数据集或基因的固定操作。
@@ -89,6 +89,8 @@ flowchart TD
 | `read_skill_resource` | `name`, `path`, `offset` | 安全、有界读取已加载 Skill 的脚本或参考资料 |
 | `read_artifact` | `evidence_id`, `name`（文件名或产物 ID）, `offset`, `limit`, `columns` | 从登记产物读取有限行列、文本或实际图像，并返回来源引用 |
 | `read_execution_output` | `execution_id`, `offset`, 可选 `format` | 按字符查询执行记录，包括普通失败的输出。完整 MIME 保存在本地 |
+| `write_markdown` | `markdown`，可选 `evidence_ids` | 在研究轮追加模型撰写的 Markdown。校验所引证据的归属和完整性 |
+| `read_notebook` | 可选 `cell_id`、`offset`、`limit` | 分页读取当前 Notebook 的单元目录或指定单元源文本。实际输出通过现有输出工具查询 |
 | `set_question` | `operation`、问题、理由、状态、问题 ID（更新时必填） | 用 `create` 创建，用 `update` 和原 ID 修订科学问题，不触发固定分析 |
 | `read_memory` | 可选 `record_id`, `version`, `question_id`, `kind`, `query`, `offset`, `limit` | 查询当前 run 的科研记录。按 ID 默认返回修订历史，否则取各记录的最新版本。分页返回摘要、来源和下一偏移 |
 | `write_research_notes` | `notes` | 独立记录或修订科研笔记，使用同一套证据校验和版本记录 |
@@ -100,7 +102,7 @@ trusted 路径仅允许既有可信元数据计算（`inspect_design`、`compare
 
 文献检索使用公开检索词。翻页时使用同一数据库和查询词，并传入上页的 `next_cursor`。期刊和标题过滤适用于三个数据库，原始命中数和分页位置在过滤前确定。统一记录保留 DOI、PMID、摘要及数据库来源。运行内 DOI 或 PMID 重复命中的页面仍归档，重复条目指向既有证据 ID。
 
-模型可用 `write_research_notes` 独立记录或修订，也可在计划执行的科研行动中附带可选的 `notes`。每条说明包含类型（发现、解释、假设、反证、局限）、简洁文本、可选问题 ID 和支持证据 ID。只引用本次行动之前已存在的证据；无证据的假设明确标记。Controller 验证后存为版本化科研记录并写入 Notebook。模型可在获得重要发现、反证或新假设时自主记录，Controller 不规定频率或额外发起模型请求。
+模型可用 `write_research_notes` 独立记录或修订，也可在计划执行的科研行动中附带可选的 `notes`。每条说明包含类型（发现、解释、假设、反证、局限）、简洁文本、可选问题 ID 和支持证据 ID。只引用本次行动之前已存在的证据；无证据的假设明确标记。Controller 验证后存为版本化科研记录。模型按叙事需要自行撰写 Notebook 正文，Controller 不自动复制结构化笔记。
 
 ### 4.2 上下文构建
 
@@ -171,13 +173,13 @@ LangGraph 状态记录运行阶段、当前行动、预算、近期历史、活�
 
 ### 8.1 生命周期
 
-run 目录建立后立即创建合法的 `research.ipynb`，包含研究目标、配置说明和状态。每次执行与显式科研说明发生后进行增量保存，尽量原子替换；正常错误、超时及可捕获异常保留真实输出、失败标记和已有 cell。即使没有执行 R 代码，也有可审查的运行状态 Notebook（有效 run 已创建的前提下）。用户无需启动 Notebook Server。
+run 目录建立后立即创建合法的 `research.ipynb`，在 metadata 记录运行状态。每次执行与模型写入 Markdown 时增量保存，尽量原子替换；正常错误、超时及可捕获异常保留真实输出、失败标记和已有 cell。即使没有执行 R 代码，也有可审查的运行状态 Notebook（有效 run 已创建的前提下）。用户无需启动 Notebook Server。
 
 记录层应与计算层解耦到足以独立创建、追加 Markdown、关联代码 cell、保存状态的程度；优先复用现有 nbformat/nbclient 对象，不另建执行器。引入 Markdown cell 后，执行编号不得依赖 `len(book.cells)`；使用独立、稳定的执行 ID/编号与实际 Notebook cell 索引，避免脚本错配。
 
-Notebook 展示：用户研究目标及设计说明；实际初始化代码与环境；模型显式提交的分析目的；实际执行 R code cell 与原始输出（包括真实图像及错误）；模型明确提供的解释/假设及证据引用；最终状态、结论与局限。不要记录或索取模型隐藏思维链，不为叙事强制增加模型请求，不在事后编造科学理由。没有解释就如实记录实际操作及输出。
+模型决定标题、章节、分析前的科学理由、分析后的解释和最终科学总结。Markdown 与 R 调用可在同一轮按顺序执行。模型只能追加 Markdown，科研代码、真实输出、图像、执行编号和证据标识由程序保存。Notebook 读工具提供有界的单元目录和源文本，Critic 可以读取并参考真实执行与结构化记录。Research Notebook Prompt 随正常研究轮发送，Core Scientific Prompt V0.2 原文保留。
 
-运行结束后，Notebook 总结既有科研笔记、结论和未解决问题。启用 `--summarize-on-budget-exhaustion` 后，预算耗尽允许额外发送一次纯总结请求，单独记录在审计日志和用量中。总结不调用工具，也不改变研究或评审状态。
+运行结束时只追加运行状态、来源链接和重放信息。结构化问题、笔记、提案、评审和证据继续写入 Memory、`report.json` 及适用的审计日志。显式开启 `--summarize-on-budget-exhaustion` 时，额外的独立总结只保存到 `report.json`，请求记录在审计日志和用量中。
 
 ### 8.2 重放与环境
 

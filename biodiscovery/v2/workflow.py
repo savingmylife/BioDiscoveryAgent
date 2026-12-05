@@ -11,7 +11,7 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
 from .model import (
-    EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, REVIEW,
+    EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
@@ -83,10 +83,6 @@ def verify(memory, root, key):
     return data
 
 
-def record_cell_id(key, version=1):
-    return f"{key}-v{version}"
-
-
 def memory_summary(record, run_id, excerpt_limit):
     key, version = record["id"], record["version"]
     kind, body = record["kind"], record["content"]
@@ -108,7 +104,7 @@ def memory_summary(record, run_id, excerpt_limit):
             source["evidence_id"] = key
             if "literature" in record["tags"]:
                 entry["kind"] = "literature"
-                source["cell_id"] = record_cell_id(key)
+                source["cell_id"] = f"{key}-v1"
         entry["operation"] = body["operation"]
         entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
         if "facts" in body and record["status"] != "output_restricted":
@@ -124,7 +120,7 @@ def memory_summary(record, run_id, excerpt_limit):
             entry["artifacts"] = [{name: item[name] for name in ("artifact_id", "name", "media_type")}
                                   for item in body["files"]]
     else:
-        source["cell_id"] = record_cell_id(key, version)
+        entry["source"] = dict(run_id=run_id, database="memory.sqlite")
         if kind == "hypothesis":
             entry.update(kind="question", question_status=body["status"], text=body["question"],
                          rationale=body["reason"])
@@ -288,8 +284,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     note_count = settings["context_notes"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE]),
-                      MEMORY, WRITE_NOTES, READ, OUTPUT, *([LITERATURE] if manifest.get("literature") else []),
-                      FINISH, REVIEW])
+                      MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE] if manifest.get("literature") else []),
+                      FINISH, WRITE_MARKDOWN, REVIEW])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     schemas["read_artifact"]["properties"]["limit"]["maximum"] = settings["page_rows"]
     schemas["read_memory"]["properties"]["limit"]["maximum"] = settings["memory_page_records"]
@@ -297,6 +293,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     skill_size = settings["skill_chars"]
     image_bytes = runtime.limits.image_mb << 20
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
+    schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
     run_id = manifest["run_id"]
 
     def verify_reference(state, key):
@@ -354,7 +351,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return result
 
     def available(state):
-        return tools if state["stage"] == "critic" else tools[:-1]
+        return [tool for tool in tools if tool["name"] != (
+            "write_markdown" if state["stage"] == "critic" else "review"
+        )]
 
     def build_context(state, configured):
         questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
@@ -557,19 +556,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             else:
                 key = memory.save_memory("research_note", body, refs, [body["kind"]])
                 version = 1
-            cell_id = record_cell_id(key, version)
-            lines = [f"**Model research note · {body['kind']}**", body["text"],
-                     f"Record {key} · version {version} · {status}"]
-            if reason:
-                lines.append(f"Revision reason  {reason}")
-            if body["question_id"]:
-                lines.append(f"Question  {body['question_id']}")
-            lines.append("Evidence  " + (", ".join(body["evidence_ids"]) or "none cited"))
-            runtime.notebook.note("\n\n".join(lines), cell_id=cell_id, kind="model_research_note",
-                                  record_id=key, version=version, status=status, note_type=body["kind"],
-                                  question_id=body["question_id"], evidence_ids=body["evidence_ids"],
-                                  support=body["support"])
-            saved.append(dict(record_id=key, version=version, cell_id=cell_id))
+            saved.append(dict(record_id=key, version=version))
         return saved
 
     def read_memory(state, args):
@@ -630,10 +617,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     key = memory.save_memory("hypothesis", body, [], ["question"])
                     version = 1
                     update["questions"] = [*state["questions"], key]
-                runtime.notebook.note(
-                    f"**Model research question**  {body['question']}\n\n{body['status']} · {body['reason']}",
-                    cell_id=record_cell_id(key, version), kind="model_question", question_id=key, version=version,
-                )
                 result = dict(question_id=key, version=version)
             elif name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
@@ -654,6 +637,16 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 result = read_memory(state, args)
             elif name == "write_research_notes":
                 result = {}
+            elif name == "write_markdown":
+                refs = args.get("evidence_ids", [])
+                for key in refs:
+                    verify_reference(state, key)
+                result = runtime.notebook.write_markdown(args["markdown"], refs)
+            elif name == "read_notebook":
+                cell_id = args.get("cell_id")
+                limit = args.get("limit", page_size if cell_id else 8)
+                result = runtime.notebook.read_notebook(cell_id=cell_id, offset=args.get("offset", 0),
+                                                        limit=limit, source_budget=page_size)
             elif name == "read_execution_output":
                 try:
                     execution = memory.read_memory(args["execution_id"])
@@ -732,18 +725,17 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["evidence"] = [*state["evidence"], eid]
                     seen.update({key: eid for paper in records for key in publication_keys(paper)})
                     result = dict(evidence_id=eid, facts=result)
-                    runtime.notebook.note(f"**{label} retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
-                                          cell_id=record_cell_id(eid), kind="literature", evidence_id=eid)
+                    marker = runtime.notebook.evidence_marker(eid)
+                    runtime.notebook.note(f"{marker} · {label}\n\n"
+                                          f"[Retrieved records]({location})",
+                                          cell_id=f"{eid}-v1", kind="literature", evidence_id=eid)
                 else:
                     result["retrieval"] = location
-                    runtime.notebook.note(f"**{label} retrieval**\n\n{args['query']}\n\n[Retrieved records]({location})",
-                                          kind="literature")
                 update["literature_seen"] = seen
             elif name in runtime.operations or name == "execute_r":
                 key = args.get("question_id")
                 if key and key not in state["questions"]:
                     raise ValueError("Unknown research question")
-
                 question_refs = [key] if key else []
                 op = memory.save_memory("analysis", dict(operation=name, request=args, question_id=key),
                                         question_refs, ["execution_started"])
@@ -755,8 +747,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         record = runtime.observe(name, args["purpose"], execution_id=op, question_id=key)
                 except ApprovalRequired as exc:
                     memory.update_memory(op, dict(status="needs_approval"), str(exc))
-                    runtime.notebook.note(f"**Execution requires approval**\n\n{args['purpose']}\n\n{exc}",
-                                          kind="execution_refused", execution_id=op, status="needs_approval")
                     return dict(status="HUMAN_REQUIRED", reason=str(exc), stop_phase="r_execution",
                                 error_type=type(exc).__name__,
                                 last=log_reply(call, dict(execution_id=op, reason=str(exc)), True))
@@ -796,8 +786,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     status = "code_error" if partial else "completed"
                     memory.update_memory(op, dict(status=status, content=dict(request=args, evidence_id=eid, **record)),
                                          "Recorded output " + eid)
-                    runtime.notebook.executions[op].metadata["evidence_id"] = eid
-                    runtime.notebook.save()
                     update["evidence"] = [*state["evidence"], eid]
                     result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
                     if partial:
@@ -806,6 +794,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                             "Cite this evidence only for output produced before the recorded error. "
                             "The execution failed and may have left partial assignments."
                         ))
+                cell = runtime.notebook.executions[op]
+                runtime.notebook.record_result(cell, result.get("evidence_id"))
+                result["cell_id"] = cell.id
+                if result.get("evidence_id"):
                     image = next((a for a in record.get("files", []) if a["media_type"] == "image/png"
                                   and a["bytes"] <= image_bytes), None)
                     if image:
@@ -829,11 +821,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
                 pid = memory.save_memory("critique", args, refs, ["proposal"])
-                runtime.notebook.note(
-                    f"**Model interpretation**\n\n{args['interpretation']}\n\n"
-                    f"**Limitations**  {args['limitations']}\n\nEvidence  {', '.join(refs) if refs else 'none cited'}",
-                    cell_id=record_cell_id(pid), kind="model_proposal", proposal_id=pid, evidence=refs,
-                )
                 update.update(proposal=args, proposal_id=pid)
                 if args.get("request_review"):
                     update["stage"] = "critic"
@@ -847,9 +834,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     for key in refs:
                         verify_reference(state, key)
                 rid = memory.save_memory("critique", args, [state["proposal_id"], *refs], ["scientific_review"])
-                runtime.notebook.note(f"**Model review · {args['decision']}**\n\n{args['reason']}",
-                                      cell_id=record_cell_id(rid), kind="model_review", review_id=rid,
-                                      proposal_id=state["proposal_id"], evidence=refs)
                 update["review"] = dict(args, review_id=rid, proposal_id=state["proposal_id"])
                 if args["decision"] == "accept":
                     update.update(status=state["proposal"]["status"], reason=args["reason"])

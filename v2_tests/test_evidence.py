@@ -104,7 +104,9 @@ class ExecutionEvidenceTest(unittest.TestCase):
                     transcript = (run / evidence["transcript"]).read_text()
                     self.assertIn(recorded[number].outputs[-1].evalue, transcript)
                     notebook = nbformat.read(run / "research.ipynb", as_version=4)
-                    self.assertIn("Partial output before an R error", notebook.cells[-1].source)
+                    source = next(cell for cell in notebook.cells if cell.metadata.get("kind") == "execution_sources"
+                                  and cell.metadata.evidence_id == eid)
+                    self.assertIn("Evidence covers output produced before the R error", source.source)
 
             self.assertIn("numeric(0)", next(iter(report["evidence"].values()))["facts"]["output"])
             for turn in (5, 6):

@@ -53,6 +53,12 @@ OUTPUT = schema("read_execution_output", prompt("tools.read_execution_output"),
                 dict(execution_id=TEXT, offset=PAGE))
 OUTPUT["input_schema"]["properties"]["limit"] = {"type": "integer", "minimum": 1}
 OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_json"]}
+WRITE_MARKDOWN = schema("write_markdown", prompt("notebook.write_markdown"),
+                        dict(markdown={**TEXT, "maxLength": 12000}, evidence_ids=REFS))
+WRITE_MARKDOWN["input_schema"]["required"] = ["markdown"]
+READ_NOTEBOOK = schema("read_notebook", prompt("notebook.read_notebook"),
+                       dict(cell_id=TEXT, offset=PAGE, limit={"type": "integer", "minimum": 1}))
+READ_NOTEBOOK["input_schema"]["required"] = []
 FINISH = schema("propose_finish", prompt("tools.propose_finish"),
                 dict(status={"enum": ["COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"]},
                      outcome={"enum": ["DESCRIPTIVE", "NO_OBSERVED_DIFFERENCE", "UNRESOLVED"]},
@@ -181,6 +187,8 @@ class ConfiguredModel:
         )
         system = (prompt("system.critic", untrusted=untrusted) if context.get("phase") == "critic"
                   else prompt("system.research", preserve_layout=True, untrusted=untrusted))
+        if context.get("phase") != "critic":
+            system += "\n\n# Research Notebook\n\n" + prompt("notebook.guidance", preserve_layout=True)
         payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"], messages=messages,
             system=system,
             tools=tools, **options, tool_choice={"type": "any"})

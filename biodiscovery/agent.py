@@ -18,7 +18,7 @@ from .v2.notebook import ResearchNotebook
 from .v2.report import synthesis_context
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
-from .v2.workflow import IntegrityError, compile_graph, context_limits, record_cell_id, verify
+from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
@@ -70,7 +70,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
             runtime.initialize_study()
         phase = "Run the research graph"
         notebook.book.metadata["status"] = "RUNNING"
-        notebook.note("**RUNNING**", kind="run_running")
+        notebook.save()
         with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
             graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
             try:
@@ -128,7 +128,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                 for item in page:
                     key, revision = item["id"], item["version"]
                     notes[key] = dict(**item["content"], status=item["status"], version=revision,
-                                      reason=item["reason"], cell_id=record_cell_id(key, revision))
+                                      reason=item["reason"])
                 offset += len(page)
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
                       questions=questions, research_notes=notes, proposal_id=state.get("proposal_id") or None,
@@ -197,7 +197,7 @@ def main(argv=None):
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
     p.add_argument("--summarize-on-budget-exhaustion", action="store_true",
-                   help="Allow one separately recorded, prose-only model request after the research budget is exhausted")
+                   help="Allow one separately recorded, prose-only summary for report.json after the research budget is exhausted")
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
     p.add_argument("--literature", action="store_true", help="Authorize public search terms to Europe PMC")
