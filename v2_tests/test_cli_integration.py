@@ -78,7 +78,8 @@ class CliIntegration(unittest.TestCase):
 
             with patch("biodiscovery.agent.ConfiguredModel", side_effect=configured_model), redirect_stderr(stderr):
                 status = main([str(dataset), str(root / "run"), "--mode", "trusted",
-                               "--research-goal", "Inspect obj@meta.data", "--use-configured-model"])
+                               "--research-goal", "Inspect obj@meta.data", "--use-configured-model",
+                               "--disclosure", "authorized"])
         self.assertEqual(status, 0)
         self.assertEqual(driver.turns[0][0]["goal"], "Inspect obj@meta.data")
 
@@ -332,7 +333,8 @@ class CovidRun08Integration(unittest.TestCase):
                            http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
                 report = run_study(repo / "example/covid19.rds", run, "Exercise autonomous exploration", design, model,
                                    mode="isolated", kernel=os.environ["BDA_TEST_COVID_RUN08_KERNEL"],
-                                   budget=len(steps), finalization_budget=0, limits=Limits(memory_mb=4096))
+                                   budget=len(steps), finalization_budget=0, limits=Limits(memory_mb=4096),
+                                   disclosure="authorized")
             usage = json.loads((run / "usage.json").read_text())
             book = nbformat.read(run / "research.ipynb", as_version=4)
             nbformat.validate(book)
@@ -473,6 +475,36 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(item["cell_id"], cells[index]["cell_id"])
             self.assertEqual(item["sha256"], digest(self.run / item["path"]))
         self.assertFalse(cells[4]["files"])
+        partial, = cells[4]["partial_files"]
+        self.assertTrue(partial["partial"])
+        self.assertEqual((self.run / partial["path"]).read_text(), "value\n12\n")
+
+    def test_ggsave_discovers_nested_artifact_without_declaration(self):
+        model = Actions([
+            action("execute_r", purpose="Plot synthetic values.", code=(
+                'dir.create("figures"); p <- ggplot2::ggplot(data.frame(x=1:3, y=1:3), ggplot2::aes(x, y)) + '
+                'ggplot2::geom_point(); ggplot2::ggsave("figures/fixture.png", p, width=3, height=3, dpi=72)')),
+            action("read_artifact", evidence_id="E01", name="A01"),
+            action("execute_r", purpose="Preserve unchanged bytes.", code=(
+                'path <- "figures/fixture.png"; same <- readBin(path, "raw", n=file.size(path)); '
+                'writeBin(same, path); invisible(NULL)')),
+            action("read_memory"),
+            incomplete, accept,
+        ])
+        report = run_study(self.data, self.run, "Check automatic artifact discovery", {}, model, mode="reviewed",
+                           approve=lambda *_: True, kernel=self.kernel, no_skills=True)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report["reason"])
+        evidence, = report["evidence"].values()
+        artifact, = evidence["files"]
+        self.assertEqual(artifact["name"], "figures/fixture.png")
+        self.assertEqual(artifact["execution_id"], evidence["execution_id"])
+        self.assertEqual(digest(self.run / artifact["path"]), artifact["sha256"])
+        page = model.turns[2][2]["result"]["content"]
+        self.assertEqual(page[1]["type"], "image")
+        self.assertEqual(json.loads(model.turns[4][2]["result"]["content"])["records"], [])
+        book = nbformat.read(self.run / "research.ipynb", as_version=4)
+        self.assertTrue(any(f"]({artifact['path']})" in cell.source and "![Recorded figure" in cell.source
+                            for cell in book.cells if cell.cell_type == "markdown"))
 
     def test_critic_recovers_earlier_results_and_versioned_notes_then_reanalyzes(self):
         refs = {}
@@ -803,7 +835,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                                     constraints="Use aggregate values", design=design))
             with patch("biodiscovery.agent.ConfiguredModel", return_value=model):
                 exit_code = main([str(self.data), str(self.run), "--research", str(config), "--kernel", self.kernel,
-                                  "--mode", "reviewed", "--use-configured-model", "--no-skills"])
+                                  "--mode", "reviewed", "--use-configured-model", "--no-skills",
+                                  "--disclosure", "authorized"])
         self.assertEqual(exit_code, 0, (self.run / "report.json").read_text())
         self.assertEqual([call.args[0] for call in approve.call_args_list], codes)
         second_context = json.loads(requests[1]["messages"][0]["content"])
@@ -880,7 +913,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         inline, named = rec["files"]
         notebook_png = next(out.data["image/png"] for out in cells[-1].outputs if "image/png" in out.get("data", {}))
         self.assertEqual(base64.b64decode(notebook_png), (self.run / inline["path"]).read_bytes())
-        for request, item in ((requests[2], inline), (requests[3], named)):
+        for index, (request, item) in enumerate(((requests[2], inline), (requests[3], named)), 1):
             assistant, results = request["messages"][-2:]
             result, = results["content"]
             self.assertEqual(result["tool_use_id"], assistant["content"][0]["id"])
@@ -893,7 +926,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(raw, (self.run / item["path"]).read_bytes())
             metadata = json.loads(text["text"])
             returned = metadata.get("attached_image", metadata)
-            self.assertEqual(returned["artifact_id"], item["artifact_id"])
+            self.assertEqual(returned["artifact_id"], f"A{index:02d}")
         sources = next(cell for cell in notebook.cells if cell.metadata.get("kind") == "execution_sources")
         self.assertIn(f'id="evidence-{key}"', sources.source)
         self.assertIn(f"![Recorded figure 1]({named['path']})", sources.source)
@@ -946,7 +979,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                        http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
             report = run_study(self.data, self.run, "Check authorised aggregate labels", design, model,
                                mode="reviewed", approve=lambda *args: True, kernel=self.kernel, budget=4,
-                               finalization_budget=0)
+                               finalization_budget=0, disclosure="authorized")
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertEqual(len(requests), 4)
         first_context = requests[0]["messages"][0]["content"]
@@ -985,7 +1018,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             http_client=httpx.Client(transport=httpx.MockTransport(respond)),
         ) as model.client:
             report = run_study(self.data, self.run, "Inspect obj@meta.data", {}, model, mode="reviewed",
-                               approve=lambda *args: True, kernel=self.kernel, budget=4, finalization_budget=0)
+                               approve=lambda *args: True, kernel=self.kernel, budget=4, finalization_budget=0,
+                               disclosure="authorized")
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report)
         self.assertNotIn(secret, json.dumps(requests))
         self.assertNotIn(secret, (self.run / "model_turns.jsonl").read_text())
@@ -1028,6 +1062,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
                                      purpose="Check retained state.", files=["result.txt"], question_id="Q01")
 
         def read_alias(ctx):
+            self.assertEqual(ctx["execution_recovery"]["status"], "diagnosing")
             evidence = next(item for item in ctx["evidence"].values() if item.get("artifacts"))
             return "read_artifact", dict(evidence_id=evidence["evidence_ref"],
                                          name=evidence["artifacts"][0]["artifact_ref"])
@@ -1076,6 +1111,34 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual((stopped["status"], stopped["stop_phase"]), ("PARTIAL", "execution_recovery"))
         self.assertEqual(len(exhausted.turns), 5)
         self.assertEqual(len(stopped["execution_recovery"]["failures"]), 5)
+
+    def test_recovery_requires_linked_resumption_with_evidence(self):
+        failure = action("execute_r", purpose="Measure a synthetic count.", code='n <- 10L; stop("fixture")',
+                         question_id="Q01")
+
+        def validate_repair(ctx):
+            self.assertEqual(ctx["execution_recovery"]["status"], "diagnosing")
+            return "execute_r", dict(purpose="Verify the repair.", code="stopifnot(n == 10L)",
+                                     recovery=dict(action="validate", execution_id="X01"))
+
+        def resume(ctx):
+            self.assertEqual(ctx["execution_recovery"]["status"], "repair_validation")
+            return "execute_r", dict(purpose="Measure the count with the repaired analysis.", code="cat(n)",
+                                     recovery=dict(action="resume", execution_id="X01"))
+
+        model = Actions([question, failure, failure,
+                         action("execute_r", purpose="Inspect the retained state.", code="cat(is.integer(n))",
+                                recovery=dict(action="diagnose", execution_id="X01")),
+                         validate_repair, resume, incomplete, accept])
+        report = run_study(self.data, self.run, "Check recovery transitions", {}, model,
+                           mode="reviewed", kernel=self.kernel, no_skills=True, approve=lambda *_: True)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report["reason"])
+        self.assertEqual(report["execution_recovery"], {})
+        episode, = report["recovery_episodes"]
+        self.assertEqual(episode["status"], "recovered")
+        result = report["evidence"][episode["resolution_evidence_id"]]
+        self.assertEqual(result["facts"]["output"], "10")
+        self.assertEqual(result["question_id"], episode["target"]["question_id"])
 
     def test_ordinary_error_preserves_state_then_timeout_finalizes_and_releases_kernel(self):
         def execute(code):
@@ -1198,6 +1261,46 @@ class InitialObservationIntegration(unittest.TestCase):
 @unittest.skipUnless(os.getenv("BDA_TEST_ISOLATED") and os.getenv("BDA_TEST_R_KERNEL"),
                      "enable the isolated test with a local Seurat kernelspec and working isolation backend")
 class IsolatedCliTest(unittest.TestCase):
+    def test_restricted_r_output_error_and_image_do_not_reach_sdk(self):
+        requests, screened = [], []
+
+        def respond(request):
+            requests.append(json.loads(request.content))
+            code = ('cat("SYNTHETIC_PRIVATE_OUTPUT"); img <- tempfile(fileext=".png"); png(img); plot(1:3); '
+                    'invisible(dev.off()); IRdisplay::display_png(file=img); stop("SYNTHETIC_PRIVATE_ERROR")')
+            return httpx.Response(200, json=dict(id="msg", type="message", role="assistant", model="fixture",
+                stop_reason="tool_use", content=[dict(type="tool_use", id="r", name="execute_r",
+                input=dict(code=code, purpose="Exercise output release."))], usage=dict(input_tokens=11, output_tokens=5)))
+
+        def approve(record, payload):
+            screened.append((record, payload))
+            return len(screened) == 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            dataset = root / "fixture.rds"
+            kernel = os.environ["BDA_TEST_R_KERNEL"]
+            create_seurat_fixture(dataset, kernel)
+            model = object.__new__(ConfiguredModel)
+            model.name = "fixture"
+            with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
+                           http_client=httpx.Client(transport=httpx.MockTransport(respond))) as model.client:
+                report = run_study(dataset, root / "run", "Exercise a restricted fixture", {}, model,
+                                   mode="isolated", kernel=kernel, no_skills=True, budget=3,
+                                   approve_disclosure=approve)
+        self.assertEqual((report["status"], report["stop_phase"]), ("HUMAN_REQUIRED", "model_disclosure"))
+        self.assertEqual(len(requests), 1)
+        self.assertEqual(len(screened), 2)
+        self.assertNotIn("SYNTHETIC_PRIVATE", json.dumps(requests))
+        blocked = screened[1][1]
+        self.assertIn("SYNTHETIC_PRIVATE_OUTPUT", json.dumps(blocked))
+        self.assertIn("SYNTHETIC_PRIVATE_ERROR", json.dumps(blocked))
+        self.assertTrue(any(item["type"] == "image" for msg in blocked["messages"] if isinstance(msg["content"], list)
+                            for block in msg["content"] if block["type"] == "tool_result"
+                            for item in block["content"] if isinstance(block["content"], list)))
+        evidence, = report["evidence"].values()
+        self.assertTrue(evidence["partial_result"])
+
     def test_covid19_autonomous_session_recovers_after_errors_and_capture_limit(self):
         repo = Path(__file__).resolve().parents[1]
         dataset = repo / "example/covid19.rds"

@@ -1,6 +1,7 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
 import os
 import json
+import re
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -12,8 +13,8 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
 from .model import (
-    EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
-    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
+    ABANDON, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
+    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, DisclosureRequired, ModelProtocolError, ModelResponse,
     append_model_trace, append_trace, exchange_messages, redact_credentials,
     retryable_request,
 )
@@ -39,7 +40,7 @@ class State(TypedDict, total=False):
     recovery_episodes: list
     request_retries: int
     request_feedback: str
-    output_tokens: int
+    retry_output_tokens: int
     proposal: dict
     proposal_id: str
     review: dict
@@ -52,6 +53,7 @@ class State(TypedDict, total=False):
     literature_seen: dict
     loaded: dict
     active_guide: dict
+    reference_ids: dict
 
 
 class IntegrityError(Exception):
@@ -288,11 +290,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     context_limit = settings["context_chars"]
     model_settings = manifest["model_limits"]
     reserved = manifest.get("finalization_budget", 0)
-    budget = manifest["budget"] - reserved
+    total_budget = manifest["budget"]
+    research_budget = total_budget - reserved
     history_size = settings["history_items"]
     note_count = settings["context_notes"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
-                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE]),
+                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, ABANDON]),
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE] if manifest.get("literature") else []),
                       FINISH, WRITE_MARKDOWN, REVIEW])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
@@ -307,34 +310,92 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
     run_id = manifest["run_id"]
+    native_refs = manifest.get("workflow") == "biodiscovery-v2.2"
+    references = {prefix: [] for prefix in ("X", "N", "P", "V")}
+    artifact_labels = {}
 
-    def budget_end(reason):
-        return dict(status="BUDGET_EXHAUSTED", reason=reason,
-                    **({"stage": "finalization"} if reserved else {}))
+    def request_limit(state):
+        return total_budget if state["stage"] == "critic" and state.get("proposal") else research_budget
+
+    def budget_end(state, reason):
+        result = dict(status="BUDGET_EXHAUSTED", reason=reason)
+        if reserved and not state.get("proposal"):
+            result["stage"] = "finalization"
+        if (recovery := state.get("recovery")) and recovery.get("started_turn"):
+            result["recovery"] = dict(recovery, status="failed", ended_by="request_budget")
+        return result
 
     def short_reference(keys, key, prefix):
         return f"{prefix}{keys.index(key) + 1:02d}"
 
-    def resolve_reference(keys, value, prefix):
-        return next((key for i, key in enumerate(keys, 1) if value == f"{prefix}{i:02d}"), value)
+    def reference_lists(state):
+        return {**references, "Q": state["questions"], "E": state["evidence"]}
+
+    def resolve_reference(state, value, prefixes):
+        short = re.fullmatch(r"([A-Z])([0-9]{2,9})", value)
+        if not short:
+            return value
+        prefix, digits = short.groups()
+        if prefix not in prefixes:
+            raise ValueError(f"Wrong reference type. Expected {' or '.join(prefixes)}; use an ID returned by the relevant tool.")
+        index = int(digits)
+        keys = state["questions"] if prefix == "Q" else state["evidence"] if prefix == "E" else (
+            state.get("reference_ids", {}).get(prefix, []))
+        if not 1 <= index <= len(keys) or value != f"{prefix}{index:02d}":
+            raise ValueError(f"Unknown {prefix} reference in this run. Read its index or a previous tool result.")
+        return keys[index - 1]
 
     def resolve_arguments(state, args):
-        questions, evidence = state["questions"], state["evidence"]
-        for field, keys, prefix in (("question_id", questions, "Q"), ("evidence_id", evidence, "E"),
-                                    ("record_id", questions, "Q"), ("record_id", evidence, "E")):
+        for field, prefixes in (("question_id", "Q"), ("evidence_id", "E"), ("execution_id", "X"),
+                                ("record_id", "QEXNPV"), ("note_id", "N")):
             if field in args:
-                args[field] = resolve_reference(keys, args[field], prefix)
+                args[field] = resolve_reference(state, args[field], prefixes)
         for field in ("evidence", "evidence_ids"):
             if field in args:
-                refs = [resolve_reference(evidence, value, "E") for value in args[field]]
+                refs = [resolve_reference(state, value, "E") for value in args[field]]
                 if len(set(refs)) != len(refs):
                     raise ValueError("Duplicate evidence references resolve to the same ID")
                 args[field] = refs
+        if "recovery" in args:
+            args["recovery"] = resolve_arguments(state, dict(args["recovery"]))
         return args
 
     def artifact_refs(files):
-        return [dict(artifact_ref=f"A{i:02d}", artifact_id=item["artifact_id"], name=item["name"])
-                for i, item in enumerate(files, 1)]
+        result = []
+        for i, item in enumerate(files, 1):
+            label = f"A{i:02d}"
+            artifact_labels[item["artifact_id"]] = label
+            result.append(dict(artifact_ref=label, artifact_id=item["artifact_id"], name=item["name"]))
+        return result
+
+    def public_references(state, context, exchanges):
+        labels = {key: f"{prefix}{i:02d}" for prefix, keys in reference_lists(state).items()
+                  for i, key in enumerate(keys, 1)}
+        labels.update(artifact_labels)
+
+        def replace(value):
+            if isinstance(value, str):
+                return labels.get(value, value)
+            if isinstance(value, list):
+                return [replace(item) for item in value]
+            if isinstance(value, dict):
+                return {labels.get(key, key): replace(item) if key != "rows" else item
+                        for key, item in value.items() if key not in {"question_ref", "evidence_ref", "artifact_ref"}}
+            return value
+
+        def replace_reply(reply):
+            result = reply["result"]
+            content = result["content"]
+            if isinstance(content, list):
+                text, *other = content
+                content = [{**text, "text": json.dumps(replace(json.loads(text["text"])), ensure_ascii=False)}, *other]
+            else:
+                content = json.dumps(replace(json.loads(content)), ensure_ascii=False)
+            return {**reply, "result": {**result, "content": content}}
+
+        return replace(context), [
+            {**exchange, "replies": [replace_reply(reply) for reply in exchange["replies"]]} for exchange in exchanges
+        ]
 
     def verify_reference(state, key):
         if key not in state["evidence"]:
@@ -351,7 +412,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             item["content"].get("question_id") in active_questions,
             item["created"],
         ), reverse=True)
-        return [memory_summary(item, run_id, page_size) for item in candidates[:note_count]]
+        summaries = [memory_summary(item, run_id, page_size) for item in candidates[:note_count]]
+        for item in summaries:
+            if len(item["text"]) > 600:
+                item.update(text=item["text"][:600], truncated=True)
+        return summaries
 
     def public_facts(state, active_questions, configured):
         result = {}
@@ -393,9 +458,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return result
 
     def available(state):
-        return [tool for tool in tools if tool["name"] != (
-            "write_markdown" if state["stage"] == "critic" else "review"
-        )]
+        unavailable = {"write_markdown" if state["stage"] == "critic" else "review"}
+        if not state.get("recovery"):
+            unavailable.add("abandon_recovery")
+        return [tool for tool in tools if tool["name"] not in unavailable]
+
+    def recovery_target(state, execution_id):
+        return next((attempt for attempt in state.get("recovery", {}).get("failures", [])
+                     if attempt["execution_id"] == execution_id), None)
 
     def build_context(state, configured):
         questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
@@ -403,7 +473,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", []), design=public_design, phase=state["stage"],
-                       remaining_calls=budget - state["calls"],
+                       remaining_calls=request_limit(state) - state["calls"],
                        questions={key: {**item, "question_ref": short_reference(state["questions"], key, "Q"),
                                         "question": item["question"][:600], "reason": item["reason"][:240]}
                                   for key, item in questions.items() if item["status"] != "abandoned"},
@@ -435,11 +505,15 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return context
 
     def decide(state):
+        budget = request_limit(state)
+        if state["calls"] >= budget:
+            return budget_end(state, "Model request budget exhausted; findings and open questions retained")
         recovery = state.get("recovery", {})
-        if recovery.get("started_turn") and state["calls"] - recovery["started_turn"] >= 3:
+        if state["stage"] != "critic" and recovery.get("started_turn") and state["calls"] - recovery["started_turn"] >= 3:
             return dict(status="PARTIAL", reason="R diagnosis did not recover within three model requests",
                         stop_phase="execution_recovery",
-                        **({"stage": "finalization"} if reserved else {}))
+                        recovery=dict(recovery, status="failed"),
+                        **({"stage": "finalization"} if reserved and not state.get("proposal") else {}))
         configured = isinstance(model, ConfiguredModel)
         context = build_context(state, configured)
         offered = available(state)
@@ -451,7 +525,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         omitted = state.get("omitted_exchanges", 0)
         if omitted:
             context["omitted_tool_exchanges"] = omitted
-        output_tokens = state.get("output_tokens", model_settings["output_tokens"])
+        base_tokens = (model_settings.get("critic_output_tokens", model_settings["output_tokens"])
+                       if state["stage"] == "critic" else model_settings["output_tokens"])
+        output_tokens = state.get("retry_output_tokens") or base_tokens
 
         def text_reply(reply):
             result = reply["result"]
@@ -514,7 +590,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         attempt = state["calls"] + 1
 
         def audit(kind, payload):
-            append_model_trace(root, dict(turn=attempt, phase=state["stage"], kind=kind, payload=payload))
+            append_model_trace(root, dict(turn=attempt, phase=state["stage"], kind=kind, payload=payload,
+                                          retry=bool(state.get("request_retries"))))
 
         usage = None
         previous = exchanges[-1] if exchanges else None
@@ -523,7 +600,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         response = None
         try:
             if configured:
-                response = model.turn(context, offered, previous, older_exchanges=exchanges[:-1],
+                wire_context, wire_exchanges = public_references(state, context, exchanges) if native_refs else (context, exchanges)
+                response = model.turn(wire_context, offered, wire_exchanges[-1] if wire_exchanges else None,
+                                      older_exchanges=wire_exchanges[:-1],
                                       audit=audit, output_tokens=output_tokens)
             else:
                 audit("driver_context", dict(context=context, tools=offered, previous=previous))
@@ -545,6 +624,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 for call in actions
             ) or len({call["id"] for call in actions}) != len(actions):
                 raise ModelProtocolError("Malformed tool calls or duplicate call IDs", usage, response=response)
+        except DisclosureRequired as error:
+            return dict(status="HUMAN_REQUIRED", reason=str(error), stop_phase="model_disclosure",
+                        error_type=type(error).__name__)
         except KeyboardInterrupt:
             return dict(status="HUMAN_REQUIRED", calls=attempt, usage=[*state["usage"], usage],
                         reason="Model request interrupted", stop_phase="model_request", error_type="KeyboardInterrupt")
@@ -569,17 +651,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             retries = state.get("request_retries", 0)
             if attempt >= budget or retries >= model_settings["retries"]:
                 reason = f"Model request recovery ended ({error_type})"
-                stop = budget_end(reason) if attempt >= budget else dict(status="PARTIAL", reason=reason)
+                stop = budget_end(state, reason) if attempt >= budget else dict(status="PARTIAL", reason=reason)
                 return dict(update, **stop, stop_phase="model_request", error_type=error_type)
             feedback = str(error) if isinstance(error, ModelProtocolError) else f"Temporary model request failure ({error_type})."
             if isinstance(error, ModelProtocolError) and error.truncated:
                 output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
                 feedback += (" The previous response was incomplete and its tools were not executed. "
                              "Request complete tool calls with shorter code or fewer actions if needed.")
-            return dict(update, request_retries=retries + 1, request_feedback=feedback, output_tokens=output_tokens)
+            return dict(update, request_retries=retries + 1, request_feedback=feedback,
+                        retry_output_tokens=output_tokens)
         update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
                       response_blocks=response.blocks, stop_reason=response.stop_reason, response_ready=True,
-                      request_retries=0, request_feedback="", output_tokens=output_tokens)
+                      request_retries=0, request_feedback="", retry_output_tokens=0)
         if configured:
             update.update(exchanges=exchanges, omitted_exchanges=omitted)
         return update
@@ -630,7 +713,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 record = memory.update_memory(key, dict(content=body, refs=refs, status=status), reason)
                 version = record["version"]
             else:
+                if existing := memory.identical_active_note(body):
+                    saved.append(dict(record_id=existing["id"], version=existing["version"], reused=True))
+                    continue
                 key = memory.save_memory("research_note", body, refs, [body["kind"]])
+                references["N"].append(key)
                 version = 1
             saved.append(dict(record_id=key, version=version))
         return saved
@@ -646,24 +733,35 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             raise ValueError("Unknown research question in this run")
         key = args.get("record_id")
         if key:
-            memory.read_memory(key, args.get("version"))
+            try:
+                memory.read_memory(key, args.get("version"))
+            except KeyError as exc:
+                raise ValueError("Unknown record or version. Use an existing reference and revision from read_memory.") from exc
         offset, limit = args.get("offset", 0), args.get("limit", min(4, settings["memory_page_records"]))
         rows = memory.search_memory(args.get("query", ""), kind, limit + 1, key=key,
-                                    version=args.get("version"), question_id=question_id, tag=tag, offset=offset)
+                                    version=args.get("version"), question_id=question_id, tag=tag, offset=offset,
+                                    research_only=key is None and category is None)
         for record in rows[:limit]:
             if record["kind"] == "evidence":
                 verify_reference(state, record["id"])
         records = []
         for record in rows[:limit]:
-            item = memory_summary(record, run_id, max(1, page_size // limit))
+            detailed = args.get("detail", key is not None)
+            item = memory_summary(record, run_id, min(600 if detailed else 160, max(1, page_size // limit)))
+            if not detailed:
+                for field in ("revision_reason", "reason", "rationale", "interpretation", "limitations", "error", "excerpt"):
+                    item.pop(field, None)
+            for field in ("text", "rationale", "interpretation", "limitations"):
+                if isinstance(item.get(field), str):
+                    item[field] = item[field][:600 if detailed else 160]
             key = record["id"]
             if key in state["questions"]:
                 item["question_ref"] = short_reference(state["questions"], key, "Q")
             elif key in state["evidence"]:
                 item["evidence_ref"] = short_reference(state["evidence"], key, "E")
             if item.get("artifacts"):
-                for index, artifact in enumerate(item["artifacts"], 1):
-                    artifact["artifact_ref"] = f"A{index:02d}"
+                for artifact, label in zip(item["artifacts"], artifact_refs(item["artifacts"])):
+                    artifact["artifact_ref"] = label["artifact_ref"]
             records.append(item)
         return dict(records=records,
                     offset=offset, offset_unit="records", limit=limit,
@@ -737,6 +835,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 limit = args.get("limit", page_size if cell_id else 8)
                 result = runtime.notebook.read_notebook(cell_id=cell_id, offset=args.get("offset", 0),
                                                         limit=limit, source_budget=page_size)
+            elif name == "abandon_recovery":
+                target = recovery_target(reference_state, args["execution_id"])
+                if target is None:
+                    raise ValueError("Use a failed execution from execution_recovery to abandon the analysis")
+                episode = dict(state["recovery"], status="abandoned", target=target, reason=args["reason"])
+                update.update(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
+                result = dict(status="abandoned", execution_id=target["execution_id"])
             elif name == "read_execution_output":
                 try:
                     execution = memory.read_memory(args["execution_id"])
@@ -771,12 +876,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             elif name == "read_artifact":
                 parent = verify_reference(state, args["evidence_id"])
                 files = parent.get("files", [])
-                # Existing filename/UUID inputs take precedence over short references.
-                item = next((x for x in files if args["name"] in (x["name"], x["artifact_id"])), None)
-                if not item:
+                if re.fullmatch(r"A[0-9]{2,9}", args["name"]):
                     item = next((x for i, x in enumerate(files, 1) if args["name"] == f"A{i:02d}"), None)
+                else:
+                    item = next((x for x in files if args["name"] in (x["name"], x["artifact_id"])), None)
                 if not item:
-                    raise ValueError("Unknown registered file")
+                    raise ValueError("Unknown artifact for this evidence. Use an A reference or filename listed for that evidence.")
                 page, png = view_file(root, item, args.get("offset", 0),
                                       args.get("limit", min(25, settings["page_rows"])), args.get("columns", []),
                                       page_chars=page_size, image_bytes=image_bytes)
@@ -831,9 +936,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 key = args.get("question_id")
                 if key and key not in state["questions"]:
                     raise ValueError("Unknown research question")
+                if recovery_action := args.get("recovery"):
+                    target = recovery_target(reference_state, recovery_action["execution_id"])
+                    if target is None:
+                        raise ValueError("Use a failed execution from execution_recovery")
+                    if key and target["question_id"] and key != target["question_id"]:
+                        raise ValueError("Use the original question reference for this recovery attempt")
+                    if not key and target["question_id"]:
+                        key = args["question_id"] = target["question_id"]
                 question_refs = [key] if key else []
                 op = memory.save_memory("analysis", dict(operation=name, request=args, question_id=key),
                                         question_refs, ["execution_started"])
+                references["X"].append(op)
                 try:
                     if name == "execute_r":
                         record = runtime.execute(args["code"], args["purpose"], args.get("files", []),
@@ -917,6 +1031,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
                 pid = memory.save_memory("critique", args, refs, ["proposal"])
+                references["P"].append(pid)
                 update.update(proposal=args, proposal_id=pid)
                 if args.get("request_review"):
                     update["stage"] = "critic"
@@ -932,6 +1047,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     for key in refs:
                         verify_reference(state, key)
                 rid = memory.save_memory("critique", args, [state["proposal_id"], *refs], ["scientific_review"])
+                references["V"].append(rid)
                 update["review"] = dict(args, review_id=rid, proposal_id=state["proposal_id"])
                 if args["decision"] == "accept":
                     update.update(status=state["proposal"]["status"], reason=args["reason"])
@@ -966,30 +1082,50 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             if result.get("continuation"):
                 entry["continuation"] = result["continuation"]
         if is_error:
-            entry["message"] = str(result)[:400]
+            if isinstance(result, dict):
+                message = result.get("error") or result.get("reason") or result.get("facts", {}).get("error")
+                entry["message"] = str(message or result.get("status"))[:400]
+            else:
+                entry["message"] = result[:400]
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
         if name == "execute_r" and isinstance(result, dict):
+            recovery = state.get("recovery", {})
+            if recovery:
+                action = args.get("recovery", {}).get("action", "diagnose")
+                target = args.get("recovery", {}).get("execution_id", recovery["failures"][0]["execution_id"])
+                step = dict(action=action, target_execution_id=target, execution_id=result["execution_id"],
+                            status=result["status"], evidence_id=result.get("evidence_id"))
+                recovery = dict(recovery, attempts=[*recovery.get("attempts", []), step],
+                                status={"diagnose": "diagnosing", "validate": "repair_validation",
+                                        "resume": "resuming"}[action])
+                if args.get("recovery") and not recovery.get("started_turn"):
+                    recovery["started_turn"] = max(1, state["calls"] - 1)
+                update["recovery"] = recovery
             if result.get("status") == "code_error":
-                recovery = state.get("recovery", {})
                 error = str(result.get("facts", result).get("error", ""))[:400]
                 prior = recovery.get("failures", [])
                 attempt = dict(execution_id=result["execution_id"], error=error, purpose=args["purpose"][:240],
-                               turn=state["calls"], code_sha256=sha256(args["code"].encode("utf-8")).hexdigest())
+                               turn=state["calls"], code_sha256=sha256(args["code"].encode("utf-8")).hexdigest(),
+                               question_id=args.get("question_id"))
                 failures = [*prior, attempt]
-                update["recovery"] = dict(consecutive=len(failures), failures=failures,
+                update["recovery"] = dict(recovery, consecutive=recovery.get("consecutive", 0) + 1, failures=failures,
                                           repeated=any(item["error"] == error for item in prior),
                                           started_turn=recovery.get("started_turn") or (
-                                              state["calls"] if len(failures) >= 2 else None))
+                                              state["calls"] if recovery.get("consecutive", 0) else None),
+                                          status="analysis_failed" if not recovery.get("started_turn")
+                                          and not recovery.get("consecutive") else recovery["status"])
                 if update["recovery"]["started_turn"]:
+                    if not recovery.get("started_turn"):
+                        update["recovery"]["status"] = "diagnosing"
                     update["recovery"]["action"] = (
-                        "Inspect previous executions and diagnose before retrying. "
-                        "The live R session may contain partial assignments.")
-            elif not is_error and state.get("recovery"):
-                previous = state["recovery"]
-                if previous.get("started_turn"):
-                    episode = dict(**previous, outcome="recovered", resolution_execution_id=result["execution_id"])
-                    update["recovery_episodes"] = [*state.get("recovery_episodes", []), episode]
-                update["recovery"] = {}
+                        "Link diagnosis, repair verification or resumption to a failed execution. "
+                        "Use abandon_recovery if the analysis should stop.")
+            elif recovery and not is_error:
+                update["recovery"]["consecutive"] = 0
+                if action == "resume" and result.get("evidence_id"):
+                    episode = dict(recovery, status="recovered", target=recovery_target(state, target),
+                                   resolution_execution_id=result["execution_id"], resolution_evidence_id=result["evidence_id"])
+                    update.update(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
         update["history"] = [*state.get("history", []), entry][-history_size:]
         return update
 
@@ -1037,11 +1173,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             update.update(status=status, reason=f"Could not record the response ({type(error).__name__})",
                           stop_phase="notebook_recording", error_type=type(error).__name__)
         update["last"] = replies[0] if len(replies) == 1 else replies
+        update["reference_ids"] = {prefix: list(keys) for prefix, keys in reference_lists({**state, **update}).items()}
         if "exchanges" in state and len(replies) == len(state["actions"]):
             exchange = redact_credentials(dict(blocks=blocks, replies=replies, stop_reason=state["stop_reason"]))
             update["exchanges"] = [*state["exchanges"], exchange]
-        if state["calls"] >= budget and "status" not in update:
-            update.update(budget_end("Research request budget exhausted; findings and open questions retained"))
+        next_state = {**state, **update}
+        if state["calls"] >= request_limit(next_state) and not next_state.get("status"):
+            update.update(budget_end(next_state, "Model request budget exhausted; findings and open questions retained"))
         return update
 
     builder = StateGraph(State)

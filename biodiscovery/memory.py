@@ -50,7 +50,7 @@ class Memory:
         return self.read_memory(key)
 
     def search_memory(self, query="", kind=None, limit=20, *, key=None, version=None,
-                      question_id=None, tag=None, status=None, offset=0):
+                      question_id=None, tag=None, status=None, offset=0, research_only=False):
         """Latest records by default. An ID selects its revision history."""
         if not 1 <= limit <= 100 or offset < 0 or (version is not None and key is None):
             raise ValueError("Invalid memory page or version")
@@ -59,6 +59,7 @@ class Memory:
             AND (:version IS NULL OR version=:version)
             AND (:key IS NOT NULL OR version=(SELECT MAX(version) FROM records WHERE id=r.id))
             AND (:kind IS NULL OR kind=:kind)
+            AND (:research_only=0 OR kind IN ('hypothesis', 'research_note'))
             AND (:status IS NULL OR json_extract(body, '$.status')=:status)
             AND (:tag IS NULL OR :tag IN (SELECT value FROM json_each(body, '$.tags')))
             AND (:question IS NULL OR (kind='hypothesis' AND id=:question)
@@ -66,8 +67,16 @@ class Memory:
             AND instr(lower(id || body || coalesce(reason, '')),lower(:query))>0
             ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
             dict(key=key, version=version, kind=kind, status=status, tag=tag, question=question_id,
-                 query=query, limit=limit, offset=offset))
+                 query=query, limit=limit, offset=offset, research_only=research_only))
         return [self.read_memory(row["id"], row["version"]) for row in rows]
+
+    def identical_active_note(self, content):
+        row = self.db.execute("""SELECT id, version FROM records r
+            WHERE kind='research_note' AND json_extract(body, '$.status')='active'
+            AND json_extract(body, '$.content')=json(?)
+            AND version=(SELECT MAX(version) FROM records WHERE id=r.id)
+            ORDER BY rowid DESC LIMIT 1""", (json.dumps(content, allow_nan=False),)).fetchone()
+        return dict(row) if row else None
 
     def list_memory(self, kind=None, limit=20):
         return self.search_memory(kind=kind, limit=limit)

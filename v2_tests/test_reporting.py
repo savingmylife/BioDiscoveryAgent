@@ -40,7 +40,7 @@ class ResearchPresentationTest(unittest.TestCase):
                 with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                                http_client=httpx.Client(transport=httpx.MockTransport(serve))) as model.client:
                     report = run_study(dataset, root / "run", "检查供体结构", {}, model, budget=2,
-                                       finalization_budget=1)
+                                       finalization_budget=1, disclosure="authorized")
                 self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
                 self.assertEqual(len(requests), 2)
                 self.assertIn("tools", requests[0])

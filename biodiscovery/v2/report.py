@@ -18,17 +18,16 @@ def displayed_proposal(report):
     return None, None
 
 
-def synthesis_context(report, manifest):
+def synthesis_context(report, manifest, output_tokens):
     """Bound a prose-only request using existing verified records and active notes."""
     settings = manifest["model_limits"]
-    output_tokens = min(settings["output_tokens"], 4096)
     capacity = min(manifest["context_limits"]["context_chars"], settings["context_tokens"] - output_tokens - 1024)
     labels = evidence_labels(report)
     context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
                    status=report["status"], questions=[], notes=[], evidence=[],
                    scope="Selected recorded material. Some records may be omitted to fit the request.")
     if len(json.dumps(context, ensure_ascii=False)) > capacity:
-        return None, output_tokens
+        return None
 
     def add(field, item):
         context[field].append(item)
@@ -61,4 +60,4 @@ def synthesis_context(report, manifest):
         item["facts"] = facts
         if len(json.dumps(context, ensure_ascii=False)) > capacity:
             item.pop("facts")
-    return context, output_tokens
+    return context

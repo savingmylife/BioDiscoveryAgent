@@ -5,7 +5,7 @@ import os
 from dataclasses import dataclass
 from math import isfinite
 
-from anthropic import APIConnectionError, APIResponseValidationError, Anthropic
+from anthropic import APIConnectionError, APIResponseValidationError, Anthropic, DefaultHttpxClient
 from dotenv import load_dotenv
 
 from .prompts import prompt, snapshot_prompt
@@ -28,13 +28,19 @@ OBSERVE = [schema(name, description, dict(question_id=TEXT, purpose=TEXT)) for n
     ("compare_yield", prompt("tools.compare_yield")))]
 EXECUTE = schema("execute_r", prompt("tools.execute_r"),
                  dict(question_id=TEXT, purpose=TEXT, code={"type":"string","minLength":1},
-                      files={"type":"array","items":{"type":"string"},"uniqueItems":True}), optional=("files",))
+                      files={"type":"array","items":{"type":"string", "maxLength": 1024},
+                             "uniqueItems":True, "maxItems": 64}), optional=("files",))
 for tool in (EXECUTE, *OBSERVE):
     tool["input_schema"]["required"].remove("question_id")
     tool["input_schema"]["properties"]["question_id"] = {"type": "string"}
 EXECUTE["input_schema"]["properties"]["intent"] = dict(
     enum=["exploration", "hypothesis_test"],
     description=prompt("tools.analysis_intent"))
+EXECUTE["input_schema"]["properties"]["recovery"] = dict(
+    type="object", additionalProperties=False, required=["action", "execution_id"],
+    properties=dict(action={"enum": ["diagnose", "validate", "resume"]}, execution_id=TEXT),
+    description=prompt("tools.recovery"))
+ABANDON = schema("abandon_recovery", prompt("tools.abandon_recovery"), dict(execution_id=TEXT, reason=TEXT))
 READ = schema("read_artifact", prompt("tools.read_artifact"),
               dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
                    limit={"type":"integer","minimum":1}, columns=REFS), optional=("offset", "limit", "columns"))
@@ -78,7 +84,7 @@ NOTE_TYPES = ("finding", "interpretation", "hypothesis", "counterevidence", "lim
 MEMORY = schema("read_memory", prompt("tools.read_memory"),
                 dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
                      kind={"enum": ["question", "analysis", "evidence", "literature", "critique", *NOTE_TYPES]},
-                     query={"type": "string"}, offset=PAGE,
+                     query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
 NOTES = dict(type="array", items=dict(
@@ -156,7 +162,12 @@ def model_limits():
                   max_output_tokens=int(os.getenv("BDA_MODEL_MAX_OUTPUT_TOKENS", "16384")),
                   retries=int(os.getenv("BDA_MODEL_RETRIES", "2")),
                   context_tokens=int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "65536")))
-    if (not 0 < limits["output_tokens"] <= limits["max_output_tokens"] < limits["context_tokens"]
+    for phase in ("critic", "summary"):
+        limits[f"{phase}_output_tokens"] = int(os.getenv(f"BDA_MODEL_{phase.upper()}_OUTPUT_TOKENS",
+                                                        str(limits["output_tokens"])))
+    if (not 0 < min(limits[key] for key in ("output_tokens", "critic_output_tokens", "summary_output_tokens"))
+            or max(limits[key] for key in ("output_tokens", "critic_output_tokens", "summary_output_tokens"))
+            > limits["max_output_tokens"] or limits["max_output_tokens"] >= limits["context_tokens"]
             or limits["retries"] < 0):
         raise ValueError("Invalid model token limits or retry count")
     return limits
@@ -198,6 +209,37 @@ class ModelProtocolError(ValueError):
         self.response = response
 
 
+class DisclosureRequired(Exception):
+    """No request was sent to the configured service."""
+
+
+class Disclosure:
+    def __init__(self, mode, source, approve=None):
+        self.mode = mode
+        self.source = source
+        self.approve = approve
+        self.approved = set()
+
+    def authorize(self, destination, payload, audit):
+        if self.mode == "authorized":
+            return
+        context = json.loads(payload["messages"][0]["content"])
+        source = {**self.source, "phase": context.get("phase", "finalization")}
+        content = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"), allow_nan=False)
+        record = dict(destination=destination, model=payload["model"], source=source,
+                      content_sha256=hashlib.sha256(content.encode("utf-8")).hexdigest())
+        approval_id = hashlib.sha256(json.dumps(record, sort_keys=True).encode("utf-8")).hexdigest()
+        record["approval_id"] = approval_id
+        if approval_id not in self.approved:
+            if self.approve is None or self.approve(json.loads(json.dumps(record)), json.loads(content)) is not True:
+                if audit:
+                    audit("disclosure_blocked", record)
+                raise DisclosureRequired("Model request requires approval for the exact disclosure and destination.")
+            self.approved.add(approval_id)
+            if audit:
+                audit("disclosure_approved", record)
+
+
 def retryable_request(error):
     status = getattr(error, "status_code", 0) or 0
     return (isinstance(error, (ModelProtocolError, APIConnectionError, APIResponseValidationError))
@@ -213,15 +255,13 @@ class ConfiguredModel:
             raise ValueError("BDA_MODEL_TIMEOUT_SECONDS must be positive and finite")
         self.client = Anthropic(base_url=os.environ["ANTHROPIC_BASE_URL"],
                                 api_key=os.getenv("ANTHROPIC_API_KEY") or os.environ["ANTHROPIC_AUTH_TOKEN"],
-                                timeout=timeout, max_retries=0)
+                                timeout=timeout, max_retries=0, http_client=DefaultHttpxClient(follow_redirects=False))
 
     def turn(self, context, tools, previous, *, older_exchanges=(), audit=None, output_tokens=None):
         messages = [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
         exchanges = [*older_exchanges, previous] if previous else older_exchanges
         for exchange in exchanges:
             messages.extend(exchange_messages(exchange))
-        effort = os.getenv("BDA_MODEL_EFFORT")
-        options = {"extra_body": {"output_config": {"effort": effort}}} if effort else {}
         untrusted = prompt(
             "system.data_and_skills" if any(tool["name"] == SKILL["name"] for tool in tools) else "system.data"
         )
@@ -231,7 +271,7 @@ class ConfiguredModel:
             system += "\n\n# Research Notebook\n\n" + prompt("notebook.guidance", preserve_layout=True)
         payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"], messages=messages,
             system=system,
-            tools=tools, **options, tool_choice={"type": "auto"})
+            tools=tools, tool_choice={"type": "auto"})
         response = ModelResponse.from_message(self._request(payload, audit))
         if (response.stop_reason not in {"tool_use", "end_turn"}
                 or response.stop_reason == "tool_use" and not response.calls
@@ -250,15 +290,24 @@ class ConfiguredModel:
         usage = msg.usage.model_dump() if msg.usage is not None else None
         text = "\n\n".join(block.text for block in msg.content if block.type == "text").strip()
         if msg.stop_reason != "end_turn" or not text or any(block.type == "tool_use" for block in msg.content):
-            raise ModelProtocolError(f"Expected a complete prose summary; stop={msg.stop_reason}", usage)
+            raise ModelProtocolError(f"Expected a complete prose summary; stop={msg.stop_reason}", usage,
+                                     truncated=msg.stop_reason == "max_tokens")
         return text, usage
 
     def _request(self, payload, audit):
         payload = redact_credentials(payload)
+        disclosure = getattr(self, "disclosure", None)
+        if disclosure is None:
+            raise DisclosureRequired("Configure model disclosure before sending a request.")
+        client = self.client
+        destination = str(client.base_url)
+        disclosure.authorize(destination, payload, audit)
+        if client is not self.client or destination != str(client.base_url):
+            raise DisclosureRequired("Model destination changed after disclosure authorization.")
         if audit:
             audit("request", payload)
         try:
-            msg = self.client.messages.create(**payload)
+            msg = client.messages.create(**payload)
         except Exception as exc:
             if audit:
                 audit("request_error", {"type": type(exc).__name__, "status": getattr(exc, "status_code", None)})

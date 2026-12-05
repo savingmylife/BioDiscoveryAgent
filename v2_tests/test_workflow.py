@@ -15,10 +15,16 @@ from nbclient.exceptions import CellTimeoutError
 from benchmarks.v2.run import DESIGN, FixtureModel
 from biodiscovery.agent import run_study
 from biodiscovery.memory import Memory
-from biodiscovery.v2.model import ConfiguredModel, SKILL
+from biodiscovery.v2.model import ConfiguredModel, Disclosure, SKILL
 from biodiscovery.v2.isolation import Limits
 from biodiscovery.v2.skills import Skills
 from biodiscovery.v2.workflow import compile_graph
+
+
+def fixture_gateway():
+    gateway = object.__new__(ConfiguredModel)
+    gateway.disclosure = Disclosure("authorized", {})
+    return gateway
 
 
 class Actions:
@@ -436,7 +442,7 @@ class GatewayTest(unittest.TestCase):
                             block for block in payload["content"] if not block.get("omitted")
                         ]})
 
-                    gateway = object.__new__(ConfiguredModel)
+                    gateway = fixture_gateway()
                     gateway.name = "fixture"
                     runtime = SimpleNamespace(mode=manifest["execution"], limits=Limits(), operations={})
                     settings = {**manifest, "context_limits": {**manifest["context_limits"], "context_chars": limit}}
@@ -551,7 +557,7 @@ class GatewayTest(unittest.TestCase):
                 http_client=httpx.Client(transport=httpx.MockTransport(serve)),
             ) as gateway.client:
                 report = run_study(dataset, root / "run", "Check replication", {}, gateway, budget=5,
-                                   finalization_budget=0)
+                                   finalization_budget=0, disclosure="authorized")
             self.assertEqual(report["status"], "BUDGET_EXHAUSTED", report["reason"])
             return requests
 
@@ -586,7 +592,7 @@ class GatewayTest(unittest.TestCase):
                                    input={"name": "sample-replication"}) for i in range(count)]
                     return httpx.Response(200, json=dict(id="msg", type="message", role="assistant",
                         model="fixture", stop_reason=stop, content=blocks, usage=dict(input_tokens=12, output_tokens=7)))
-                gateway = object.__new__(ConfiguredModel)
+                gateway = fixture_gateway()
                 gateway.name = "fixture"
                 with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                                http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
@@ -618,7 +624,8 @@ class GatewayTest(unittest.TestCase):
             gateway.name = "fixture"
             with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                            http_client=httpx.Client(transport=httpx.MockTransport(respond))) as gateway.client:
-                report = run_study(dataset, root / "run", "Assess design", {}, gateway, budget=2, finalization_budget=0)
+                report = run_study(dataset, root / "run", "Assess design", {}, gateway, budget=2,
+                                   finalization_budget=0, disclosure="authorized")
             self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
             self.assertEqual(requests[1]["messages"][1]["content"], [text])
             self.assertIn("were not executed", json.loads(requests[1]["messages"][0]["content"])["request_feedback"])
@@ -641,7 +648,7 @@ class GatewayTest(unittest.TestCase):
                     dict(type="tool_use", id="tool1", name="load_skill", input={"name": "1"}),
                 ], usage=dict(input_tokens=12, output_tokens=7)))
 
-        gateway = object.__new__(ConfiguredModel)
+        gateway = fixture_gateway()
         gateway.name = "fixture"
         with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                        http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
@@ -673,7 +680,8 @@ class GatewayTest(unittest.TestCase):
             gateway.name = "fixture"
             with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                            http_client=httpx.Client(transport=httpx.MockTransport(serve))) as gateway.client:
-                report = run_study(dataset, root / "run", "Verify accounting", {}, gateway, budget=2)
+                report = run_study(dataset, root / "run", "Verify accounting", {}, gateway, budget=2,
+                                   disclosure="authorized")
             usage = json.loads((root / "run/usage.json").read_text())
         self.assertEqual(report["status"], "BUDGET_EXHAUSTED", report["reason"])
         self.assertEqual(len(requests), 2)
@@ -688,7 +696,7 @@ class GatewayTest(unittest.TestCase):
                 stop_reason="tool_use", content=[dict(type="tool_use", id="tool1", name="load_skill",
                                                       input={"name": "sample-replication"})],
                 usage=dict(input_tokens=12, output_tokens=7)))
-        gateway = object.__new__(ConfiguredModel)
+        gateway = fixture_gateway()
         gateway.name = "fixture"
         gateway.client = Anthropic(api_key="fixture", base_url="http://fixture.invalid",
                                    http_client=httpx.Client(transport=httpx.MockTransport(serve)), max_retries=0)
@@ -741,7 +749,7 @@ class GatewayTest(unittest.TestCase):
                 with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                                http_client=httpx.Client(transport=httpx.MockTransport(respond))) as gateway.client:
                     report = run_study(data, root / "run", "Assess replication", {}, gateway, no_skills=True,
-                                       budget=5, finalization_budget=2)
+                                       budget=5, finalization_budget=2, disclosure="authorized")
                 self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
                 self.assertEqual(report["summary"]["status"], "completed" if summarize else "unavailable")
                 self.assertEqual(len(requests), 5)

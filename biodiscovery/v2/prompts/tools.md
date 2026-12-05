@@ -13,9 +13,19 @@ existing question, including resolving it, use operation=update and its original
 
 Execute a cell in the persistent R kernel. obj is a Seurat object; design contains the declared
 field names and groups. Inspect authorized data as needed. Choose any suitable R plotting method.
-Inline plots are archived, and you can optionally list files saved in the working directory. The first
-eligible PNG is attached; use read_artifact to view others. Variables persist even after ordinary
-errors.
+Inline plots and supported new or modified files in the working directory are archived automatically.
+List files explicitly if needed. Eligible PNGs can be displayed subject to disclosure approval.
+Variables persist after ordinary errors.
+
+## recovery
+
+Relate this execution to a failed analysis by execution reference. Use diagnose to investigate, validate
+to check a repair, or resume to rerun the analysis or produce its result with an alternative method.
+Only a resumed analysis with new recorded evidence can close recovery as successful.
+
+## abandon_recovery
+
+Close recovery for a failed analysis and record why it was abandoned.
 
 ## read_artifact
 
@@ -40,7 +50,7 @@ executing it. Offset counts characters.
 
 ## read_execution_output
 
-Page through a recorded R execution by ID. Offset counts characters and defaults to zero. Original notebook_json MIME
+Page through a recorded R execution by X reference. Offset counts characters and defaults to zero. Original notebook_json MIME
 blocks are local-only.
 
 ## propose_finish
@@ -63,8 +73,10 @@ Assess the pending proposal against the goal, verified facts and design.
 
 ## read_memory
 
-Search this run. Filters combine. A record ID selects its revisions, newest first. Without an ID,
-search the latest version of each record. Offset counts matching records.
+By default list a small index of questions and scientific notes. Select kind=analysis or kind=evidence
+for those records. Filters combine. Use Q, N, X, or E references to read records and their revisions.
+Set detail=true for bounded excerpts. Use read_notebook for code and read_execution_output for R output.
+Offset counts matching records.
 
 ## write_research_notes
 

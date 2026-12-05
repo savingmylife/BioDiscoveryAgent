@@ -16,7 +16,7 @@ from jupyter_client.kernelspec import NoSuchKernel
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
-from .artifacts import PNG_SIGNATURE, archive_file, fingerprint_file
+from .artifacts import PNG_SIGNATURE, FileReadBudget, archive_file, fingerprint_file, scan_files
 from .notebook import ResearchNotebook
 
 
@@ -318,34 +318,57 @@ class RRuntime:
             raise ApprovalRequired("This R cell needs human approval")
         self.initialize_study()
         max_bytes = self.limits.file_mb << 20
-        before = {}
-        issues = []
-        for name in files:
-            try:
-                before[name] = fingerprint_file(self.exchange, name, max_bytes)
-            except (OSError, ValueError) as exc:
-                issues.append(f"{name}: Could not inspect before execution ({type(exc).__name__})")
-        _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
-                             question_id=question_id, allow_code_error=True)
+        if len(files) > 64:
+            raise ValueError("At most 64 explicit artifact paths are allowed")
+        directory = os.open(self.exchange, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        try:
+            candidates = scan_files(directory)
+            before, issues = {}, []
+            read_budget = FileReadBudget(max_bytes)
+            for name in dict.fromkeys([*files, *sorted(candidates or {})]):
+                try:
+                    before[name] = fingerprint_file(directory, name, max_bytes, budget=read_budget)
+                except (OSError, ValueError) as exc:
+                    if name in files:
+                        issues.append(f"{name}: Could not inspect before execution ({type(exc).__name__})")
+            _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
+                                 question_id=question_id, allow_code_error=True)
+            current = scan_files(directory)
+            discovered = []
+            if candidates is None or current is None:
+                issues.append("Automatic artifact discovery skipped because the directory scan was incomplete.")
+            else:
+                discovered = [name for name, stamp in sorted(current.items()) if stamp != candidates.get(name)]
+            snapshots = []
+            read_budget = FileReadBudget(max_bytes)
+            for name in dict.fromkeys([*files, *discovered]):
+                if name not in before and (name in files or name in (candidates or {})):
+                    continue
+                if name not in files and current[name][0] > read_budget.remaining:
+                    issue = "Some automatic artifacts exceeded the per-cell file budget."
+                    if issue not in issues:
+                        issues.append(issue)
+                    continue
+                try:
+                    item = archive_file(directory, name, self.root, max_bytes, before_sha256=before.get(name),
+                                        budget=read_budget)
+                except (OSError, ValueError) as exc:
+                    if name in files:
+                        issues.append(f"{name}: {str(exc)[:300]}")
+                else:
+                    snapshots.append(item)
+        finally:
+            os.close(directory)
         error = cell.metadata.get("error")
         text, observed_text, visible_output, images, output_index = self._capture_outputs(cell)
-        snapshots = list(images)
-        for name, prior in before.items() if error is None else ():
-            try:
-                snapshots.append(archive_file(self.exchange, name, self.root, max_bytes, before_sha256=prior))
-            except ValueError as exc:
-                issues.append(f"{name}: {exc}")
-            except OSError as exc:
-                issues.append(f"{name}: {type(exc).__name__}")
-        for item in snapshots:
+        for item in [*images, *snapshots]:
             media_type = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
-            if media_type == "image/png" and not item.get("inline"):
-                with (self.root / item["path"]).open("rb") as stream:
-                    if stream.read(len(PNG_SIGNATURE)) != PNG_SIGNATURE:
-                        media_type = "application/octet-stream"
-                        issues.append(f"{item['name']}: Invalid PNG signature")
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
                         media_type=media_type)
+        if cell.metadata["status"] != "completed":
+            cell.metadata["partial_files"] = [dict(item, partial=True) for item in snapshots]
+            snapshots = []
+        snapshots = [*images, *snapshots]
         partial_result = cell.metadata["status"] == "code_error" and visible_output
         output = observed_text if partial_result else text
         facts = dict(output=output[:self.output_chars], truncated=len(output) > self.output_chars, error=error, file_errors=issues,

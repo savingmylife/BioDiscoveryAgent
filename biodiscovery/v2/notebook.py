@@ -160,16 +160,23 @@ class ResearchNotebook:
             if record["origin"] == "trusted_tool":
                 lines.append(f"[Recorded result]({quote(record['artifact'])})")
         files = [item for item in record.get("files", []) if not item.get("inline")]
-        figures = [item for item in files if item["media_type"] == "image/png"]
+        image_types = {"image/png", "image/jpeg"}
+        figures = [item for item in files if item["media_type"] in image_types]
         lines.extend(f"![Recorded figure {number}]({quote(item['path'])})"
                      for number, item in enumerate(figures, 1))
         links = []
         for item in files:
-            if item["media_type"] != "image/png":
+            if item["media_type"] not in image_types:
                 name = escape(" ".join(item["name"].splitlines())).replace("[", "&#91;").replace("]", "&#93;")
                 links.append(f"[{name}]({quote(item['path'])})")
         if links:
             lines.append(" · ".join(links))
+        if partial := record.get("partial_files"):
+            lines.append("**Partial files from an incomplete execution.**")
+            for index, item in enumerate(partial, 1):
+                label = f"Partial artifact {index}"
+                link = f"[{label}]({quote(item['path'])})"
+                lines.append("!" + link if item["media_type"] in image_types else link)
         if lines:
             self.note("\n\n".join(lines), kind="execution_sources", execution_id=record["execution_id"],
                       status=record["status"], evidence_id=evidence_id)

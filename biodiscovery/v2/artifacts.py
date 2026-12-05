@@ -6,54 +6,111 @@ import json
 import os
 from pathlib import Path
 import stat
+from contextlib import ExitStack
+from dataclasses import dataclass
 from uuid import uuid4
 
 
 PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+JPEG_SIGNATURE = b"\xff\xd8\xff"
+DISCOVERABLE = {".png", ".csv", ".tsv", ".txt", ".json", ".md", ".log", ".pdf", ".jpg", ".jpeg"}
+SCAN_ENTRIES = 256
+SCAN_DEPTH = 3
 
 
-def _inspect_file(directory, name, max_bytes, dest=None):
-    if not name or name in (".", "..") or Path(name).name != name:
-        raise ValueError("Expected a filename in the kernel working directory")
-    # O_NOFOLLOW and fstat apply to the same open descriptor. Never follow kernel-owned links.
-    fd = os.open(directory / name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+@dataclass
+class FileReadBudget:
+    remaining: int
+
+
+def _inspect_file(directory, name, max_bytes, dest=None, *, budget=None):
+    parts = name.split("/")
+    if len(parts) > SCAN_DEPTH + 1 or any(part in ("", ".", "..") or "\x00" in part for part in parts):
+        raise ValueError("Expected a relative file path in the kernel working directory")
+    with ExitStack() as stack:
+        parent = directory
+        for part in parts[:-1]:
+            parent = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+            stack.callback(os.close, parent)
+        fd = os.open(parts[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
     h = hashlib.sha256()
     size = 0
     with os.fdopen(fd, "rb") as src:
         st = os.fstat(src.fileno())
-        if not stat.S_ISREG(st.st_mode) or st.st_size > max_bytes:
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > max_bytes:
             raise ValueError("Artifact exceeds the file budget or is not a regular file")
-        while block := src.read(1 << 20):
+        if budget is not None:
+            if st.st_size > budget.remaining:
+                raise ValueError("Per-cell artifact byte budget exceeded")
+            budget.remaining -= st.st_size
+        while block := src.read(min(1 << 20, st.st_size - size + 1)):
             size += len(block)
-            if size > max_bytes:
-                raise ValueError("Artifact exceeded the file budget")
+            if size > st.st_size:
+                raise ValueError("Artifact grew while being read")
             h.update(block)
             if dest is not None:
                 dest.write(block)
         after = os.fstat(src.fileno())
-        if size != after.st_size or (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (
+        if after.st_nlink != 1 or size != after.st_size or (st.st_size, st.st_mtime_ns, st.st_ctime_ns) != (
                 after.st_size, after.st_mtime_ns, after.st_ctime_ns):
             raise ValueError("Artifact changed while being read")
     return h.hexdigest(), size
 
 
-def fingerprint_file(directory, name, max_bytes):
+def fingerprint_file(directory, name, max_bytes, *, budget=None):
     try:
-        return _inspect_file(directory, name, max_bytes)[0]
+        return _inspect_file(directory, name, max_bytes, budget=budget)[0]
     except FileNotFoundError:
         return None
 
 
-def archive_file(directory, name, root, max_bytes, *, before_sha256=None):
+def scan_files(directory):
+    """Find bounded candidate paths without following symlinks. None means incomplete."""
+    entries = 0
+    names = {}
+
+    def visit(fd, prefix, depth):
+        nonlocal entries
+        with os.scandir(fd) as listing:
+            for entry in listing:
+                entries += 1
+                if entries > SCAN_ENTRIES:
+                    return False
+                name = prefix + entry.name
+                if depth < SCAN_DEPTH and entry.is_dir(follow_symlinks=False):
+                    child = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+                    try:
+                        if not visit(child, name + "/", depth + 1):
+                            return False
+                    finally:
+                        os.close(child)
+                elif Path(name).suffix.lower() in DISCOVERABLE and entry.is_file(follow_symlinks=False):
+                    st = entry.stat(follow_symlinks=False)
+                    names[name] = (st.st_size, st.st_dev, st.st_ino, st.st_mtime_ns, st.st_ctime_ns)
+        return True
+
+    try:
+        return names if visit(directory, "", 0) else None
+    except OSError:
+        return None
+
+
+def archive_file(directory, name, root, max_bytes, *, before_sha256=None, budget=None):
     artifact_id = uuid4().hex
-    suffix = ".png" if Path(name).suffix.lower() == ".png" else ""
+    extension = Path(name).suffix.lower()
+    signature = {".png": PNG_SIGNATURE, ".jpg": JPEG_SIGNATURE, ".jpeg": JPEG_SIGNATURE}.get(extension)
+    suffix = extension if signature else ""
     path = root / "artifacts" / (artifact_id + suffix)
     dest = path.open("xb")
     try:
         with dest:
-            sha256, size = _inspect_file(directory, name, max_bytes, dest)
+            sha256, size = _inspect_file(directory, name, max_bytes, dest, budget=budget)
             if sha256 == before_sha256:
                 raise ValueError("File content is unchanged from before this cell")
+        if signature:
+            with path.open("rb") as stream:
+                if stream.read(len(signature)) != signature:
+                    raise ValueError("Invalid image signature")
     except BaseException:
         path.unlink(missing_ok=True)
         raise

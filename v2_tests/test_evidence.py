@@ -63,9 +63,17 @@ class ExecutionEvidenceTest(unittest.TestCase):
                 notes=[dict(kind="finding", text="Pre-error output was recorded.", evidence_ids=refs)],
             )
 
+        def execute(cell):
+            def request(ctx):
+                args = dict(code=cell.source, purpose=cell.metadata.get("purpose", "Exercise empty output"), files=[])
+                if cell is recorded[16]:
+                    failure = ctx["execution_recovery"]["failures"][0]
+                    args["recovery"] = dict(action="resume", execution_id=failure["execution_id"])
+                return "execute_r", args
+            return request
+
         model = Actions([
-            *(action("execute_r", code=cell.source, purpose=cell.metadata.get("purpose", "Exercise empty output"),
-                     files=[]) for cell in cells),
+            *(execute(cell) for cell in cells),
             read_transcript, action("read_memory", kind="evidence"), conclude,
         ])
         with tempfile.TemporaryDirectory() as tmp:
