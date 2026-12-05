@@ -100,6 +100,7 @@ class RRuntime:
         self.stack = ExitStack()
         self.client = None
         self.inputs = None
+        self.environment = None
         self.output_chars = 24000
         self.closed = False
         self.usable = True
@@ -247,10 +248,31 @@ class RRuntime:
             raise ValueError("Use a Seurat RDS for general R execution")
         self._start(dataset, design_path)
         seed = manifest.get("r_seed", 1)
-        environment, _ = self._cell(
+        environment, recorded = self._cell(
             f'set.seed({seed}L)\nprint(sessionInfo())\nprint(.libPaths())\n'
-            'print(packageVersion("IRkernel"))\nprint(packageVersion("jsonlite"))\nprint(R.home("bin"))',
+            'print(packageVersion("IRkernel"))\nprint(packageVersion("jsonlite"))\nprint(R.home("bin"))\n'
+            'local({\n'
+            '  proc <- function(path, pattern) {\n'
+            '    lines <- tryCatch(suppressWarnings(readLines(path, n=80L, warn=FALSE)),\n'
+            '                      error=function(e) character())\n'
+            '    grep(pattern, lines, value=TRUE)\n'
+            '  }\n'
+            '  resources <- list(\n'
+            '    cpu_affinity=proc("/proc/self/status", "^Cpus_allowed_list:"),\n'
+            '    process_limits=proc("/proc/self/limits", "^Max (cpu time|file size|address space)"),\n'
+            '    configured_threads=Sys.getenv("OMP_NUM_THREADS", unset=NA_character_))\n'
+            '  summary <- list(version=R.version.string, platform=R.version$platform,\n'
+            '                  system=unname(Sys.info()[["sysname"]]), resources=resources)\n'
+            '  cat("BDA_R_ENVIRONMENT ", jsonlite::toJSON(summary, auto_unbox=TRUE, na="null"), "\\n", sep="")\n'
+            '})',
             "Record the R environment and set the random seed", origin="initialization")
+        stdout = "".join(out.text for out in recorded.outputs
+                         if out.output_type == "stream" and out.name == "stdout")
+        marker = "BDA_R_ENVIRONMENT "
+        summary = next((line[len(marker):] for line in stdout.splitlines() if line.startswith(marker)), None)
+        if summary is None:
+            raise StartupError("The R kernel did not return its environment summary")
+        self.environment = json.loads(summary)
         if manifest["format"] == "h5ad":
             export_h5ad_metadata(dataset, self.root, manifest["design"])
         if self.mode == "trusted":

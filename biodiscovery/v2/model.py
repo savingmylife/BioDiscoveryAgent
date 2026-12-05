@@ -9,6 +9,7 @@ from anthropic import APIConnectionError, APIResponseValidationError, Anthropic,
 from dotenv import load_dotenv
 
 from .prompts import prompt, snapshot_prompt
+from ..literature import DATABASE_NAMES
 
 
 def schema(name, description, fields, *, optional=()):
@@ -34,7 +35,7 @@ for tool in (EXECUTE, *OBSERVE):
     tool["input_schema"]["required"].remove("question_id")
     tool["input_schema"]["properties"]["question_id"] = {"type": "string"}
 EXECUTE["input_schema"]["properties"]["intent"] = dict(
-    enum=["exploration", "hypothesis_test"],
+    enum=["exploration", "hypothesis_test", "environment", "documentation"],
     description=prompt("tools.analysis_intent"))
 EXECUTE["input_schema"]["properties"]["recovery"] = dict(
     type="object", additionalProperties=False, required=["action", "execution_id"],
@@ -49,7 +50,7 @@ LITERATURE = schema(
     prompt("tools.search_literature"),
     dict(query={"type": "string", "minLength": 2, "maxLength": 300},
          limit={"type": "integer", "minimum": 1, "maximum": 5},
-         database={"enum": ["europe_pmc", "pubmed", "semantic_scholar"]},
+         database={"enum": list(DATABASE_NAMES)},
          cursor={"type": "string", "minLength": 1, "maxLength": 2048}),
 )
 LITERATURE["input_schema"]["required"] = ["query"]

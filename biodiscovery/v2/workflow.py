@@ -24,6 +24,9 @@ from .artifacts import view_file
 from .runtime import ApprovalRequired, digest, execution_status, write_json
 
 
+DISCOVERY_INTENTS = {"environment", "documentation"}
+
+
 class State(TypedDict, total=False):
     stage: str
     calls: int
@@ -116,6 +119,8 @@ def memory_summary(record, run_id, excerpt_limit):
                 source["cell_id"] = f"{key}-v1"
         entry["operation"] = body["operation"]
         entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
+        if intent := body.get("request", {}).get("intent"):
+            entry["intent"] = intent
         if "facts" in body and record["status"] != "output_restricted":
             facts = body["facts"]
             detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
@@ -310,7 +315,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
     run_id = manifest["run_id"]
-    native_refs = manifest.get("workflow") == "biodiscovery-v2.2"
+    capability_catalog = manifest.get("workflow") == "biodiscovery-v2.3"
+    native_refs = capability_catalog or manifest.get("workflow") == "biodiscovery-v2.2"
     references = {prefix: [] for prefix in ("X", "N", "P", "V")}
     artifact_labels = {}
 
@@ -467,7 +473,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return next((attempt for attempt in state.get("recovery", {}).get("failures", [])
                      if attempt["execution_id"] == execution_id), None)
 
-    def build_context(state, configured):
+    def build_context(state, configured, offered):
         questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
         active = {key for key, item in questions.items() if item["status"] == "investigating"}
         open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
@@ -493,6 +499,29 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             }
             if skills is not None:
                 context["r_session"]["skill_resources"] = prompt("runtime.skill_resources")
+        if capability_catalog:
+            names = [tool["name"] for tool in offered]
+            catalog = {"agent_tools": names}
+            if environment := getattr(runtime, "environment", None):
+                context["runtime"]["environment"] = environment
+            if "execute_r" in names:
+                permission = ("Per-cell local approval required." if runtime.mode == "reviewed"
+                              else "Available in the isolated R session.")
+                catalog["r_packages"] = dict(access="execute_r", status="available", permission=permission,
+                                             description=prompt("runtime.r_discovery"))
+                catalog["documentation"] = dict(access="execute_r", status="available", permission=permission,
+                                                 description=prompt("runtime.r_documentation"))
+            if "load_skill" in names and skills.index:
+                catalog["skills"] = dict(index="skill_index", access=["load_skill", "read_skill_resource"],
+                                         status="available", permission="Local indexed text only.")
+            if "search_literature" in names:
+                catalog["external_services"] = [
+                    dict(name=DATABASE_NAMES[key], access="search_literature", database=key, status="enabled",
+                         description="Published bibliographic records and abstracts.",
+                         permission="Public search terms only. Service reachability is checked on use.")
+                    for key in schemas["search_literature"]["properties"]["database"]["enum"]
+                ]
+            context["capabilities"] = catalog
         guide = state.get("active_guide")
         if state["stage"] == "research" and guide and 0 < state["calls"] - guide["turn"] <= 3:
             context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}
@@ -515,14 +544,19 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         recovery=dict(recovery, status="failed"),
                         **({"stage": "finalization"} if reserved and not state.get("proposal") else {}))
         configured = isinstance(model, ConfiguredModel)
-        context = build_context(state, configured)
         offered = available(state)
+        context = build_context(state, configured, offered)
         last = state.get("last")
         exchanges = list(state.get("exchanges", []))
         if not configured and last:
             replies = last if isinstance(last, list) else [last]
             exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
         omitted = state.get("omitted_exchanges", 0)
+        if configured:
+            recent = [exchange for exchange in exchanges if not exchange.get("discovery_only")
+                      or state["calls"] - exchange["turn"] < 2]
+            omitted += len(exchanges) - len(recent)
+            exchanges = recent
         if omitted:
             context["omitted_tool_exchanges"] = omitted
         base_tokens = (model_settings.get("critic_output_tokens", model_settings["output_tokens"])
@@ -871,6 +905,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                               truncated=len(chunk) > limit, execution_id=execution["id"],
                               status=execution["status"], output_source=field, cell_id=rec["cell_id"],
                               next_offset=offset + limit if len(chunk) > limit else None)
+                if rec.get("request", {}).get("intent") in DISCOVERY_INTENTS:
+                    result["intent"] = rec["request"]["intent"]
                 if rec.get("partial_result"):
                     result.update(partial_result=True, evidence_id=rec["evidence_id"])
             elif name == "read_artifact":
@@ -933,10 +969,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result["retrieval"] = location
                 update["literature_seen"] = seen
             elif name in runtime.operations or name == "execute_r":
+                discovery = args.get("intent") in DISCOVERY_INTENTS
                 key = args.get("question_id")
                 if key and key not in state["questions"]:
                     raise ValueError("Unknown research question")
                 if recovery_action := args.get("recovery"):
+                    if discovery:
+                        raise ValueError("Capability queries do not change analysis recovery. Use an analysis intent to resume.")
                     target = recovery_target(reference_state, recovery_action["execution_id"])
                     if target is None:
                         raise ValueError("Use a failed execution from execution_recovery")
@@ -978,6 +1017,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                   reason=f"R output exceeded the {runtime.limits.capture_mb} MiB capture limit. "
                                          "Read the captured portion or query a smaller page in R.")
                     is_error = True
+                elif discovery:
+                    status = record["status"]
+                    memory.update_memory(op, dict(status=status, content=dict(request=args, **record)),
+                                         "Recorded local capability query")
+                    result = dict(status=status, intent=args["intent"], execution_id=op, facts=record["facts"])
+                    is_error = status == "code_error"
                 elif record["facts"].get("error") is not None and not record.get("partial_result"):
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
                                          "R returned an ordinary error")
@@ -1088,7 +1133,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             else:
                 entry["message"] = result[:400]
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
-        if name == "execute_r" and isinstance(result, dict):
+        if name == "execute_r" and isinstance(result, dict) and args.get("intent") not in DISCOVERY_INTENTS:
             recovery = state.get("recovery", {})
             if recovery:
                 action = args.get("recovery", {}).get("action", "diagnose")
@@ -1175,7 +1220,20 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update["last"] = replies[0] if len(replies) == 1 else replies
         update["reference_ids"] = {prefix: list(keys) for prefix, keys in reference_lists({**state, **update}).items()}
         if "exchanges" in state and len(replies) == len(state["actions"]):
-            exchange = redact_credentials(dict(blocks=blocks, replies=replies, stop_reason=state["stop_reason"]))
+            discovery_only = bool(replies)
+            for reply in replies:
+                call = reply["call"]
+                if call["name"] == "execute_r" and call["input"].get("intent") in DISCOVERY_INTENTS:
+                    continue
+                content = reply["result"]["content"]
+                if call["name"] == "read_execution_output" and isinstance(content, str):
+                    record = json.loads(content)
+                    if isinstance(record, dict) and record.get("intent") in DISCOVERY_INTENTS:
+                        continue
+                discovery_only = False
+                break
+            exchange = redact_credentials(dict(blocks=blocks, replies=replies, stop_reason=state["stop_reason"],
+                                                turn=state["calls"], discovery_only=discovery_only))
             update["exchanges"] = [*state["exchanges"], exchange]
         next_state = {**state, **update}
         if state["calls"] >= request_limit(next_state) and not next_state.get("status"):

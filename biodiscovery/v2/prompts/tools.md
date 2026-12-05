@@ -85,7 +85,8 @@ this when an important finding, counterevidence, or new hypothesis is worth reta
 
 ## analysis_intent
 
-Optional analysis intent. A question ID is optional for either intent.
+Optional intent. Use environment for local inventories and documentation for installed software help.
+These two intents record the execution and output without registering scientific evidence.
 
 ## notes
 

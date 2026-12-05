@@ -7,11 +7,6 @@ from urllib.request import urlopen
 from xml.etree import ElementTree
 
 
-DATABASE_NAMES = {
-    "europe_pmc": "Europe PMC",
-    "pubmed": "PubMed",
-    "semantic_scholar": "Semantic Scholar",
-}
 EXCLUDED_TITLES = re.compile(r"conference abstracts|meeting abstracts|abstracts of the|abstract supplement", re.I)
 PUBMED = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/"
 
@@ -157,17 +152,25 @@ def _deduplicate(records):
     return [record for _, record in groups]
 
 
+_DATABASES = {
+    "europe_pmc": ("Europe PMC", _europe_pmc),
+    "pubmed": ("PubMed", _pubmed),
+    "semantic_scholar": ("Semantic Scholar", _semantic_scholar),
+}
+DATABASE_NAMES = {key: name for key, (name, _) in _DATABASES.items()}
+
+
 def search_literature(query: str, limit: int = 10, cursor: str | None = None, *, database: str = "europe_pmc"):
     if not query.strip() or not 1 <= limit <= 25:
         raise ValueError("Expected a query and limit in 1..25")
-    adapters = {"europe_pmc": _europe_pmc, "pubmed": _pubmed, "semantic_scholar": _semantic_scholar}
-    if database not in adapters:
+    if database not in _DATABASES:
         raise ValueError("Unknown literature database")
-    submitted, records, total, next_cursor = adapters[database](query, limit, cursor)
+    name, adapter = _DATABASES[database]
+    submitted, records, total, next_cursor = adapter(query, limit, cursor)
     filtered = [record for record in records
                 if not record["journal"].strip().casefold().startswith("frontiers")
                 and not EXCLUDED_TITLES.search(record["title"] or "")]
-    return dict(database=DATABASE_NAMES[database], database_id=database, query=submitted, requested_query=query,
+    return dict(database=name, database_id=database, query=submitted, requested_query=query,
                 retrieved=datetime.now(timezone.utc).isoformat(), records=_deduplicate(filtered),
                 cursor=cursor, next_cursor=next_cursor, hit_count=total,
                 filter="Excluded journals starting with Frontiers and conference or abstract supplements from retrieved page")

@@ -61,7 +61,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         raise ValueError("Background and constraints must be strings")
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
-    manifest = dict(workflow="biodiscovery-v2.2", run_id=uuid4().hex, dataset=str(dataset),
+    manifest = dict(workflow="biodiscovery-v2.3", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature, skills_enabled=skills is not None,
@@ -279,7 +279,7 @@ def main(argv=None):
                    help=argparse.SUPPRESS)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
-    p.add_argument("--literature", action="store_true", help="Authorize public search terms to Europe PMC")
+    p.add_argument("--literature", action="store_true", help="Authorize public queries to the registered literature services")
     p.add_argument("--no-skills", action="store_true", help="Run without indexing Skills or offering Skill tools")
     defaults = Limits()
     for key, value in asdict(defaults).items():

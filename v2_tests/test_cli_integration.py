@@ -107,6 +107,13 @@ class CliIntegration(unittest.TestCase):
                 self.assertEqual(tools, [tool for tool in baseline if tool["name"] not in skill_tools])
                 self.assertFalse({"skill_index", "guides", "recent_guide"} & context.keys())
                 self.assertNotIn("skill_resources", context["r_session"])
+                self.assertNotIn("skills", context["capabilities"])
+                self.assertEqual(context["capabilities"]["agent_tools"], [tool["name"] for tool in tools])
+            enabled_index = enabled.turns[0][0]["capabilities"]
+            self.assertEqual(enabled_index["skills"]["index"], "skill_index")
+            advertised = {service["database"] for service in enabled_index["external_services"]}
+            offered = next(tool for tool in enabled.turns[0][1] if tool["name"] == "search_literature")
+            self.assertEqual(advertised, set(offered["input_schema"]["properties"]["database"]["enum"]))
             for name in ("enabled", "disabled"):
                 run = root / name
                 trace = [json.loads(line) for line in (run / "model_turns.jsonl").read_text().splitlines()]
