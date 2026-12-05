@@ -179,8 +179,10 @@ class ConfiguredModel:
         untrusted = prompt(
             "system.data_and_skills" if any(tool["name"] == SKILL["name"] for tool in tools) else "system.data"
         )
+        system = (prompt("system.critic", untrusted=untrusted) if context.get("phase") == "critic"
+                  else prompt("system.research", preserve_layout=True, untrusted=untrusted))
         payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"], messages=messages,
-            system=prompt("system.research", untrusted=untrusted),
+            system=system,
             tools=tools, **options, tool_choice={"type": "any"})
         msg = self._request(payload, audit)
         calls = [block for block in msg.content if block.type == "tool_use"]
