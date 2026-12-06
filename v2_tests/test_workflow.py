@@ -42,8 +42,14 @@ question = action("set_question", operation="create", question="Is the planned c
                   status="investigating", reason="Assess the design.")
 incomplete = action("propose_finish", request_review=True, status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
                     interpretation="Missing study metadata.", evidence=[], limitations="No observation.")
-accept = action("review", decision="accept", reason="Limitations are explicit.")
-reanalyze = action("review", decision="reanalyze", reason="Inspect the experimental units.")
+def accept(ctx):
+    proposal = ctx["proposal"]
+    claims = [dict(claim=proposal["interpretation"], evidence_ids=proposal["evidence"],
+                   assessment="supported", reason="Synthetic response for the cited evidence.")] if proposal["evidence"] else []
+    return "review", dict(decision="accept", reason="The fixture assessment is complete.", claims=claims)
+
+
+reanalyze = action("review", decision="reanalyze", reason="Inspect the experimental units.", claims=[])
 
 
 def inspect(ctx):
@@ -303,6 +309,181 @@ class WorkflowTests(unittest.TestCase):
         self.assertIn("read_memory", [tool["name"] for tool in model.turns[-1][1]])
         page = json.loads(model.turns[-1][2]["result"]["content"])
         self.assertEqual(page["records"][0]["record_id"], report["proposal_id"])
+
+    def test_acceptance_record_links_reviewed_proposal_and_verified_evidence(self):
+        def propose(ctx):
+            return "propose_finish", dict(status="PARTIAL", outcome="DESCRIPTIVE",
+                interpretation="Retrieved a bibliographic record.", limitations="No independent verification.",
+                evidence=list(ctx["evidence"]), request_review=True)
+
+        claim = "Retrieved a bibliographic record."
+        def attempt(evidence_ids, excerpt=claim):
+            return action("review", decision="accept", reason="Fixture.", claims=[
+                dict(claim=excerpt, evidence_ids=evidence_ids, assessment="supported", reason="Fixture."),
+            ])
+
+        model = Actions([
+            action("search_literature", query="experimental units"), propose,
+            action("read_memory", kind="literature"), action("read_notebook"),
+            action("review", decision="accept", reason="Overall approval.", claims=[]),
+            attempt(["E99"]), attempt([]), attempt(["E01"], "Claim absent from the proposal."), accept,
+        ])
+        with patch("biodiscovery.v2.workflow.search_literature", return_value={"records": [{"title": "Fixture"}]}), patch(
+            "biodiscovery.v2.runtime.RRuntime.initialize_study"
+        ):
+            report = self.study(model, literature=True, mode="reviewed", budget=9)
+        self.assertEqual(report["status"], "PARTIAL")
+        proposal = report["accepted_proposal"]
+        evidence_id, = proposal["evidence"]
+        self.assertIn(evidence_id, report["evidence"])
+        proposal_id = report["proposal_id"]
+        self.assertEqual(report["last_review"]["proposal_id"], proposal_id)
+        manifest = json.loads((self.out / "workflow.json").read_text())
+        memory = Memory(self.out / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+        self.addCleanup(memory.db.close)
+        record = memory.read_memory(report["last_review"]["review_id"])
+        self.assertEqual(record["refs"], [proposal_id, evidence_id])
+        self.assertEqual(record["content"]["claims"][0]["evidence_ids"], [evidence_id])
+        self.assertEqual(len(memory.list_memory("critique")), 2)
+        critic_tools = {tool["name"] for tool in model.turns[2][1]}
+        self.assertTrue({"read_memory", "read_execution_output", "read_artifact", "execute_r", "review"} <= critic_tools)
+        self.assertFalse(model.turns[3][2]["result"]["is_error"])
+        self.assertFalse(model.turns[4][2]["result"]["is_error"])
+        for turn, message in zip(range(5, 9), ("claim assessments", "Unknown E reference", "must cite", "must quote")):
+            self.assertTrue(model.turns[turn][2]["result"]["is_error"])
+            self.assertIn(message, model.turns[turn][2]["result"]["content"])
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.scientific_review, "accepted")
+        self.assertEqual(book.metadata.proposals[proposal_id].evidence_ids, [evidence_id])
+
+    def test_claim_disagreement_returns_to_research_and_corrected_claim_can_pass(self):
+        code = 'cat("n = 6, estimate = -2\\n")'
+        incorrect = "The estimate was +2."
+        uncertain = "The contrast was statistically significant."
+        corrected = "The observed estimate was -2."
+
+        def initialize(runtime):
+            runtime.exchange = runtime.root
+            runtime.inputs = {}
+
+        def cell(runtime, source, purpose, *, origin, execution_id, question_id, allow_code_error):
+            entry, _, script = runtime.notebook.begin_cell(source, purpose, origin, execution_id, question_id)
+            entry.outputs = [nbformat.v4.new_output("stream", name="stdout", text="n = 6, estimate = -2\n")]
+            entry.metadata["status"] = "completed"
+            return script, entry
+
+        def propose(text):
+            return action("propose_finish", status="COMPLETED", outcome="DESCRIPTIVE", interpretation=text,
+                          limitations="Synthetic result only.", evidence=["E01"], request_review=True)
+
+        def read_review(ctx):
+            self.assertEqual(ctx["phase"], "research")
+            self.assertEqual((ctx["review"]["decision"], ctx["review"]["requested_decision"]), ("reanalyze", "accept"))
+            return "read_memory", dict(record_id="V01")
+
+        model = Actions([
+            action("execute_r", code=code, purpose="Capture a synthetic estimate."),
+            propose(f"{incorrect} {uncertain}"),
+            lambda ctx: ("read_notebook", dict(cell_id=next(iter(ctx["evidence"].values()))["cell_id"])),
+            action("read_execution_output", execution_id="X01"),
+            action("review", decision="accept", reason="Fixture with contradictory verdict.", claims=[
+                dict(claim=incorrect, evidence_ids=["E01"], assessment="unsupported",
+                     reason="Recorded estimate is -2."),
+                dict(claim=uncertain, evidence_ids=[], assessment="uncertain", reason="No test statistic was reported."),
+            ]),
+            read_review, propose(corrected),
+            action("execute_r", code=code, purpose="Cross-check the synthetic estimate."),
+            action("review", decision="accept", reason="The corrected description matches the transcript.", claims=[
+                dict(claim=corrected, evidence_ids=["E02"], assessment="supported",
+                     reason="The transcript reports -2 for six observations."),
+            ]),
+        ])
+        with patch("biodiscovery.v2.runtime.RRuntime.initialize_study", initialize), patch(
+            "biodiscovery.v2.runtime.RRuntime._cell", cell
+        ):
+            report = self.study(model, mode="reviewed", approve=lambda *_: True, budget=9)
+        self.assertEqual(report["status"], "COMPLETED")
+        self.assertEqual(report["accepted_proposal"]["interpretation"], corrected)
+        self.assertEqual(code, json.loads(model.turns[3][2]["result"]["content"])["cell"]["source"])
+        self.assertIn("estimate = -2", json.loads(model.turns[4][2]["result"]["content"])["text"])
+        review, = json.loads(model.turns[6][2]["result"]["content"])["records"]
+        self.assertEqual([claim["assessment"] for claim in review["claims"]], ["unsupported", "uncertain"])
+        original_id = report["reference_ids"]["P"][0]
+        self.assertEqual(review["refs"][0], original_id)
+        self.assertNotEqual(report["last_review"]["proposal_id"], original_id)
+        original_evidence, verification_evidence = report["reference_ids"]["E"]
+        self.assertEqual(report["last_review"]["claims"][0]["evidence_ids"], [verification_evidence])
+        manifest = json.loads((self.out / "workflow.json").read_text())
+        memory = Memory(self.out / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+        self.addCleanup(memory.db.close)
+        self.assertEqual(memory.read_memory(report["last_review"]["review_id"])["refs"],
+                         [report["proposal_id"], original_evidence, verification_evidence])
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.proposals[original_id].review_status, "returned for analysis")
+        self.assertEqual(book.metadata.scientific_review, "accepted")
+
+    def test_reanalysis_then_new_proposal_can_finish_unreviewed(self):
+        revised = action("propose_finish", status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+                         interpretation="Revised interpretation.", limitations="Sampling remains unknown.")
+        model = Actions([incomplete, reanalyze, revised])
+        report = self.study(model, budget=3)
+        self.assertEqual([context["phase"] for context, _, _ in model.turns], ["research", "critic", "research"])
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertEqual(report["unreviewed_proposal"]["interpretation"], "Revised interpretation.")
+        returned_id = report["last_review"]["proposal_id"]
+        self.assertNotEqual(report["proposal_id"], returned_id)
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.proposals[returned_id].review_status, "returned for analysis")
+        self.assertEqual(book.metadata.proposals[report["proposal_id"]].review_status, "unreviewed")
+
+    def test_report_does_not_apply_acceptance_for_another_proposal(self):
+        proposal = incomplete({})[1]
+        state = dict(stage="critic", status=proposal["status"], reason="Fixture.",
+                     proposal_id="new-proposal", proposal=proposal, review={
+                         "decision": "accept", "proposal_id": "old-proposal", "review_id": "old-review",
+                     })
+        with patch("biodiscovery.agent.compile_graph") as compile_graph_fixture:
+            compile_graph_fixture.return_value.invoke.side_effect = lambda initial, _: {**initial, **state}
+            report = self.study(Actions([]))
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertEqual(report["pending_proposal"], proposal)
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.scientific_review, "pending")
+
+    def test_fatal_critic_execution_retains_pending_proposal(self):
+        model = Actions([incomplete, action("execute_r", code="1", purpose="Verify a result.")])
+        with patch("biodiscovery.v2.runtime.RRuntime.initialize_study"), patch(
+            "biodiscovery.v2.runtime.RRuntime.execute", side_effect=CellTimeoutError("timeout")
+        ):
+            report = self.study(model, mode="reviewed", budget=2)
+        self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(report["stop_phase"], "r_execution")
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertIsNone(report["last_review"])
+        self.assertTrue(report["pending_proposal"]["request_review"])
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.scientific_review, "pending")
+
+    def test_changed_evidence_cannot_be_accepted(self):
+        def propose(ctx):
+            name, args = incomplete(ctx)
+            return name, {**args, "evidence": list(ctx["evidence"])}
+
+        def accept_after_change(ctx):
+            artifact, = (self.out / "artifacts").glob("*.json")
+            artifact.write_text("{}")
+            return accept(ctx)
+
+        model = Actions([action("search_literature", query="experimental units"), propose, accept_after_change])
+        with patch("biodiscovery.v2.workflow.search_literature", return_value={"records": [{"title": "Fixture"}]}):
+            report = self.study(model, literature=True, budget=3)
+        self.assertEqual(report["status"], "FAILED")
+        self.assertEqual(report["error_type"], "IntegrityError")
+        self.assertIsNone(report["last_review"])
+        self.assertIsNone(report["accepted_proposal"])
+        book = nbformat.read(self.out / "research.ipynb", as_version=4)
+        self.assertEqual(book.metadata.scientific_review, "pending")
+        self.assertFalse(book.metadata.proposals[report["proposal_id"]].evidence_ids)
 
     def test_literature_requires_separate_authorization(self):
         model = Actions([action("search_literature", query="public query", limit=1), incomplete, accept])

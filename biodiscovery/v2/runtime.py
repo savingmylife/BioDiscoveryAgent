@@ -3,6 +3,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import stat
 import base64
 import subprocess
 import sys
@@ -101,6 +102,7 @@ class RRuntime:
         self.client = None
         self.inputs = None
         self.environment = None
+        self.software_libraries = ()
         self.output_chars = 24000
         self.closed = False
         self.usable = True
@@ -282,8 +284,32 @@ class RRuntime:
                      'obj <- readRDS(Sys.getenv("BDA_DATASET"))\n'
                      'stopifnot(inherits(obj, "Seurat"))\n'
                      'design <- jsonlite::fromJSON(Sys.getenv("BDA_DESIGN"), simplifyVector = FALSE)\n'
-                     'print(packageVersion("SeuratObject"))')
+                     'print(packageVersion("SeuratObject"))\n'
+                     'invisible(tryCatch(local({\n'
+                     '  p <- utils::installed.packages(fields="Title", noCache=TRUE)\n'
+                     '  p <- head(p[!duplicated(p[, "Package"]), , drop=FALSE], 2000L)\n'
+                     '  index <- data.frame(name=p[, "Package"], version=p[, "Version"],\n'
+                     '                      description=substr(p[, "Title"], 1L, 180L))\n'
+                     '  suppressWarnings(jsonlite::write_json(index, ".bda-r-library-index"))\n'
+                     '}), error=function(e) NULL))')
         loader, _ = self._cell(setup, "Load the study inputs", origin="initialization")
+        if self.exchange is not None:
+            index = self.exchange / ".bda-r-library-index"
+            try:
+                fd = os.open(index, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                with os.fdopen(fd, "rb") as stream:
+                    info = os.fstat(stream.fileno())
+                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise ValueError("Expected a regular R package inventory")
+                    data = stream.read((1 << 20) + 1)
+                if len(data) <= 1 << 20:
+                    self.software_libraries = tuple(
+                        dict(name=row["name"], version=row["version"], description=row.get("description") or "")
+                        for row in json.loads(data)
+                        if isinstance(row.get("name"), str) and isinstance(row.get("version"), str)
+                        and (row.get("description") is None or isinstance(row["description"], str)))
+            except (OSError, ValueError, TypeError, KeyError, AttributeError):
+                pass  # The live R inventory remains available through execute_r.
         inputs = [environment, loader, manifest_path, design_path]
         if manifest["format"] == "h5ad":
             inputs.append(self.root / "metadata.csv")

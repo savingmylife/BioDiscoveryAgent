@@ -24,7 +24,9 @@ Python 负责 Agent 工程，R 优先负责生信分析。当前重点为 Seurat
 | 路径 | 职责 / 主要入口 |
 | --- | --- |
 | `biodiscovery/agent.py` | CLI、生命周期、报告；`main`、`run_study` |
-| `biodiscovery/v2/workflow.py` | State、`compile_graph`、decide/apply、上下文、调度、评审及 `verify` |
+| `biodiscovery/v2/workflow.py` | State、`compile_graph`、decide/apply、工具分派、评审及 `verify` |
+| `biodiscovery/v2/context.py` | 科研状态的请求视图、来源摘要、整轮裁剪和 Token 估算 |
+| `biodiscovery/v2/environment.py` | 根据运行时能力生成资源目录和本地建议，入口在现有工具 |
 | `biodiscovery/v2/model.py` | `ConfiguredModel.turn`、Tool Schema、运行时提示词、模型协议 |
 | `biodiscovery/v2/runtime.py` | `RRuntime.initialize_study`、`observe_study`、持久 R 执行、H5AD 元数据 |
 | `biodiscovery/v2/notebook.py` | `ResearchNotebook`，运行状态、执行 ID、增量 Notebook 与重放说明 |

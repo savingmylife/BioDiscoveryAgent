@@ -78,13 +78,24 @@ FINISH["input_schema"]["properties"]["interpretation"] = {
 FINISH["input_schema"]["properties"]["request_review"] = {
     "type": "boolean", "description": prompt("tools.request_review"),
 }
-REVIEW = schema("review", prompt("tools.review"),
-                dict(decision={"enum": ["accept", "reanalyze"]}, reason=TEXT))
+REVIEW = schema("review", prompt("tools.review"), dict(
+    decision={"enum": ["accept", "reanalyze"]}, reason=TEXT,
+    claims=dict(type="array", maxItems=12, items=dict(
+        type="object", additionalProperties=False, required=["claim", "evidence_ids", "assessment", "reason"],
+        properties=dict(
+            claim={**TEXT, "maxLength": 400},
+            evidence_ids={**REFS, "maxItems": 8},
+            assessment={"enum": ["supported", "uncertain", "unsupported"]},
+            reason={**TEXT, "maxLength": 500},
+        ),
+    )),
+))
 
 NOTE_TYPES = ("finding", "interpretation", "hypothesis", "counterevidence", "limitation")
 MEMORY = schema("read_memory", prompt("tools.read_memory"),
                 dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
-                     kind={"enum": ["question", "analysis", "evidence", "literature", "critique", *NOTE_TYPES]},
+                     kind={"enum": ["question", "analysis", "environment", "documentation", "evidence",
+                                    "literature", "critique", *NOTE_TYPES]},
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
@@ -202,6 +213,21 @@ def exchange_messages(exchange):
     ]
 
 
+def request_messages(context, exchanges=()):
+    return [{"role": "user", "content": json.dumps(context, ensure_ascii=False)},
+            *(message for exchange in exchanges for message in exchange_messages(exchange))]
+
+
+def research_system_prompt(phase, tools):
+    untrusted = prompt(
+        "system.data_and_skills" if any(tool["name"] == SKILL["name"] for tool in tools) else "system.data"
+    )
+    if phase == "critic":
+        return prompt("system.critic", untrusted=untrusted)
+    return (prompt("system.research", preserve_layout=True, untrusted=untrusted)
+            + "\n\n# Research Notebook\n\n" + prompt("notebook.guidance", preserve_layout=True))
+
+
 class ModelProtocolError(ValueError):
     def __init__(self, reason, usage=None, *, truncated=False, response=None):
         super().__init__(reason)
@@ -228,19 +254,9 @@ class ConfiguredModel:
                                 timeout=timeout, max_retries=0, http_client=DefaultHttpxClient(follow_redirects=False))
 
     def turn(self, context, tools, previous, *, older_exchanges=(), audit=None, output_tokens=None):
-        messages = [{"role": "user", "content": json.dumps(context, ensure_ascii=False)}]
         exchanges = [*older_exchanges, previous] if previous else older_exchanges
-        for exchange in exchanges:
-            messages.extend(exchange_messages(exchange))
-        untrusted = prompt(
-            "system.data_and_skills" if any(tool["name"] == SKILL["name"] for tool in tools) else "system.data"
-        )
-        system = (prompt("system.critic", untrusted=untrusted) if context.get("phase") == "critic"
-                  else prompt("system.research", preserve_layout=True, untrusted=untrusted))
-        if context.get("phase") != "critic":
-            system += "\n\n# Research Notebook\n\n" + prompt("notebook.guidance", preserve_layout=True)
-        payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"], messages=messages,
-            system=system,
+        payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"],
+            messages=request_messages(context, exchanges), system=research_system_prompt(context.get("phase"), tools),
             tools=tools, tool_choice={"type": "auto"})
         response = ModelResponse.from_message(self._request(payload, audit))
         if (response.stop_reason not in {"tool_use", "end_turn"}
@@ -254,7 +270,7 @@ class ConfiguredModel:
         payload = dict(
             model=self.name, max_tokens=output_tokens,
             system=prompt("system.summary"),
-            messages=[{"role": "user", "content": json.dumps(context, ensure_ascii=False)}],
+            messages=request_messages(context),
         )
         msg = self._request(payload, audit)
         usage = msg.usage.model_dump() if msg.usage is not None else None

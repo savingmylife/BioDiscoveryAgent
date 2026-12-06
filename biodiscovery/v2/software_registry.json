@@ -1,0 +1,149 @@
+[
+  {
+    "package": "Seurat",
+    "description": "Analyzes single-cell genomics data, including normalization, dimension reduction, clustering and integration.",
+    "capabilities": ["SCTransform normalization", "single-cell clustering", "single-cell integration"],
+    "aliases": ["scRNA-seq clustering", "单细胞聚类", "单细胞数据整合", "单细胞批次校正"],
+    "source": "https://satijalab.org/seurat/"
+  },
+  {
+    "package": "SeuratObject",
+    "description": "Defines Seurat data structures and accessors for assays, expression layers, cell metadata and dimension reductions.",
+    "capabilities": ["Seurat object", "expression layers", "cell metadata"],
+    "aliases": ["Seurat RDS", "Seurat对象", "表达层", "细胞元数据"],
+    "source": "https://satijalab.github.io/seurat-object/"
+  },
+  {
+    "package": "SingleCellExperiment",
+    "description": "Stores single-cell assays, feature and cell annotations, reduced dimensions and alternative experiments in a Bioconductor container.",
+    "capabilities": ["single-cell experiment container", "alternative experiments"],
+    "aliases": ["SCE object", "SCE对象", "单细胞实验容器"],
+    "source": "https://bioconductor.org/packages/SingleCellExperiment"
+  },
+  {
+    "package": "Matrix",
+    "description": "Provides dense and sparse matrix classes, arithmetic and matrix factorizations.",
+    "capabilities": ["sparse matrix", "matrix factorization", "Cholesky decomposition"],
+    "aliases": ["sparse matrices", "compressed sparse column", "稀疏矩阵", "矩阵分解", "乔列斯基分解"],
+    "source": "https://cran.r-project.org/package=Matrix"
+  },
+  {
+    "package": "scuttle",
+    "description": "Provides single-cell quality-control metrics, normalization utilities and aggregation across cells.",
+    "capabilities": ["single-cell quality control", "pseudobulk aggregation", "library-size normalization"],
+    "aliases": ["cell QC metrics", "aggregate cell counts", "单细胞质控", "伪批量汇总", "伪批量聚合"],
+    "source": "https://bioconductor.org/packages/scuttle"
+  },
+  {
+    "package": "edgeR",
+    "description": "Tests differential expression in sequencing count data using negative-binomial models, including quasi-likelihood tests.",
+    "capabilities": ["count-based differential expression", "negative binomial", "quasi-likelihood", "TMM normalization"],
+    "aliases": ["pseudobulk differential expression", "负二项", "准似然", "计数差异表达", "伪批量差异表达"],
+    "source": "https://bioconductor.org/packages/edgeR"
+  },
+  {
+    "package": "DESeq2",
+    "description": "Tests differential expression in sequencing count data with negative-binomial models and provides dispersion estimation and log fold-change shrinkage.",
+    "capabilities": ["count-based differential expression", "negative binomial", "log fold-change shrinkage"],
+    "aliases": ["pseudobulk differential expression", "负二项", "计数差异表达", "伪批量差异表达", "倍数变化收缩"],
+    "source": "https://bioconductor.org/packages/DESeq2"
+  },
+  {
+    "package": "limma",
+    "description": "Fits linear models for differential expression with empirical-Bayes moderation and supports RNA-seq via voom weights.",
+    "capabilities": ["voom", "empirical Bayes moderation", "microarray differential expression"],
+    "aliases": ["moderated t-test", "经验贝叶斯调节", "微阵列差异表达", "芯片差异表达"],
+    "source": "https://bioconductor.org/packages/limma"
+  },
+  {
+    "package": "stats",
+    "description": "Provides standard R statistical methods, including regression, hypothesis tests, principal components and time-series methods.",
+    "capabilities": ["generalized linear models", "principal component analysis", "Wilcoxon rank sum test", "Fisher exact test"],
+    "aliases": ["广义线性模型", "主成分分析", "秩和检验", "费舍尔精确检验"],
+    "source": "https://stat.ethz.ch/R-manual/R-devel/library/stats/html/00Index.html"
+  },
+  {
+    "package": "lme4",
+    "description": "Fits linear and generalized linear mixed-effects models with fixed and random effects.",
+    "capabilities": ["mixed-effects model", "random intercept", "random slope"],
+    "aliases": ["mixed model", "mixed effects models", "混合效应模型", "广义线性混合模型", "随机截距", "随机斜率"],
+    "source": "https://cran.r-project.org/package=lme4"
+  },
+  {
+    "package": "GSVA",
+    "description": "Computes sample-level gene-set scores from expression data with GSVA and related methods such as ssGSEA.",
+    "capabilities": ["gene set variation analysis", "ssGSEA", "sample-level gene set scoring"],
+    "aliases": ["gene-set activity scores", "基因集变异分析", "单样本基因集富集", "样本级基因集评分"],
+    "source": "https://bioconductor.org/packages/GSVA"
+  },
+  {
+    "package": "UCell",
+    "description": "Scores gene signatures in individual cells using within-cell ranks and a Mann–Whitney statistic.",
+    "capabilities": ["rank-based signature scoring", "single-cell gene signature scoring"],
+    "aliases": ["within-cell signature scoring", "单细胞基因特征评分", "秩次签名评分"],
+    "source": "https://bioconductor.org/packages/release/bioc/html/UCell.html"
+  },
+  {
+    "package": "AUCell",
+    "description": "Scores gene-set activity per cell by calculating the area under a recovery curve over ranked genes.",
+    "capabilities": ["single-cell gene signature scoring", "gene-set recovery AUC"],
+    "aliases": ["single-cell gene-set activity", "单细胞基因集活性", "基因集恢复曲线"],
+    "source": "https://bioconductor.org/packages/AUCell"
+  },
+  {
+    "package": "clusterProfiler",
+    "description": "Performs and compares functional enrichment, including over-representation and ranked gene-set enrichment.",
+    "capabilities": ["over-representation analysis", "GO enrichment", "gene set enrichment analysis"],
+    "aliases": ["GSEA", "functional enrichment", "功能富集", "GO富集", "过度代表分析", "基因集富集"],
+    "source": "https://bioconductor.org/packages/clusterProfiler"
+  },
+  {
+    "package": "fgsea",
+    "description": "Performs fast gene-set enrichment on preranked gene statistics, with methods for estimating small enrichment p-values.",
+    "capabilities": ["preranked GSEA", "gene set enrichment analysis", "multilevel enrichment p-values"],
+    "aliases": ["GSEA", "ranked gene set enrichment", "预排序GSEA", "排序基因集富集", "基因集富集"],
+    "source": "https://bioconductor.org/packages/fgsea"
+  },
+  {
+    "package": "dplyr",
+    "description": "Manipulates tables through row filtering, column transformations, grouped summaries and joins.",
+    "capabilities": ["grouped summaries", "table joins", "tabular data manipulation"],
+    "aliases": ["tidy data manipulation", "分组汇总", "表连接", "表格操作"],
+    "source": "https://dplyr.tidyverse.org/"
+  },
+  {
+    "package": "data.table",
+    "description": "Supports table queries, grouped aggregation, keyed joins and updates by reference in R.",
+    "capabilities": ["keyed joins", "grouped aggregation", "update by reference"],
+    "aliases": ["large table joins", "键连接", "按引用更新", "分组聚合"],
+    "source": "https://r-datatable.com/"
+  },
+  {
+    "package": "ggplot2",
+    "description": "Builds statistical graphics by mapping data to aesthetics, layers, scales and facets.",
+    "capabilities": ["grammar of graphics", "faceted plots", "statistical graphics"],
+    "aliases": ["plot faceting", "图形语法", "分面绘图", "统计绘图"],
+    "source": "https://ggplot2.tidyverse.org/"
+  },
+  {
+    "package": "ComplexHeatmap",
+    "description": "Draws annotated and parallel heatmaps with flexible clustering and row or column splits.",
+    "capabilities": ["annotated heatmap", "parallel heatmaps", "heatmap annotations"],
+    "aliases": ["heatmap clustering", "热图注释", "注释热图", "并列热图"],
+    "source": "https://bioconductor.org/packages/ComplexHeatmap"
+  },
+  {
+    "package": "SpatialExperiment",
+    "description": "Stores spatial omics assays, spatial coordinates, sample annotations and image metadata in a Bioconductor container.",
+    "capabilities": ["spatial experiment container", "spatial coordinates"],
+    "aliases": ["spatial transcriptomics container", "空间转录组容器", "空间坐标", "空间实验对象"],
+    "source": "https://bioconductor.org/packages/SpatialExperiment"
+  },
+  {
+    "package": "decoupleR",
+    "description": "Infers transcription factor or pathway activities from molecular measurements and prior regulator–target networks.",
+    "capabilities": ["transcription factor activity", "pathway activity inference", "regulator activity inference"],
+    "aliases": ["regulon activity", "转录因子活性", "通路活性推断", "调控子活性"],
+    "source": "https://bioconductor.org/packages/decoupleR"
+  }
+]

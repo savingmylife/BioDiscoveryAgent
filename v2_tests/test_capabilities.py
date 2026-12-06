@@ -87,6 +87,9 @@ class CapabilityIntegration(unittest.TestCase):
             if turn == 1:
                 self.assertIn("installed.packages()", catalog["r_packages"]["description"])
                 self.assertIn("Rd2txt", catalog["documentation"]["description"])
+                libraries = catalog["suggested_resources"]["software_libraries"]
+                package, = [item for item in libraries if item["name"] == "SeuratObject"]
+                self.assertTrue(package["version"])
                 return call("set_question", operation="create", question="Is fixture state preserved?",
                             status="investigating", reason="Study the synthetic fixture.")
             if turn == 2:
@@ -126,8 +129,12 @@ class CapabilityIntegration(unittest.TestCase):
             if turn == 8:
                 self.assertEqual(latest()["facts"]["output"], "exported_function_not_found")
                 self.assertFalse("Random Number Generation" in canonical, "Expired documentation was replayed")
-                return call("read_execution_output", execution_id="X03", limit=450)
+                return reply([tool("read_memory", {"kind": "documentation"}, "t8-documents"),
+                              tool("read_execution_output", {"execution_id": "X03", "limit": 450}, "t8-output")])
             if turn == 9:
+                records = json.loads(payload["messages"][-1]["content"][0]["content"])["records"]
+                self.assertEqual({item["record_id"] for item in records}, {"X03", "X04", "X05"})
+                self.assertTrue(all(item["intent"] == "documentation" for item in records))
                 self.assertIn("Random Number Generation", latest()["text"])
                 self.assertIsNotNone(latest()["next_offset"])
                 return r('stopifnot(identical(serialize(list(obj, design), NULL), saved_fixture)); cat("unchanged")',
@@ -176,7 +183,7 @@ class CapabilityIntegration(unittest.TestCase):
                 self.assertEqual(context["phase"], "critic")
                 self.assertIn("review", catalog["agent_tools"])
                 self.assertNotIn("write_markdown", catalog["agent_tools"])
-                return call("review", decision="reanalyze", reason="Leave the comparison open.")
+                return call("review", decision="reanalyze", reason="Leave the comparison open.", claims=[])
             return call("write_markdown", markdown=f"Fixture journal entry {turn}. " + "Engineering trace. " * 38)
 
         def transport(request):
@@ -199,7 +206,7 @@ class CapabilityIntegration(unittest.TestCase):
             end = root / "run"
             with Anthropic(api_key="fixture", base_url="http://fixture.invalid", max_retries=0,
                            http_client=httpx.Client(transport=httpx.MockTransport(transport))) as gateway.client:
-                report = run_study(dataset, end, "Check long-horizon research engineering", {}, gateway,
+                report = run_study(dataset, end, "Check long-horizon engineering with SeuratObject", {}, gateway,
                                    mode="isolated", kernel=kernel, budget=100, finalization_budget=2,
                                    no_skills=True)
             if fixture_errors:

@@ -6,6 +6,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import httpx2 as httpx
+import nbformat
 from anthropic import Anthropic
 
 from biodiscovery.agent import run_study
@@ -52,9 +53,11 @@ class ReliabilityTests(unittest.TestCase):
                                 request_review=True)
                 def review(payload):
                     self.assertEqual(json.loads(payload["messages"][0]["content"])["phase"], "critic")
-                    self.assertIn("review", [entry["name"] for entry in payload["tools"]])
+                    offered = {entry["name"] for entry in payload["tools"]}
+                    self.assertIn("review", offered)
+                    self.assertNotIn("propose_finish", offered)
                     if decision:
-                        return reply([tool("review", dict(decision=decision, reason="Fixture."))])
+                        return reply([tool("review", dict(decision=decision, reason="Fixture.", claims=[]))])
                     return reply([dict(type="thinking", thinking="hidden", signature="fixture")], "max_tokens")
 
                 report, run, requests = self.study([lambda _: reply([tool("propose_finish", proposal)]), review],
@@ -64,19 +67,52 @@ class ReliabilityTests(unittest.TestCase):
                 self.assertEqual(report["status"], "INSUFFICIENT_DATA" if decision else "BUDGET_EXHAUSTED")
                 self.assertEqual(bool(report["accepted_proposal"]), bool(decision))
                 self.assertEqual(bool(report["pending_proposal"]), not decision)
+                book = nbformat.read(run / "research.ipynb", as_version=4)
+                self.assertEqual(book.metadata.scientific_review, "accepted" if decision else "pending")
                 self.assertEqual(json.loads((run / "usage.json").read_text())["calls"], 2)
 
+    def test_proposal_cannot_be_replaced_in_submission_batch_or_critic_request(self):
+        proposal = dict(status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+                        interpretation="Original proposal.", limitations="Fixture.", request_review=True)
+        replacement = dict(proposal, interpretation="Replacement.", request_review=False)
+
+        def submit(payload):
+            self.assertIn("propose_finish", {entry["name"] for entry in payload["tools"]})
+            return reply([tool("propose_finish", proposal, "submit"),
+                          tool("propose_finish", replacement, "replace-in-batch")])
+
+        def bypass(payload):
+            context = json.loads(payload["messages"][0]["content"])
+            self.assertEqual((context["phase"], context["proposal"]["interpretation"]), ("critic", "Original proposal."))
+            self.assertTrue(payload["messages"][-1]["content"][-1]["is_error"])
+            self.assertNotIn("propose_finish", {entry["name"] for entry in payload["tools"]})
+            return reply([tool("propose_finish", replacement, "bypass")])
+
+        report, run, requests = self.study([submit, bypass], budget=2, reserve=1)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(report["status"], "BUDGET_EXHAUSTED")
+        self.assertEqual(report["pending_proposal"], {**proposal, "evidence": []})
+        self.assertIsNone(report["last_review"])
+        self.assertIsNone(report["accepted_proposal"])
+        self.assertIsNone(report["unreviewed_proposal"])
+        book = nbformat.read(run / "research.ipynb", as_version=4)
+        self.assertEqual(list(book.metadata.proposals), [report["proposal_id"]])
+        self.assertEqual(book.metadata.scientific_review, "pending")
+        calls = [json.loads(line) for line in (run / "tool_calls.jsonl").read_text().splitlines()]
+        self.assertTrue(calls[-1]["result"]["is_error"])
+        self.assertIn("Tool was not offered", calls[-1]["result"]["content"])
+
     def test_retry_tokens_are_temporary_and_critic_has_own_limit(self):
-        proposal = dict(status="PARTIAL", outcome="UNRESOLVED", interpretation="Incomplete.",
+        proposal = dict(status="INSUFFICIENT_DATA", outcome="UNRESOLVED", interpretation="Incomplete.",
                         limitations="Synthetic.", request_review=True)
         steps = [lambda _: reply([], "max_tokens"),
                  lambda _: reply([dict(type="text", text="Check the recorded design.")], "end_turn"),
                  lambda _: reply([tool("propose_finish", proposal)]),
-                 lambda _: reply([tool("review", dict(decision="accept", reason="Fixture."))])]
+                 lambda _: reply([tool("review", dict(decision="accept", reason="Fixture.", claims=[]))])]
         with patch.dict(os.environ, dict(BDA_MODEL_OUTPUT_TOKENS="3000", BDA_MODEL_MAX_OUTPUT_TOKENS="6000",
                                          BDA_MODEL_CRITIC_OUTPUT_TOKENS="2500", BDA_MODEL_EFFORT="high")):
             report, _, requests = self.study(steps, budget=4, reserve=1)
-        self.assertEqual(report["status"], "PARTIAL")
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA")
         self.assertEqual([request["max_tokens"] for request in requests], [3000, 6000, 3000, 2500])
         self.assertTrue(all("output_config" not in request for request in requests))
 

@@ -41,7 +41,7 @@ page. Never include individual identifiers or research measurements in queries.
 
 ## load_skill
 
-Read an indexed methodological guide.
+Read an indexed methodological guide and list its reference materials and standalone scripts.
 
 ## read_skill_resource
 
@@ -69,12 +69,17 @@ Request a later Critic assessment. Defaults to finishing with an unreviewed inte
 
 ## review
 
-Assess the pending proposal against the goal, verified facts and design.
+Assess all material claims in the pending proposal. For each, quote a short passage verbatim
+from the proposal, cite verified E references or UUIDs used in the check, and give a reason for
+`supported`, `uncertain`, or `unsupported`. A supported claim requires evidence. Any unresolved
+or unsupported material claim requires reanalysis or narrower wording. Use an empty claims list
+when returning a proposal before a claim assessment, or when accepting an insufficient-data
+proposal with no evidence and no material claim.
 
 ## read_memory
 
-By default list a small index of questions and scientific notes. Select kind=analysis or kind=evidence
-for those records. Filters combine. Use Q, N, X, or E references to read records and their revisions.
+By default list a small index of questions and scientific notes. Select kind=analysis, evidence,
+environment, or documentation to locate those records. Filters combine. Use Q, N, X, or E references.
 Set detail=true for bounded excerpts. Use read_notebook for code and read_execution_output for R output.
 Offset counts matching records.
 

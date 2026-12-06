@@ -24,7 +24,12 @@ class FixtureModel:
 
     def turn(self, context, tools, previous):
         if context["phase"] == "critic":
-            name, args = "review", dict(decision="accept", reason="The aggregate observation supports the scoped description.")
+            proposal = context["proposal"]
+            reason = "The aggregate observation supports the scoped description."
+            name, args = "review", dict(decision="accept", reason=reason, claims=[
+                dict(claim=proposal["interpretation"], evidence_ids=proposal["evidence"],
+                     assessment="supported", reason=reason),
+            ])
         elif not context["questions"]:
             name, args = "set_question", dict(operation="create", question=context["goal"], status="investigating",
                                               reason="Identify the observed-unit contrast.")

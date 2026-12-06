@@ -18,7 +18,8 @@ from .v2.notebook import ResearchNotebook
 from .v2.report import evidence_labels, synthesis_context
 from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
 from .v2.skills import Skills
-from .v2.workflow import IntegrityError, compile_graph, context_limits, verify
+from .v2.context import context_limits
+from .v2.workflow import IntegrityError, compile_graph, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
@@ -119,13 +120,13 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                 questions[key] = memory.read_memory(key)["content"]
             except (KeyError, ValueError, OSError):
                 state.update(status="FAILED", reason="Research question record could not be read")
-        accepted = state.get("review", {}).get("decision") == "accept" and state["status"] in {
-            "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"}
         proposal = state.get("proposal") or None
-        unreviewed = proposal if proposal and not proposal.get("request_review") and state["status"] in {
-            "COMPLETED", "PARTIAL", "INSUFFICIENT_DATA",
-        } else None
+        proposal_id = state.get("proposal_id") or None
         last_review = state.get("review")
+        delivered = proposal and state["status"] == proposal["status"]
+        accepted = (delivered and proposal.get("request_review") and proposal_id and last_review
+                    and last_review["decision"] == "accept" and last_review["proposal_id"] == proposal_id)
+        unreviewed = proposal if delivered and not proposal.get("request_review") else None
         returned = None
         if proposal is None and last_review and last_review["decision"] == "reanalyze":
             returned = memory.read_memory(last_review["proposal_id"])["content"]
@@ -139,7 +140,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                                       reason=item["reason"])
                 offset += len(page)
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
-                      questions=questions, research_notes=notes, proposal_id=state.get("proposal_id") or None,
+                      questions=questions, research_notes=notes, proposal_id=proposal_id,
                       accepted_proposal=proposal if accepted else None,
                       pending_proposal=proposal if not accepted and not unreviewed else None,
                       unreviewed_proposal=unreviewed,

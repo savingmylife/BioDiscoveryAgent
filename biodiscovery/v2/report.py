@@ -1,6 +1,9 @@
 """Human-readable views of recorded research and its sources."""
 import json
 
+from .context import estimate_request_tokens
+from .model import request_messages
+from .prompts import prompt
 
 def evidence_labels(report):
     return {key: f"E{number:02d}" for number, key in enumerate(report["evidence"], 1)}
@@ -21,17 +24,22 @@ def displayed_proposal(report):
 def synthesis_context(report, manifest, output_tokens):
     """Bound a prose-only request using existing verified records and active notes."""
     settings = manifest["model_limits"]
-    capacity = min(manifest["context_limits"]["context_chars"], settings["context_tokens"] - output_tokens - 1024)
+    system = prompt("system.summary")
     labels = evidence_labels(report)
     context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
                    status=report["status"], questions=[], notes=[], evidence=[],
                    scope="Selected recorded material. Some records may be omitted to fit the request.")
-    if len(json.dumps(context, ensure_ascii=False)) > capacity:
+    def fits():
+        return (len(json.dumps(context, ensure_ascii=False)) <= manifest["context_limits"]["context_chars"]
+                and estimate_request_tokens(system, [], request_messages(context)) + output_tokens
+                <= settings["context_tokens"])
+
+    if not fits():
         return None
 
     def add(field, item):
         context[field].append(item)
-        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+        if not fits():
             context[field].pop()
 
     questions = report["questions"]
@@ -43,9 +51,10 @@ def synthesis_context(report, manifest, output_tokens):
         context["proposal"] = dict(review_state=review_state, interpretation=proposal["interpretation"],
                                    limitations=proposal["limitations"],
                                    evidence=[labels[key] for key in proposal["evidence"] if key in labels])
-        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+        if not fits():
             context.pop("proposal")
-    for note in report["research_notes"].values():
+    for note in sorted(report["research_notes"].values(),
+                       key=lambda item: item["kind"] not in {"counterevidence", "limitation"}):
         if note["status"] == "active":
             add("notes", dict(kind=note["kind"], text=note["text"],
                               evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
@@ -58,6 +67,6 @@ def synthesis_context(report, manifest, output_tokens):
             included.append((context["evidence"][-1], record["facts"]))
     for item, facts in included:
         item["facts"] = facts
-        if len(json.dumps(context, ensure_ascii=False)) > capacity:
+        if not fits():
             item.pop("facts")
     return context

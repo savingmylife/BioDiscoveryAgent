@@ -1,5 +1,4 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
-import os
 import json
 import re
 from copy import deepcopy
@@ -15,9 +14,10 @@ from langgraph.graph import END, START, StateGraph
 from .model import (
     ABANDON, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
-    append_model_trace, append_trace, exchange_messages, redact_credentials,
+    append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
+from .context import ResearchContext, memory_summary, prepare_context
 from .prompts import prompt
 from ..literature import DATABASE_NAMES, publication_keys, search_literature
 from .artifacts import view_file
@@ -95,209 +95,13 @@ def verify(memory, root, key):
     return data
 
 
-def memory_summary(record, run_id, excerpt_limit):
-    key, version = record["id"], record["version"]
-    kind, body = record["kind"], record["content"]
-    source = dict(run_id=run_id, notebook="research.ipynb")
-    entry = dict(record_id=key, version=version, kind=kind, status=record["status"],
-                 created=record["created"], refs=record["refs"], source=source)
-    if record["reason"]:
-        entry["revision_reason"] = record["reason"]
-    if kind in {"analysis", "evidence"}:
-        source.update({name: body[name] for name in (
-            "execution_id", "cell_id", "script", "artifact", "transcript", "previous_execution_id",
-        ) if name in body})
-        if kind == "analysis":
-            source["execution_id"] = key
-        if body.get("evidence_id"):
-            source["evidence_id"] = body["evidence_id"]
-        if kind == "evidence":
-            entry["scope"] = body["scope"]
-            source["evidence_id"] = key
-            if "literature" in record["tags"]:
-                entry["kind"] = "literature"
-        entry["operation"] = body["operation"]
-        entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
-        if intent := body.get("request", {}).get("intent"):
-            entry["intent"] = intent
-        if "facts" in body and record["status"] != "output_restricted":
-            facts = body["facts"]
-            detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
-            entry["excerpt"] = detail[:excerpt_limit]
-            entry["truncated"] = len(detail) > excerpt_limit or bool(facts.get("truncated"))
-            if "limitations" in facts:
-                entry["limitations"] = facts["limitations"]
-        if body.get("partial_result"):
-            entry.update(partial_result=True, execution_status="code_error", error=body["facts"]["error"])
-        if body.get("files"):
-            entry["artifacts"] = [{name: item[name] for name in ("artifact_id", "name", "media_type")}
-                                  for item in body["files"]]
-    else:
-        entry["source"] = dict(run_id=run_id, database="memory.sqlite")
-        if kind == "hypothesis":
-            entry.update(kind="question", question_status=body["status"], text=body["question"],
-                         rationale=body["reason"])
-        elif kind == "research_note":
-            entry.update(kind=body["kind"], text=body["text"], attribution="model",
-                         evidence_ids=body["evidence_ids"], support=body["support"])
-        elif kind == "critique":
-            entry.update(attribution="model", **{name: body[name] for name in (
-                "interpretation", "limitations", "decision", "reason",
-            ) if name in body})
-            if "proposal" in record["tags"]:
-                entry.update(proposed_status=body["status"], outcome=body["outcome"])
-    if body.get("question_id"):
-        entry["question_id"] = body["question_id"]
-    return entry
-
-
-def context_limits():
-    defaults = dict(context_chars=196608, output_chars=24000, skill_chars=16000,
-                    context_notes=24, history_items=32, page_rows=250, memory_page_records=25)
-    limits = {key: int(os.getenv(f"BDA_{key.upper()}", default)) for key, default in defaults.items()}
-    if (min(limits.values()) < 1 or limits["context_notes"] > 100
-            or limits["memory_page_records"] >= 100):
-        raise ValueError("Invalid context or page limit")
-    return limits
-
-
-def compact_context(context, exchanges, text_exchanges, omitted, fits):
-    """Keep native batches intact and render fallback context for what they omit."""
-    history = context["history"]
-    guide = context.get("recent_guide")
-    evidence = context["evidence"]
-    cited = set((context.get("proposal") or {}).get("evidence", []))
-    cited.update(key for note in context["research_notes"] for key in note["evidence_ids"])
-    active = {key for key, question in context["questions"].items()
-              if question["status"] in {"investigating", "unresolved"}}
-    evidence_order = sorted(evidence, key=lambda key: (
-        key in cited, evidence[key].get("question_id") in active,
-    ))
-    hidden_details = set()
-    feedback = []
-    for exchange in exchanges:
-        replies = exchange["replies"]
-        feedback.append([
-            (reply["call"], json.loads(content[0]["text"] if isinstance(content, list) else content),
-             reply["result"]["is_error"])
-            for reply in replies if (content := reply["result"]["content"])
-        ])
-
-    def render():
-        calls, outputs = set(), set()
-        guide_visible = False
-        for batch in feedback:
-            for call, body, error in batch:
-                calls.add(call["id"])
-                if not isinstance(body, dict) or (error and not body.get("partial_result")):
-                    continue
-                args = call["input"]
-                if call["name"] == "read_execution_output" and body.get("offset") == 0:
-                    outputs.add((body["execution_id"], body.get("text")))
-                elif call["name"] == "read_memory":
-                    outputs.update((record["record_id"], record["excerpt"])
-                                   for record in body["records"] if "excerpt" in record)
-                elif body.get("evidence_id") and "facts" in body and "artifact_id" not in body:
-                    facts = body["facts"]
-                    detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
-                    outputs.add((body["evidence_id"], detail))
-                if guide and args.get("name") == guide["name"]:
-                    if call["name"] == "load_skill" and guide["offset"] == 0:
-                        guide_visible |= body["body"].startswith(guide["text"])
-                    elif (call["name"] == "read_skill_resource" and args.get("path") == guide["path"]
-                          and body["offset"] == guide["offset"]):
-                        guide_visible |= body["text"].startswith(guide["text"])
-        candidate = {**context, "history": [
-            {key: value for key, value in entry.items() if key != "call_id"}
-            for entry in history if entry.get("call_id") not in calls
-        ], "evidence": {}}
-        for key, brief in evidence.items():
-            short = dict(brief)
-            detail = brief.get("excerpt")
-            if detail is not None:
-                if (key, detail) in outputs or (brief.get("execution_id"), detail) in outputs:
-                    short.pop("excerpt")
-                    short["details_in_messages"] = True
-                elif key in hidden_details:
-                    short.pop("excerpt")
-                    short["truncated"] = True
-            candidate["evidence"][key] = short
-        if guide is None or guide_visible:
-            candidate.pop("recent_guide", None)
-        if omitted:
-            candidate["omitted_tool_exchanges"] = omitted
-        return candidate
-
-    while True:
-        candidate = render()
-        if fits(candidate):
-            # Dropping an entire batch can make room for a previously trimmed result.
-            for key in reversed(evidence_order):
-                if key not in hidden_details:
-                    continue
-                hidden_details.remove(key)
-                restored = render()
-                if fits(restored):
-                    candidate = restored
-                else:
-                    hidden_details.add(key)
-            return candidate, omitted
-        if candidate["history"]:
-            history = []
-            continue
-        if "recent_guide" in candidate:
-            guide = None
-            continue
-        # A reread of an observation already present can yield its space even
-        # when it is the latest batch. Keep mixed batches and new pages intact.
-        observations = {
-            (body["execution_id"], body["facts"]["output"])
-            for batch in feedback for call, body, error in batch
-            if call["name"] == "execute_r" and isinstance(body, dict) and body.get("evidence_id")
-        }
-        drop = next((i for i, batch in enumerate(feedback) if batch
-                     and not any(block["type"] == "text" for block in exchanges[i]["blocks"]) and all(
-            not error and call["name"] == "read_execution_output" and body.get("offset") == 0
-            and (body["execution_id"], body["text"]) in observations for call, body, error in batch
-        )), None)
-        if drop is None:
-            drop = next((i for i, batch in enumerate(feedback[:-1]) if not any(
-                isinstance(body, dict) and body.get("evidence_id") and "facts" in body
-                and call["name"] != "read_artifact" for call, body, error in batch
-            )), None)
-        if drop is None:
-            detail = next((key for key in evidence_order if "excerpt" in candidate["evidence"][key]), None)
-            if detail is not None:
-                hidden_details.add(detail)
-                continue
-            if not exchanges:
-                return candidate, omitted
-            drop = 0
-        exchanges.pop(drop)
-        text_exchanges.pop(drop)
-        feedback.pop(drop)
-        omitted += 1
-
-
 def compile_graph(manifest, root, model, runtime, skills, memory, saver):
-    design = manifest["design"]
-    # Keep arbitrary design notes, group labels and individual assignments local.
-    public_design = {
-        "declared_roles": [k for k in ("unit_field", "group_field", "batch_field") if k in design],
-        "contrast": "target minus reference" if all(k in design for k in ("reference", "target")) else None,
-        "independent_units": design.get("independent_units") if type(design.get("independent_units")) is bool else None,
-        "paired": design.get("paired") if type(design.get("paired")) is bool else None,
-        "additional_design_information_local": bool(set(design) - {
-            "unit_field", "group_field", "batch_field", "reference", "target", "independent_units", "paired"}),
-    }
     settings = manifest["context_limits"]
-    context_limit = settings["context_chars"]
     model_settings = manifest["model_limits"]
     reserved = manifest.get("finalization_budget", 0)
     total_budget = manifest["budget"]
     research_budget = total_budget - reserved
     history_size = settings["history_items"]
-    note_count = settings["context_notes"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, ABANDON]),
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE] if manifest.get("literature") else []),
@@ -314,8 +118,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
     run_id = manifest["run_id"]
-    capability_catalog = manifest.get("workflow") == "biodiscovery-v2.3"
-    native_refs = capability_catalog or manifest.get("workflow") == "biodiscovery-v2.2"
+    native_refs = manifest.get("workflow") in {"biodiscovery-v2.2", "biodiscovery-v2.3"}
     references = {prefix: [] for prefix in ("X", "N", "P", "V")}
     artifact_labels = {}
 
@@ -363,6 +166,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 args[field] = refs
         if "recovery" in args:
             args["recovery"] = resolve_arguments(state, dict(args["recovery"]))
+        if "claims" in args:
+            args["claims"] = [resolve_arguments(state, dict(claim)) for claim in args["claims"]]
         return args
 
     def artifact_refs(files):
@@ -407,63 +212,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             raise ValueError("Evidence must belong to this run")
         return verify(memory, root, key)
 
-    def related_notes(active_questions):
-        candidates = []
-        for kind in NOTE_TYPES:
-            matches = memory.search_memory(kind="research_note", tag=kind, status="active", limit=note_count)
-            candidates.extend(matches)
-        candidates.sort(key=lambda item: (
-            item["content"]["kind"] in {"counterevidence", "limitation"},
-            item["content"].get("question_id") in active_questions,
-            item["created"],
-        ), reverse=True)
-        summaries = [memory_summary(item, run_id, page_size) for item in candidates[:note_count]]
-        for item in summaries:
-            if len(item["text"]) > 600:
-                item.update(text=item["text"][:600], truncated=True)
-        return summaries
-
-    def public_facts(state, active_questions, configured):
-        result = {}
-        cited = (state.get("proposal") or {}).get("evidence", [])
-        for key in state["evidence"]:
-            record = memory.read_memory(key)["content"]
-            facts = record["facts"]
-            brief = dict(evidence_ref=short_reference(state["evidence"], key, "E"),
-                         operation=record["operation"], purpose=record["purpose"][:240],
-                         limitations=facts.get("limitations", []))
-            if record.get("partial_result"):
-                brief.update(partial_result=True, execution_status="code_error", error=facts["error"])
-            if configured:
-                detail = facts.get("output")
-                if detail is None:
-                    detail = json.dumps(facts, ensure_ascii=False)
-                if len(detail) <= page_size:
-                    brief["excerpt"] = detail
-                brief["truncated"] = "excerpt" not in brief or bool(facts.get("truncated"))
-            elif runtime.mode == "trusted" and record["operation"] in runtime.operations:
-                brief["facts"] = facts
-            else:
-                detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
-                relevant = record.get("question_id") in active_questions or key in cited
-                size = 600 if relevant or key == state["evidence"][-1] else 180
-                size = min(size, page_size)
-                brief["excerpt"] = detail[:size]
-                brief["truncated"] = len(detail) > size or bool(facts.get("truncated"))
-            if record.get("question_id"):
-                brief["question_id"] = record["question_id"]
-            if record.get("execution_id"):
-                brief["execution_id"] = record["execution_id"]
-            if record.get("cell_id"):
-                brief["cell_id"] = record["cell_id"]
-            if record.get("files"):
-                brief["files"] = [f["name"] for f in record["files"]]
-                brief["artifacts"] = artifact_refs(record["files"])
-            result[key] = brief
-        return result
-
     def available(state):
-        unavailable = {"write_markdown" if state["stage"] == "critic" else "review"}
+        unavailable = {"write_markdown", "propose_finish"} if state["stage"] == "critic" else {"review"}
         if not state.get("recovery"):
             unavailable.add("abandon_recovery")
         return [tool for tool in tools if tool["name"] not in unavailable]
@@ -477,69 +227,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return next((attempt for attempt in recovery.get("failures", [])
                      if attempt["execution_id"] == execution_id), None)
 
-    def build_context(state, configured, offered):
-        questions = {key: memory.read_memory(key)["content"] for key in state["questions"]}
-        active = {key for key, item in questions.items() if item["status"] == "investigating"}
-        open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
-        context = dict(goal=manifest["goal"], background=manifest.get("background",""),
-                       constraints=manifest.get("constraints",""), history=state.get("history", []), design=public_design, phase=state["stage"],
-                       remaining_calls=request_limit(state) - state["calls"],
-                       questions={key: {**item, "question_ref": short_reference(state["questions"], key, "Q"),
-                                        "question": item["question"][:600], "reason": item["reason"][:240]}
-                                  for key, item in questions.items() if item["status"] != "abandoned"},
-                       research_notes=related_notes(open_questions),
-                       memory_access=prompt("runtime.memory_access"),
-                       evidence=public_facts(state, active, configured), proposal=state.get("proposal"), review=state.get("review"),
-                       literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
-                       runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
-        if skills is not None:
-            context.update(skill_index=skills.index, guides=state["loaded"])
-        if runtime.mode != "trusted":
-            skill_note = (prompt("runtime.skill_note") + " ") if skills is not None else ""
-            context["r_session"] = {
-                "obj": prompt("runtime.obj"),
-                "design": prompt("runtime.design"),
-                "instructions": prompt("runtime.instructions", skill_note=skill_note),
-            }
-            if skills is not None:
-                context["r_session"]["skill_resources"] = prompt("runtime.skill_resources")
-        if capability_catalog:
-            names = [tool["name"] for tool in offered]
-            catalog = {"agent_tools": names}
-            if environment := getattr(runtime, "environment", None):
-                context["runtime"]["environment"] = environment
-            if "execute_r" in names:
-                permission = ("Per-cell local approval required." if runtime.mode == "reviewed"
-                              else "Available in the isolated R session.")
-                catalog["r_packages"] = dict(access="execute_r", status="available", permission=permission,
-                                             description=prompt("runtime.r_discovery"))
-                catalog["documentation"] = dict(access="execute_r", status="available", permission=permission,
-                                                 description=prompt("runtime.r_documentation"))
-            if "load_skill" in names and skills.index:
-                catalog["skills"] = dict(index="skill_index", access=["load_skill", "read_skill_resource"],
-                                         status="available", permission="Local indexed text only.")
-            if "search_literature" in names:
-                catalog["external_services"] = [
-                    dict(name=DATABASE_NAMES[key], access="search_literature", database=key, status="enabled",
-                         description="Published bibliographic records and abstracts.",
-                         permission="Public search terms only. Service reachability is checked on use.")
-                    for key in schemas["search_literature"]["properties"]["database"]["enum"]
-                ]
-            context["capabilities"] = catalog
-        guide = state.get("active_guide")
-        if state["stage"] == "research" and guide and 0 < state["calls"] - guide["turn"] <= 3:
-            context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}
-        if state.get("request_feedback"):
-            context["request_feedback"] = state["request_feedback"]
-        if state.get("recovery"):
-            context["execution_recovery"] = state["recovery"]
-        if (episodes := state.get("recovery_episodes")) and episodes[-1].get("ended_by") == "local_recovery_limit":
-            episode = episodes[-1]
-            if state["calls"] - episode["ended_turn"] < 2:
-                context["recent_recovery"] = episode
-        if reserved:
-            context["reserved_finalization_calls"] = reserved
-        return context
+    context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs)
 
     def decide(state):
         budget = request_limit(state)
@@ -563,84 +251,19 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def request_decision(state, budget):
         configured = isinstance(model, ConfiguredModel)
         offered = available(state)
-        context = build_context(state, configured, offered)
-        last = state.get("last")
-        exchanges = list(state.get("exchanges", []))
-        if not configured and last:
-            replies = last if isinstance(last, list) else [last]
-            exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
-        omitted = state.get("omitted_exchanges", 0)
-        if configured:
-            recent = [exchange for exchange in exchanges if not exchange.get("discovery_only")
-                      or state["calls"] - exchange["turn"] < 2]
-            omitted += len(exchanges) - len(recent)
-            exchanges = recent
-        if omitted:
-            context["omitted_tool_exchanges"] = omitted
         base_tokens = (model_settings.get("critic_output_tokens", model_settings["output_tokens"])
                        if state["stage"] == "critic" else model_settings["output_tokens"])
         output_tokens = state.get("retry_output_tokens") or base_tokens
-
-        def text_reply(reply):
-            result = reply["result"]
-            if isinstance(result["content"], list):
-                return {**reply, "result": {**result, "content": result["content"][:1]}}
-            return reply
-
-        text_exchanges = [{**exchange, "replies": [text_reply(reply) for reply in exchange["replies"]]}
-                          for exchange in exchanges]
-
-        def fits(candidate):
-            feedback = ([message for exchange in text_exchanges for message in exchange_messages(exchange)]
-                        if configured else text_exchanges[0]["replies"] if text_exchanges else None)
-            payload = json.dumps([candidate, offered, feedback], ensure_ascii=False)
-            if len(payload) > context_limit:
-                return False
-            # Estimate input size without a provider-specific tokenizer. Reserve
-            # space for fixed instructions, response tokens and attached images.
-            if configured:
-                non_ascii = sum(not ch.isascii() for ch in payload)
-                estimate = (len(payload) - non_ascii + 2) // 3 + non_ascii
-                images = sum(block["type"] == "image"
-                             for exchange in exchanges
-                             for reply in exchange["replies"]
-                             for block in (reply["result"]["content"] if isinstance(reply["result"]["content"], list) else []))
-                return (estimate + 1024 + 24 * len(exchanges) + 2048 * images + output_tokens
-                        <= model_settings["context_tokens"])
-            return True
-
-        if configured:
-            context, omitted = compact_context(context, exchanges, text_exchanges, omitted, fits)
-
-        while not fits(context):
-            if len(context["history"]) > 1:
-                context["history"] = context["history"][1:]
-            elif "recent_guide" in context:
-                context.pop("recent_guide")
-            elif "recent_recovery" in context:
-                context.pop("recent_recovery")
-            elif context["research_notes"]:
-                context["research_notes"].pop()
-            elif len(context["evidence"]) > 1:
-                cited = (context.get("proposal") or {}).get("evidence", [])
-                discard = next((key for key in context["evidence"] if key not in cited), next(iter(context["evidence"])))
-                context["evidence"].pop(discard)
-                context["evidence_in_memory"] = True
-            elif exchanges:
-                exchanges.clear()
-                text_exchanges.clear()
-                context["previous_exchange_omitted"] = True
-            elif context["evidence"]:
-                context["evidence"].clear()
-                context["evidence_in_memory"] = True
-            elif context["questions"]:
-                context["questions"].pop(next(iter(context["questions"])))
-                context["questions_in_memory"] = True
-            elif context["history"]:
-                context["history"] = []
-            else:
-                return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
-                            reason="Required model context exceeds configured input budget")
+        context = context_builder.build(state, configured, offered, budget - state["calls"])
+        context, exchanges, omitted = prepare_context(
+            context, state, offered, settings["context_chars"], model_settings["context_tokens"],
+            output_tokens, configured=configured,
+            project=(lambda candidate, history: public_references(state, candidate, history)) if native_refs else None,
+        )
+        if context is None:
+            return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
+                        reason="Required model context exceeds configured input budget")
+        last = state.get("last")
         attempt = state["calls"] + 1
 
         def audit(kind, payload):
@@ -773,6 +396,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         category = args.get("kind")
         kind, tag = {
             "question": ("hypothesis", "question"), "literature": ("evidence", "literature"),
+            **{intent: ("analysis", intent) for intent in DISCOVERY_INTENTS},
             **{kind: ("research_note", kind) for kind in NOTE_TYPES},
         }.get(category, (category, None))
         question_id = args.get("question_id")
@@ -795,6 +419,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         for record in rows[:limit]:
             detailed = args.get("detail", key is not None)
             item = memory_summary(record, run_id, min(600 if detailed else 160, max(1, page_size // limit)))
+            if key is not None and detailed and "scientific_review" in record["tags"] and "claims" in record["content"]:
+                claims = record["content"]["claims"]
+                remaining = max(0, page_size - len(json.dumps(item, ensure_ascii=False)))
+                item["claims"] = []
+                for claim in claims:
+                    remaining -= len(json.dumps(claim, ensure_ascii=False)) + 2
+                    if remaining < 0:
+                        item["claims_truncated"] = True
+                        break
+                    item["claims"].append(claim)
+                if requested := record["content"].get("requested_decision"):
+                    item["requested_decision"] = requested
             if not detailed:
                 for field in ("revision_reason", "reason", "rationale", "interpretation", "limitations", "error", "excerpt"):
                     item.pop(field, None)
@@ -833,7 +469,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 raise ValueError("Tool was not offered for this request")
             validate(raw_args, schemas[name])
             args = resolve_arguments(reference_state, args)
-            if name == "review" and reviewed_proposal != state.get("proposal_id"):
+            if name == "propose_finish" and state["stage"] != "research":
+                raise ValueError("A proposal is already awaiting review. Submit proposals in the research phase.")
+            if name == "review" and (not reviewed_proposal or reviewed_proposal != state.get("proposal_id")):
                 raise ValueError("Review the proposal shown before this request")
             notes = prepare_notes(state, raw_args.get("notes", []), reference_state)
             if name == "set_question":
@@ -856,7 +494,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             elif name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
-                result = dict(body=body, resources=skills.resources(args["name"]), next_offset=page["next_offset"])
+                resources = skills.resources(args["name"])
+                result = dict(body=body, resources=resources, next_offset=page["next_offset"],
+                              resource_roles={path: ("standalone_script" if path.startswith("scripts/")
+                                                     else "reference") for path in resources})
                 update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md"}}
                 update["active_guide"] = guide_excerpt(args["name"], page, state["calls"])
             elif name == "read_skill_resource":
@@ -994,8 +635,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if not key and linked_failure["question_id"]:
                         key = args["question_id"] = linked_failure["question_id"]
                 question_refs = [key] if key else []
+                tags = ["execution_started"]
+                if discovery:
+                    tags.append(args["intent"])
                 op = memory.save_memory("analysis", dict(operation=name, request=args, question_id=key),
-                                        question_refs, ["execution_started"])
+                                        question_refs, tags)
                 references["X"].append(op)
                 try:
                     if name == "execute_r":
@@ -1096,11 +740,31 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update.update(status=args["status"], reason="Model ended the study without requesting review")
                     result = dict(proposal_id=pid, status="unreviewed")
                     runtime.notebook.record_proposal(pid, args, "unreviewed", args["status"])
-            else:
-                refs = state["proposal"]["evidence"]
+            elif name == "review":
+                if not args["reason"].strip():
+                    raise ValueError("Provide a reason for the review decision.")
+                proposal = state["proposal"]
+                proposal_text = tuple(" ".join(proposal[field].split()) for field in ("interpretation", "limitations"))
+                reviewed_claims = set()
+                claim_refs = []
+                for item in args["claims"]:
+                    excerpt = " ".join(item["claim"].split())
+                    if not excerpt or not any(excerpt in text for text in proposal_text):
+                        raise ValueError("Each reviewed claim must quote an excerpt from the pending proposal.")
+                    if excerpt in reviewed_claims or not item["reason"].strip():
+                        raise ValueError("Provide one assessment with a reason for each distinct claim.")
+                    if item["assessment"] == "supported" and not item["evidence_ids"]:
+                        raise ValueError("A supported claim must cite verified evidence.")
+                    reviewed_claims.add(excerpt)
+                    claim_refs.extend(item["evidence_ids"])
+                refs = list(dict.fromkeys([*proposal["evidence"], *claim_refs]))
                 if args["decision"] == "accept":
-                    for key in refs:
-                        verify_reference(state, key)
+                    if not reviewed_claims and (proposal["status"] != "INSUFFICIENT_DATA" or proposal["evidence"]):
+                        raise ValueError("Acceptance requires claim assessments for this proposal.")
+                    if any(item["assessment"] != "supported" for item in args["claims"]):
+                        args.update(decision="reanalyze", requested_decision="accept")
+                for key in refs:
+                    verify_reference(reference_state, key)
                 rid = memory.save_memory("critique", args, [state["proposal_id"], *refs], ["scientific_review"])
                 references["V"].append(rid)
                 update["review"] = dict(args, review_id=rid, proposal_id=state["proposal_id"])
@@ -1175,8 +839,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if not recovery.get("started_turn"):
                         update["recovery"]["status"] = "diagnosing"
                     update["recovery"]["action"] = (
-                        "Link diagnosis, repair verification or resumption to a failed execution. "
-                        "Use abandon_recovery if the analysis should stop.")
+                        "Continue in the current session or move to another question. "
+                        "Recovery annotations are optional; use resume to associate a new result explicitly.")
             elif recovery and not is_error:
                 update["recovery"]["consecutive"] = 0
                 if action == "resume" and result.get("evidence_id"):
@@ -1234,6 +898,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             for reply in replies:
                 call = reply["call"]
                 if call["name"] == "execute_r" and call["input"].get("intent") in DISCOVERY_INTENTS:
+                    continue
+                if call["name"] == "read_memory" and call["input"].get("kind") in DISCOVERY_INTENTS:
                     continue
                 content = reply["result"]["content"]
                 if call["name"] == "read_execution_output" and isinstance(content, str):

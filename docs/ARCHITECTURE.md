@@ -39,9 +39,11 @@ flowchart TD
 | --- | --- | --- |
 | CLI / Lifecycle | 校验输入、创建 run、启动 Runtime、运行图、统一结束状态与资源释放 | `biodiscovery/agent.py` |
 | Controller / Graph | 管理工具权限、状态、预算、调用和结果路由；不决定科研方法 | `biodiscovery/v2/workflow.py` |
+| Research Context | 构建请求视图、整理科研记录、成对裁剪交互并估算模型输入 | `biodiscovery/v2/context.py` |
+| Scientific Environment | 合并本轮已注册的科研工具、软件、方法说明、Skills 及数据资源，生成可选建议 | `biodiscovery/v2/environment.py` |
 | Model Gateway | 模型配置、单轮请求、工具 schema、响应解析、使用量和诊断日志 | `biodiscovery/v2/model.py` |
 | Runtime | 持久化 R 会话、实际代码执行、捕获输出、错误和文件；不自动开展科研分析 | `biodiscovery/v2/runtime.py` |
-| Notebook | 记录真实执行、显式科研决策和结果解释，增量持久化 | 现有 `runtime.py` 内的记录逻辑；必要时提取轻量记录器 |
+| Notebook | 记录真实执行、显式科研决策和结果解释，增量持久化 | `biodiscovery/v2/notebook.py` |
 | Skill | 索引、按需加载专业知识及资源 | `biodiscovery/v2/skills.py`、`skills/` |
 | Artifacts / Evidence | 保存真实产物、有界读取、来源及完整性核验 | `biodiscovery/v2/artifacts.py`、`workflow.py` 中的 `verify` |
 | Scientific Memory | 保存可检索、可修订的科研问题、发现、解释、假设和反证 | `biodiscovery/memory.py`（保留 V1 接口兼容） |
@@ -113,7 +115,7 @@ V2 系统提示词、总结提示词、运行环境说明和工具描述由 `bio
 
 以有界的近期消息和关键科研记忆替代只按固定历史条数截断。原始结果在本地保存；截断须明确标记并提供继续查询的方式。历史重要发现不因变旧而仅剩 ID；优先保留活跃问题相关的实际数值摘要、解释及其证据引用。已放弃假设保留在记忆中，默认不反复注入。没有足够可信观察时，不合成不存在的发现。
 
-使用配置的模型上下文容量估算每次请求的输入空间，预留输出预算和图像开销。字符上限与 token 估算分别生效。超额时裁剪较旧历史、Skill 摘录与科研记录，必要时移除整组旧工具消息并提示按需查询。本地完整记录仍由 `read_memory`、`read_execution_output`、`read_artifact` 或 Skill 工具访问。目标、背景、约束及授权声明超出所需空间时停止并说明原因。
+请求容量估算使用与 SDK 共用的消息和 Prompt 构建逻辑，覆盖实际渲染的 System Prompt 与 Notebook 说明、工具 Schema、短引用投影、历史交互及输出预留。图像用独立额度估算，Base64 不计入文本。超额时按整轮裁剪交互，优先保留反证、关键局限及开放问题。记录省略的科研记录类别和数量，本地原始记录仍可按引用读取。目标、背景、约束及授权声明超出所需空间时停止并说明原因。
 
 公开文本和工具调用保留服务返回的块顺序。历史裁剪以整个响应及其工具结果为单位。每次实际请求在 `model_turns.jsonl` 记录 System Prompt、工具定义、研究状态、Memory 和历史各自的 UTF-8 JSON 字节数，响应的服务端用量可按相同 `turn` 和 `phase` 对照。
 
@@ -149,13 +151,15 @@ Kernel 不得取得 API 密钥等秘密。输入与运行产物分离；研究�
 
 `capabilities.agent_tools` 指向本轮实际提供的工具，原生工具定义提供描述与参数。自由 R 模式使用 `execute_r` 和 R 原生接口按需列出包、库路径及会话对象，并把已安装帮助页渲染成纯文本。运行时摘要来自同一 IRkernel 的启动输出，CPU 亲和性、实际进程限制和控制器预算分别记录。trusted 模式没有自由 R 发现接口。
 
-`environment` 和 `documentation` 执行意图保留 Notebook、执行记录和可分页输出。它们不产生科研证据，也不会推进科研恢复。纯发现轮次只在最近两个后续请求中作为原生历史保留，裁剪保持响应与工具结果配对。包含其他科研动作的批次沿用既有整轮裁剪。外部书目索引来自当前工具所接受的真实适配器，仅在已授权时展示。服务是否可达以实际调用为准。
+`ScientificEnvironment` 保留不同资源的实际入口。当前可直接调用的固定科研函数来自 trusted 工具注册。软件索引来自当前 R 启动会话的包名、版本和安装标题，方法知识来自 R 帮助和启用的 Skill 文档。研究数据仍由已绑定对象或 trusted 元数据工具访问。建议比较目标及近期开放问题与本地资源描述，查询不变时复用结果。建议不调整可用工具，失败时保留目录与主动查询路径。
+
+`environment` 和 `documentation` 执行保留 Notebook、执行记录和可分页输出，不产生科研证据。可通过 `read_memory` 按对应类型找到执行引用，再分页读取原文。纯发现轮次只在最近两个后续请求中作为成对历史保留。外部书目索引来自当前工具所接受的实际适配器，仅在已授权时展示。服务是否可达以实际调用为准。
 
 采用 `skills/<name>/SKILL.md` 的名称、描述及按需资源结构。启动时仅索引元数据；正文、脚本和参考资料按模型请求读取。加载状态保留到科研需要的范围，正文有界，长资源可继续分页。未选择的 Skill 不执行，不自动加载所有 Skill。
 
 CLI 使用 `--no-skills` 时跳过 Skill 索引，并从能力索引、模型上下文和工具列表中移除 Skill 入口。运行清单的 `skills_enabled` 记录该设置。加载后的正文、资源读取和具体使用的模型请求可通过现有工具日志追踪。
 
-现有 `dataset-profiling`、`metadata-query`、`expression-query` 已适配持久化 `obj` 和 `design`。继续将 Skill 定位为方法学知识、适用条件、统计原则、代码示例和可选资源，而非固定分析接口。独立 Rscript 可作为离线参考，不要求模型定位文件或重载数据。新合规 Skill 应能被索引而不改主循环；禁止为了覆盖每种分析创建相同职责的专用 Python 工具。
+现有 `dataset-profiling`、`metadata-query`、`expression-query` 的说明适配持久化 `obj` 和 `design`。Skill 加载结果区分方法说明、参考材料和独立脚本。旧命令行脚本读取参数、重新加载 RDS，并可能调用 `quit()`，因此继续作为只读参考。持久会话可使用说明中针对现有绑定的示例。新合规 Skill 应能被索引而不改主循环。
 
 ## 7. 科研状态、记忆与证据
 
@@ -219,7 +223,9 @@ outputs/<run>/
 
 ## 9. Scientific Critic 与科研质量
 
-Critic 是同一 Agent 的可选职责。模型选择 `propose_finish` 的 `request_review` 后，可在评审中核查既有证据、运行 R 验证、修订问题或提案，也可用 `review` 接受或退回科研。接受操作针对请求前已经展示的提案。无需评审的结束在报告中标记为 `unreviewed_proposal`，显式接受的提案为 `accepted_proposal`，尚待评审的提案为 `pending_proposal`。
+Critic 是同一 Agent 的可选职责。Research 通过 `propose_finish` 请求评审后，Critic 可核查既有证据、运行 R 验证、修订问题，并用 `review` 接受当前提案或退回 Research。提案修订在退回后由 Research 提交，获得新的提案 ID。无需评审的结论标记为 `unreviewed_proposal`，当前提案被显式接受后标记为 `accepted_proposal`，未完成评审的提案标记为 `pending_proposal`。
+
+`review` 提交 `claims`，逐项记录提案原文片段、核查证据引用、`supported` / `uncertain` / `unsupported` 和理由。控制器核对原文片段及证据完整性，将记录绑定到当前提案和引用证据。有关键主张未解决或不受支持时退回 Research。无证据、且未提出实质主张的证据不足提案可以用空核查列表接受。主张覆盖和证据与结论是否相符由 Critic 判断。接受表示 Critic 的评审判断，科研结论仍受研究设计、证据和已记录局限约束。
 
 评审关注：科研目标是否真正被回答、实验单位与生物学重复、配对及混杂、assay/layer 及原始 counts 来源、效应量及多重检验、数据泄漏与循环论证、适用范围、反证、替代解释与未验证机制。视觉线索须经适当定量检验。文献必须真实检索且引用范围与实际返回内容一致，不虚构文章或因果关系。
 
