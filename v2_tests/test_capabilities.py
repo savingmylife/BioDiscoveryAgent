@@ -213,8 +213,10 @@ class CapabilityIntegration(unittest.TestCase):
             notebook = nbformat.read(end / "research.ipynb", as_version=4)
             nbformat.validate(notebook)
             self.assertGreater(len(notebook.cells), 90)
-            self.assertEqual(notebook.cells[-2].metadata.kind, "budget_synthesis")
-            self.assertIn("open comparison", notebook.cells[-2].source)
+            self.assertEqual(notebook.metadata.finalization_status, "completed")
+            self.assertIn("open comparison", report["summary"]["text"])
+            self.assertTrue(all(cell.metadata.kind == "model_markdown"
+                                for cell in notebook.cells if cell.cell_type == "markdown"))
             episode, = report["recovery_episodes"]
             self.assertEqual(episode["status"], "recovered")
             manifest = json.loads((end / "workflow.json").read_text())

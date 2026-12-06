@@ -117,10 +117,10 @@ class WorkflowTests(unittest.TestCase):
         self.assertIsNone(report["accepted_proposal"])
         self.assertEqual(report["returned_proposal"]["limitations"], "No observation.")
         notebook = nbformat.read(self.out / "research.ipynb", as_version=4)
-        self.assertIn("Run status: BUDGET_EXHAUSTED", notebook.cells[-1].source)
-        proposal, = [cell for cell in notebook.cells if cell.metadata.get("kind") == "model_proposal"]
-        self.assertEqual(proposal.metadata.review_status, "returned for analysis")
-        self.assertIn("No observation.", proposal.source)
+        self.assertEqual(notebook.metadata.status, "BUDGET_EXHAUSTED")
+        self.assertFalse(notebook.cells)
+        proposal = notebook.metadata.proposals[report["last_review"]["proposal_id"]]
+        self.assertEqual(proposal.review_status, "returned for analysis")
         self.assertFalse((self.out / "report.md").exists())
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-2][1]])
         self.assertIn("inspect_design", [t["name"] for t in model.turns[-1][1]])
@@ -624,8 +624,7 @@ class GatewayTest(unittest.TestCase):
             self.assertEqual(requests[1]["messages"][1]["content"], [text])
             self.assertIn("were not executed", json.loads(requests[1]["messages"][0]["content"])["request_feedback"])
             book = nbformat.read(root / "run/research.ipynb", as_version=4)
-            self.assertTrue(book.cells[0].metadata.incomplete)
-            self.assertEqual(book.cells[0].source, text["text"])
+            self.assertFalse(book.cells)
             self.assertFalse((root / "run/tool_calls.jsonl").exists())
 
     def test_tool_batch_preserves_ids_and_order(self):
@@ -762,12 +761,7 @@ class GatewayTest(unittest.TestCase):
                 self.assertEqual(set(sent[0]["request_bytes"]), {"system", "tools", "research_state", "memory", "history"})
                 self.assertGreater(sent[1]["request_bytes"]["history"], sent[0]["request_bytes"]["history"])
                 book = nbformat.read(run / "research.ipynb", as_version=4)
-                text = [cell.source for cell in book.cells if cell.metadata.get("kind") == "model_response"]
-                self.assertEqual(text, ["Start with the recorded design.",
-                                        "The design remains the unit of interpretation.",
-                                        "The observed design is insufficient.",
-                                        "No further observations were recorded."])
+                self.assertFalse(book.cells)
+                self.assertEqual(book.metadata.finalization_status, "completed" if summarize else "unavailable")
                 if summarize:
-                    self.assertIn("The records support no empirical conclusion.", book.cells[-2].source)
-                else:
-                    self.assertIn("Budget synthesis incomplete", book.cells[-1].source)
+                    self.assertEqual(report["summary"]["text"], "The records support no empirical conclusion.")

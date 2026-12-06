@@ -14,7 +14,7 @@ from biodiscovery.v2.model import ConfiguredModel
 
 
 class ResearchPresentationTest(unittest.TestCase):
-    def test_budget_summary_is_in_notebook_and_preserves_the_run_status(self):
+    def test_budget_summary_preserves_run_status_without_adding_notebook_narrative(self):
         for stop in ("end_turn", "max_tokens"):
             with self.subTest(stop=stop), tempfile.TemporaryDirectory() as tmp:
                 root = Path(tmp)
@@ -70,14 +70,11 @@ class ResearchPresentationTest(unittest.TestCase):
                     self.assertNotIn("尚未核对配对。", data.decode())
                 book = nbformat.read(root / "run/research.ipynb", as_version=4)
                 self.assertEqual(book.metadata.status, "BUDGET_EXHAUSTED")
-                self.assertIn("Run status: BUDGET_EXHAUSTED", book.cells[-1].source)
+                self.assertFalse(book.cells)
+                self.assertEqual(book.metadata.finalization_status, report["summary"]["status"])
                 if stop == "end_turn":
-                    self.assertEqual(len(book.cells), 2)
-                    self.assertEqual(book.cells[0].source, "配对结构仍待核对。")
                     self.assertEqual(report["summary"]["status"], "completed")
                     self.assertEqual(report["summary"]["text"], "配对结构仍待核对。")
                 else:
-                    self.assertEqual(len(book.cells), 1)
-                    self.assertIn("Budget synthesis incomplete", book.cells[-1].source)
                     self.assertEqual(report["summary"]["status"], "unavailable")
                 self.assertFalse((root / "run/report.md").exists())

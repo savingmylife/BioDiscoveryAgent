@@ -116,7 +116,6 @@ def memory_summary(record, run_id, excerpt_limit):
             source["evidence_id"] = key
             if "literature" in record["tags"]:
                 entry["kind"] = "literature"
-                source["cell_id"] = f"{key}-v1"
         entry["operation"] = body["operation"]
         entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
         if intent := body.get("request", {}).get("intent"):
@@ -469,8 +468,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             unavailable.add("abandon_recovery")
         return [tool for tool in tools if tool["name"] not in unavailable]
 
-    def recovery_target(state, execution_id):
-        return next((attempt for attempt in state.get("recovery", {}).get("failures", [])
+    def recovery_target(state, execution_id, *, include_exhausted=False):
+        recovery = state.get("recovery") or {}
+        if not recovery and include_exhausted:
+            episodes = state.get("recovery_episodes", [])
+            if episodes and episodes[-1].get("ended_by") == "local_recovery_limit":
+                recovery = episodes[-1]
+        return next((attempt for attempt in recovery.get("failures", [])
                      if attempt["execution_id"] == execution_id), None)
 
     def build_context(state, configured, offered):
@@ -529,6 +533,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             context["request_feedback"] = state["request_feedback"]
         if state.get("recovery"):
             context["execution_recovery"] = state["recovery"]
+        if (episodes := state.get("recovery_episodes")) and episodes[-1].get("ended_by") == "local_recovery_limit":
+            episode = episodes[-1]
+            if state["calls"] - episode["ended_turn"] < 2:
+                context["recent_recovery"] = episode
         if reserved:
             context["reserved_finalization_calls"] = reserved
         return context
@@ -539,10 +547,20 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             return budget_end(state, "Model request budget exhausted; findings and open questions retained")
         recovery = state.get("recovery", {})
         if state["stage"] != "critic" and recovery.get("started_turn") and state["calls"] - recovery["started_turn"] >= 3:
-            return dict(status="PARTIAL", reason="R diagnosis did not recover within three model requests",
-                        stop_phase="execution_recovery",
-                        recovery=dict(recovery, status="failed"),
-                        **({"stage": "finalization"} if reserved and not state.get("proposal") else {}))
+            question_ids = dict.fromkeys(item["question_id"] for item in recovery["failures"]
+                                         if item.get("question_id"))
+            unresolved = [key for key in question_ids
+                          if memory.read_memory(key)["content"]["status"] in {"investigating", "unresolved"}]
+            episode = dict(recovery, status="failed", ended_by="local_recovery_limit", ended_turn=state["calls"],
+                           unresolved_question_ids=unresolved,
+                           action="The local recovery window ended. The R session remains available. "
+                                  "Choose whether to keep repairing, try another method, set the question aside, "
+                                  "or investigate another question.")
+            update = dict(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
+            return {**update, **request_decision({**state, **update}, budget)}
+        return request_decision(state, budget)
+
+    def request_decision(state, budget):
         configured = isinstance(model, ConfiguredModel)
         offered = available(state)
         context = build_context(state, configured, offered)
@@ -599,6 +617,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 context["history"] = context["history"][1:]
             elif "recent_guide" in context:
                 context.pop("recent_guide")
+            elif "recent_recovery" in context:
+                context.pop("recent_recovery")
             elif context["research_notes"]:
                 context["research_notes"].pop()
             elif len(context["evidence"]) > 1:
@@ -665,12 +685,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             usage = getattr(error, "usage", usage)
             update = dict(calls=attempt, usage=[*state["usage"], usage], actions=[], response_ready=False)
             if isinstance(error, ModelProtocolError) and (invalid := error.response) is not None:
-                public_text = []
-                for index, block in enumerate(invalid.blocks):
-                    if isinstance(block, dict) and block.get("type") == "text" and block["text"].strip():
-                        runtime.notebook.record_public_text(block["text"], attempt, index, invalid.stop_reason,
-                                                            incomplete=True, phase=state["stage"])
-                        public_text.append(block)
+                public_text = [block for block in invalid.blocks
+                               if isinstance(block, dict) and block.get("type") == "text" and block["text"].strip()]
                 if public_text and configured:
                     incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
                                                incomplete=True)
@@ -927,7 +943,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     hits = search_literature(**args)
                 except (URLError, TimeoutError, OSError, ValueError, KeyError, TypeError) as exc:
                     raise ValueError(f"{DATABASE_NAMES[database]} lookup failed ({type(exc).__name__})") from exc
-                label = hits.get("database", DATABASE_NAMES[database])
                 seen = dict(state.get("literature_seen", {}))
                 records, duplicates = [], []
                 for paper in hits["records"]:
@@ -958,10 +973,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["evidence"] = [*state["evidence"], eid]
                     seen.update({key: eid for paper in records for key in publication_keys(paper)})
                     result = dict(evidence_id=eid, facts=result)
-                    marker = runtime.notebook.evidence_marker(eid)
-                    runtime.notebook.note(f"{marker} · {label}\n\n"
-                                          f"[Retrieved records]({location})",
-                                          cell_id=f"{eid}-v1", kind="literature", evidence_id=eid)
+                    runtime.notebook.record_literature(eid, location)
                 else:
                     result["retrieval"] = location
                 update["literature_seen"] = seen
@@ -973,13 +985,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if recovery_action := args.get("recovery"):
                     if discovery:
                         raise ValueError("Capability queries do not change analysis recovery. Use an analysis intent to resume.")
-                    target = recovery_target(reference_state, recovery_action["execution_id"])
-                    if target is None:
+                    linked_failure = recovery_target(reference_state, recovery_action["execution_id"],
+                                                     include_exhausted=True)
+                    if linked_failure is None:
                         raise ValueError("Use a failed execution from execution_recovery")
-                    if key and target["question_id"] and key != target["question_id"]:
+                    if key and linked_failure["question_id"] and key != linked_failure["question_id"]:
                         raise ValueError("Use the original question reference for this recovery attempt")
-                    if not key and target["question_id"]:
-                        key = args["question_id"] = target["question_id"]
+                    if not key and linked_failure["question_id"]:
+                        key = args["question_id"] = linked_failure["question_id"]
                 question_refs = [key] if key else []
                 op = memory.save_memory("analysis", dict(operation=name, request=args, question_id=key),
                                         question_refs, ["execution_started"])
@@ -1132,6 +1145,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
         if name == "execute_r" and isinstance(result, dict) and args.get("intent") not in DISCOVERY_INTENTS:
             recovery = state.get("recovery", {})
+            if not recovery and args.get("recovery"):
+                recovery = dict(failures=[linked_failure])
             if recovery:
                 action = args.get("recovery", {}).get("action", "diagnose")
                 target = args.get("recovery", {}).get("execution_id", recovery["failures"][0]["execution_id"])
@@ -1165,7 +1180,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             elif recovery and not is_error:
                 update["recovery"]["consecutive"] = 0
                 if action == "resume" and result.get("evidence_id"):
-                    episode = dict(recovery, status="recovered", target=recovery_target(state, target),
+                    episode = dict(recovery, status="recovered", target=linked_failure,
                                    resolution_execution_id=result["execution_id"], resolution_evidence_id=result["evidence_id"])
                     update.update(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
         update["history"] = [*state.get("history", []), entry][-history_size:]
@@ -1181,10 +1196,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         requires_stable_r = {"execute_r", "review", "propose_finish", *runtime.operations}
         blocks = state["response_blocks"]
         try:
-            for index, block in enumerate(blocks):
+            for block in blocks:
                 if block["type"] == "text":
-                    runtime.notebook.record_public_text(block["text"], state["calls"], index,
-                                                        state["stop_reason"], phase=state["stage"])
                     continue
                 call = block
                 if update.get("status"):

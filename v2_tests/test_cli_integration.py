@@ -156,8 +156,8 @@ class CliIntegration(unittest.TestCase):
             book = nbformat.read(root / "run" / "research.ipynb", as_version=4)
             nbformat.validate(book)
             self.assertEqual(book.metadata.status, "HUMAN_REQUIRED")
-            self.assertIn("This R cell needs human approval", book.cells[-1].source)
-            self.assertTrue(all(c.cell_type == "markdown" for c in book.cells))
+            self.assertIn("This R cell needs human approval", book.metadata.reason)
+            self.assertFalse(book.cells)
             self.assertEqual(json.loads((root/"run"/"report.json").read_text())["status"], "HUMAN_REQUIRED")
 
     def test_skill_body_persists_and_resources_are_bounded_to_the_loaded_skill(self):
@@ -464,7 +464,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             action("execute_r", purpose="Update the aggregate table",
                    code='writeLines(c("value", "11"), "aggregate.csv")', files=["aggregate.csv"]),
             action("execute_r", purpose="Try a new table",
-                   code='writeLines(c("value", "12"), "partial.csv"); stop("fixture error")', files=["partial.csv"]),
+                   code='writeLines(c("value", "12"), "partial.csv"); png("partial.png"); plot(1:3); '
+                        'invisible(dev.off()); stop("fixture error")', files=["partial.csv"]),
             action("execute_r", purpose="Check whether a partial file remains",
                    code='stopifnot(file.exists("partial.csv"))', files=["partial.csv"]),
             incomplete,
@@ -487,9 +488,16 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(item["cell_id"], cells[index]["cell_id"])
             self.assertEqual(item["sha256"], digest(self.run / item["path"]))
         self.assertFalse(cells[4]["files"])
-        partial, = cells[4]["partial_files"]
-        self.assertTrue(partial["partial"])
-        self.assertEqual((self.run / partial["path"]).read_text(), "value\n12\n")
+        partial = {item["name"]: item for item in cells[4]["partial_files"]}
+        self.assertTrue(all(item["partial"] for item in partial.values()))
+        self.assertEqual((self.run / partial["partial.csv"]["path"]).read_text(), "value\n12\n")
+        book = nbformat.read(self.run / "research.ipynb", as_version=4)
+        error_cell = next(cell for cell in book.cells if cell.id == cells[4]["cell_id"])
+        self.assertTrue(any(out.output_type == "error" for out in error_cell.outputs))
+        image, = [out for out in error_cell.outputs
+                  if out.get("metadata", {}).get("artifact_id") == partial["partial.png"]["artifact_id"]]
+        self.assertTrue(image.metadata.partial)
+        self.assertEqual(base64.b64decode(image.data["image/png"]), (self.run / partial["partial.png"]["path"]).read_bytes())
 
     def test_ggsave_discovers_nested_artifact_without_declaration(self):
         model = Actions([
@@ -515,8 +523,10 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual(page[1]["type"], "image")
         self.assertEqual(json.loads(model.turns[4][2]["result"]["content"])["records"], [])
         book = nbformat.read(self.run / "research.ipynb", as_version=4)
-        self.assertTrue(any(f"]({artifact['path']})" in cell.source and "![Recorded figure" in cell.source
-                            for cell in book.cells if cell.cell_type == "markdown"))
+        image_cell = next(cell for cell in book.cells if cell.id == artifact["cell_id"])
+        image, = [out for out in image_cell.outputs if out.get("metadata", {}).get("artifact_id") == artifact["artifact_id"]]
+        self.assertEqual(base64.b64decode(image.data["image/png"]), (self.run / artifact["path"]).read_bytes())
+        self.assertFalse(any(cell.cell_type == "markdown" for cell in book.cells))
 
     def test_critic_recovers_earlier_results_and_versioned_notes_then_reanalyzes(self):
         refs = {}
@@ -653,6 +663,11 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
 
         opening = "# Sample assignments in a synthetic study\n\n## Is a sample-level comparison feasible?\n\n" \
                   "Check which cells have sample assignments before attempting a group comparison."
+        change = ("## Coverage among assigned cells\n\n"
+                  "One cell was unassigned and the complete-case check failed. Describe the assigned subset.")
+        conclusion = ("## What the coverage check establishes\n\n"
+                      "Five samples are represented in the assigned subset. Group comparability remains open "
+                      "because sample coverage and replication by group still need to be checked.")
         inspection = 'sample_ids <- obj[[design$unit_field]][, 1]; cat("Missing sample IDs:", sum(is.na(sample_ids)))'
         check = 'cat("Assigned cells:", sum(!is.na(sample_ids))); stopifnot(!anyNA(sample_ids))'
         repair = (
@@ -671,14 +686,14 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
 
         def inspect_notebook(ctx):
             self.assertEqual(len(ctx["evidence"]), 2)
-            return "read_notebook", dict(offset=2, limit=3)
+            return "read_notebook", dict(offset=2, limit=2)
 
         def read_title(ctx):
             cells = model.reply()["cells"]
             self.assertEqual(cells[0]["kind"], "model_markdown")
             self.assertEqual(cells[1]["status"], "completed")
             self.assertNotIn("outputs", cells[1])
-            self.assertEqual(model.reply()["next_offset"], 5)
+            self.assertEqual(model.reply()["next_offset"], 4)
             return "read_notebook", dict(cell_id=cells[0]["cell_id"], offset=2, limit=24)
 
         def change_direction(ctx):
@@ -694,13 +709,12 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             coverage, = [key for key, item in ctx["evidence"].items() if not item.get("partial_result")]
             self.assertIn("Missing sample IDs: 1", ctx["evidence"][coverage]["excerpt"])
             self.assertIn("Assigned cells: 9", ctx["evidence"][partial]["excerpt"])
-            self.assertIn("Evidence covers output produced before the R error", book.cells[-1].source)
+            self.assertTrue(error.metadata.partial_result)
+            self.assertEqual(error.metadata.evidence_id, partial)
             return [
                 ("write_research_notes", dict(notes=[dict(kind="limitation", evidence_ids=[coverage],
                                                          text="Sample assignment is incomplete.")])),
-                ("write_markdown", dict(markdown="## Coverage among assigned cells\n\n"
-                    "One cell was unassigned and the complete-case check failed. Describe the assigned subset.",
-                    evidence_ids=[coverage, partial])),
+                ("write_markdown", dict(markdown=change, evidence_ids=[coverage, partial])),
                 ("execute_r", dict(purpose="Describe observed samples in the assigned subset.",
                                    code=repair, files=["sample-coverage.csv"])),
             ]
@@ -712,9 +726,7 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             subset, = [key for key, item in ctx["evidence"].items() if "Observed samples:" in item["excerpt"]]
             self.assertIn("Observed samples: 5", ctx["evidence"][subset]["excerpt"])
             return [
-                ("write_markdown", dict(markdown="## What the coverage check establishes\n\n"
-                    "Five samples are represented in the assigned subset. Group comparability remains open "
-                    "because sample coverage and replication by group still need to be checked.", evidence_ids=[subset])),
+                ("write_markdown", dict(markdown=conclusion, evidence_ids=[subset])),
                 ("propose_finish", dict(status="PARTIAL", outcome="DESCRIPTIVE", evidence=[subset],
                     interpretation="Describe the five observed samples in the assigned subset.",
                     limitations="Assignment and replication by group require separate checks.")),
@@ -761,18 +773,18 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         self.assertEqual([cell.metadata.execution_number for cell in analyses], [3, 4, 5])
         for cell in analyses:
             self.assertEqual((self.run / cell.metadata.script).read_text(), cell.source)
-        author_cells = [cell for cell in book.cells if cell.metadata.get("kind") == "model_markdown"]
+        author_cells = [cell for cell in book.cells if cell.cell_type == "markdown"]
         self.assertEqual(len(author_cells), 3)
+        self.assertTrue(all(cell.metadata.kind == "model_markdown" for cell in author_cells))
+        self.assertEqual([cell.source for cell in author_cells], [opening, change, conclusion])
         self.assertLess(book.cells.index(analyses[1]), book.cells.index(author_cells[1]))
         self.assertLess(book.cells.index(author_cells[1]), book.cells.index(analyses[2]))
         self.assertLess(book.cells.index(analyses[2]), book.cells.index(author_cells[2]))
-        for key in author_cells[1].metadata.evidence_ids:
-            self.assertIn(f"](#evidence-{key})", author_cells[1].source)
-            self.assertTrue(any(f'id="evidence-{key}"' in cell.source for cell in book.cells))
+        self.assertEqual(author_cells[1].metadata.evidence_ids,
+                         [analyses[0].metadata.evidence_id, analyses[1].metadata.evidence_id])
         self.assertIn("## What the coverage check establishes", author_cells[-1].source)
-        self.assertIn("Scientific review: unreviewed", book.cells[-1].source)
-        links = book.cells[book.cells.index(analyses[-1]) + 1]
-        self.assertIn("[sample-coverage.csv](artifacts/", links.source)
+        self.assertEqual(book.metadata.scientific_review, "unreviewed")
+        self.assertTrue(any(item["name"] == "sample-coverage.csv" for item in analyses[-1].metadata.files))
         self.assertTrue(any("image/png" in out.get("data", {}) for out in analyses[-1].outputs))
         self.assertNotIn("Sample assignment is incomplete.", "\n".join(cell.source for cell in book.cells))
         self.assertEqual(len(report["research_notes"]), 1)
@@ -904,15 +916,12 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             self.assertEqual(script.read_text(), cell.source)
             self.assertEqual(digest(script), cell.metadata.script_sha256)
         self.assertEqual(notebook.metadata.status, "COMPLETED")
-        proposal, = [cell for cell in notebook.cells if cell.metadata.get("kind") == "model_proposal"]
-        self.assertEqual(proposal.metadata.review_status, "accepted")
-        self.assertIn("The cell count stayed stable", proposal.source)
-        self.assertIn("Synthetic fixture.", proposal.source)
-        texts = [cell for cell in notebook.cells if cell.metadata.get("kind") == "model_response"]
-        self.assertEqual([cell.source for cell in texts],
+        self.assertEqual(notebook.metadata.scientific_review, "accepted")
+        self.assertEqual(notebook.cells, cells)
+        response_blocks = requests[1]["messages"][-2]["content"]
+        self.assertEqual([block["type"] for block in response_blocks], ["text", "tool_use", "text"])
+        self.assertEqual([block["text"] for block in response_blocks if block["type"] == "text"],
                          ["Use the observed object size as a baseline.", "This describes the fixture only."])
-        self.assertLess(notebook.cells.index(texts[0]), notebook.cells.index(cells[2]))
-        self.assertLess(notebook.cells.index(cells[2]), notebook.cells.index(texts[1]))
         report = json.loads((self.run / "report.json").read_text())
         self.assertEqual(report["accepted_proposal"]["interpretation"], "The cell count stayed stable.")
         key, = report["evidence"]
@@ -938,9 +947,8 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
             metadata = json.loads(text["text"])
             returned = metadata.get("attached_image", metadata)
             self.assertEqual(returned["artifact_id"], f"A{index:02d}")
-        sources = next(cell for cell in notebook.cells if cell.metadata.get("kind") == "execution_sources")
-        self.assertIn(f'id="evidence-{key}"', sources.source)
-        self.assertIn(f"![Recorded figure 1]({named['path']})", sources.source)
+        archived, = [out for out in cells[-1].outputs if out.get("metadata", {}).get("artifact_id") == named["artifact_id"]]
+        self.assertEqual(base64.b64decode(archived.data["image/png"]), (self.run / named["path"]).read_bytes())
         blocked_mime = requests[4]["messages"][-1]["content"][0]
         self.assertTrue(blocked_mime["is_error"])
         self.assertIn("Raw notebook MIME is local", blocked_mime["content"])
@@ -1109,18 +1117,42 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         report = run(self.run, model)
         self.assertEqual(report["status"], "COMPLETED", report["reason"])
         book = nbformat.read(self.run / "research.ipynb", as_version=4)
-        proposal, = [cell for cell in book.cells if cell.metadata.get("kind") == "model_proposal"]
-        self.assertEqual(proposal.metadata.review_status, "unreviewed")
-        self.assertIn("The assignment survived", proposal.source)
-        self.assertIn("Synthetic fixture.", proposal.source)
-        self.assertIn("](#evidence-", proposal.source)
+        self.assertEqual(book.metadata.scientific_review, "unreviewed")
+        self.assertEqual(book.metadata.proposals[report["proposal_id"]].evidence_ids,
+                         report["unreviewed_proposal"]["evidence"])
         self.assertEqual(digest(self.data), self.original)
 
-        exhausted = Actions([failed_execution()] * 5)
-        stopped = run(self.root / "recovery-exhausted", exhausted)
-        self.assertEqual((stopped["status"], stopped["stop_phase"]), ("PARTIAL", "execution_recovery"))
-        self.assertEqual(len(exhausted.turns), 5)
-        self.assertEqual(len(stopped["execution_recovery"]["failures"]), 5)
+        def continue_after_exhaustion(ctx):
+            self.assertEqual(ctx["phase"], "research")
+            self.assertGreater(ctx["remaining_calls"], 0)
+            self.assertNotIn("execution_recovery", ctx)
+            episode = ctx["recent_recovery"]
+            self.assertEqual((episode["status"], episode["ended_by"]), ("failed", "local_recovery_limit"))
+            self.assertEqual(episode["unresolved_question_ids"], list(ctx["questions"]))
+            self.assertIn(episode["attempts"][-1]["evidence_id"], ctx["evidence"])
+            return "execute_r", dict(code="cat(retained + 1L)", purpose="Continue with a different calculation.",
+                                     recovery=dict(action="resume", execution_id="X01"))
+
+        failed = action("execute_r", code='retained <- 17L; stop("fixture failure")',
+                        purpose="Preserve a value before failing.", question_id="Q01")
+        diagnostic = action("execute_r", code="cat(retained)", purpose="Diagnose in the same session.")
+        class FinalizationDriver(Actions):
+            def summarize(self, *_args, **_kwargs):
+                self.summary_started = True
+                return "Finalization fixture.", None
+
+        exhausted = FinalizationDriver([question, failed, failed, failed, failed, diagnostic,
+                                        continue_after_exhaustion, incomplete, accept])
+        continued = run_study(self.data, self.root / "recovery-exhausted", "Check recovery handoff", {}, exhausted,
+                              budget=100, finalization_budget=1, kernel=self.kernel, mode="reviewed",
+                              no_skills=True, approve=lambda *_: True)
+        self.assertEqual(continued["status"], "INSUFFICIENT_DATA", continued["reason"])
+        self.assertFalse(getattr(exhausted, "summary_started", False))
+        self.assertEqual(len(exhausted.turns), 9)
+        closed, resumed = continued["recovery_episodes"]
+        self.assertEqual(closed["status"], "failed")
+        self.assertEqual(resumed["status"], "recovered")
+        self.assertEqual(continued["evidence"][resumed["resolution_evidence_id"]]["facts"]["output"], "18")
 
     def test_recovery_requires_linked_resumption_with_evidence(self):
         failure = action("execute_r", purpose="Measure a synthetic count.", code='n <- 10L; stop("fixture")',

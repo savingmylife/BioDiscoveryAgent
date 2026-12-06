@@ -1,9 +1,8 @@
 """Incremental local record of a run and its R cells."""
+from base64 import b64encode
 from hashlib import sha256
-from html import escape
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from urllib.parse import quote
 from uuid import uuid4
 
 import nbformat
@@ -29,8 +28,6 @@ class ResearchNotebook:
         })
         self.executions = {}
         self.previous = None
-        self.evidence = {}
-        self.proposals = {}
 
     def save(self):
         for cell in self.executions.values():
@@ -45,14 +42,6 @@ class ResearchNotebook:
         finally:
             temporary.unlink(missing_ok=True)
 
-    def note(self, source, *, cell_id=None, **metadata):
-        cell = nbformat.v4.new_markdown_cell(source, metadata=metadata)
-        if cell_id is not None:
-            cell.id = cell_id
-        self.book.cells.append(cell)
-        self.save()
-        return cell
-
     def start(self, manifest):
         self.manifest = manifest
         self.book.metadata.update(run_id=manifest["run_id"], status="INITIALIZING", r_seed=manifest["r_seed"])
@@ -64,13 +53,6 @@ class ResearchNotebook:
         script = self.root / "executions" / f"{number:03d}.R"
         with script.open("x", encoding="utf-8") as stream:
             stream.write(source)
-        if origin == "model" and purpose.strip():
-            for preceding in reversed(self.book.cells):
-                if preceding.metadata.get("kind") in {"model_markdown", "model_response"}:
-                    break
-                if preceding.cell_type == "code":
-                    self.note(purpose, kind="analysis_purpose", execution_id=execution_id, attribution="model")
-                    break
         cell = nbformat.v4.new_code_cell(source, metadata=dict(
             execution_id=execution_id, execution_number=number, previous_execution_id=self.previous,
             script=str(script.relative_to(self.root)), purpose=purpose, origin=origin,
@@ -86,32 +68,21 @@ class ResearchNotebook:
     def write_markdown(self, markdown, evidence_ids):
         if not markdown.strip():
             raise ValueError("Markdown must contain text")
-        if evidence_ids:
-            links = [f"[{self.evidence[key]}](#evidence-{key})" for key in evidence_ids]
-            markdown += "\n\n" + " · ".join(links)
-        cell = self.note(markdown, kind="model_markdown", evidence_ids=evidence_ids)
+        cell = nbformat.v4.new_markdown_cell(markdown, metadata=dict(
+            kind="model_markdown", attribution="model", evidence_ids=evidence_ids))
+        self.book.cells.append(cell)
+        self.save()
         return dict(cell_id=cell.id, index=len(self.book.cells) - 1)
 
-    def record_public_text(self, text, turn, block, stop_reason, *, phase, incomplete=False):
-        if text.strip():
-            self.note(text, kind="model_response", attribution="model", phase=phase,
-                      model_turn=turn, response_block=block, stop_reason=stop_reason, incomplete=incomplete)
-
     def record_proposal(self, proposal_id, proposal, review_status, status, *, verified=None):
-        refs = [key for key in proposal["evidence"] if key in self.evidence and (verified is None or key in verified)]
-        parts = [f"**Model interpretation · {review_status} · {status}**", proposal["interpretation"],
-                 "**Limitations**\n\n" + proposal["limitations"]]
-        if refs:
-            parts.append(" · ".join(f"[{self.evidence[key]}](#evidence-{key})" for key in refs))
-        source = "\n\n".join(parts)
-        if cell := self.proposals.get(proposal_id):
-            cell.source = source
-            cell.metadata.update(review_status=review_status, status=status, evidence_ids=refs)
-            self.save()
-        else:
-            self.proposals[proposal_id] = self.note(source, kind="model_proposal", attribution="model",
-                                                    proposal_id=proposal_id, review_status=review_status,
-                                                    status=status, evidence_ids=refs)
+        refs = [key for key in proposal["evidence"] if verified is None or key in verified]
+        self.book.metadata.setdefault("proposals", {})[proposal_id] = dict(
+            review_status=review_status, status=status, evidence_ids=refs)
+        self.save()
+
+    def record_literature(self, evidence_id, artifact):
+        self.book.metadata.setdefault("literature_evidence", {})[evidence_id] = artifact
+        self.save()
 
     def read_notebook(self, *, offset, limit, cell_id=None, source_budget):
         def describe(cell, index, source_offset, source_length):
@@ -144,78 +115,44 @@ class ResearchNotebook:
                     offset=offset, offset_unit="cells", total_cells=len(cells),
                     next_offset=end if end < len(cells) else None)
 
-    def evidence_marker(self, key):
-        label = f"E{len(self.evidence) + 1:02d}"
-        self.evidence[key] = label
-        return f'<a id="evidence-{key}"></a>\n\n**{label}**'
-
     def record_result(self, cell, evidence_id):
         record = cell.metadata
-        lines = []
         if evidence_id:
             record["evidence_id"] = evidence_id
-            lines.append(self.evidence_marker(evidence_id))
-            if record.get("partial_result"):
-                lines.append("Evidence covers output produced before the R error.")
-            if record["origin"] == "trusted_tool":
-                lines.append(f"[Recorded result]({quote(record['artifact'])})")
-        files = [item for item in record.get("files", []) if not item.get("inline")]
-        image_types = {"image/png", "image/jpeg"}
-        figures = [item for item in files if item["media_type"] in image_types]
-        lines.extend(f"![Recorded figure {number}]({quote(item['path'])})"
-                     for number, item in enumerate(figures, 1))
-        links = []
-        for item in files:
-            if item["media_type"] not in image_types:
-                name = escape(" ".join(item["name"].splitlines())).replace("[", "&#91;").replace("]", "&#93;")
-                links.append(f"[{name}]({quote(item['path'])})")
-        if links:
-            lines.append(" · ".join(links))
-        if partial := record.get("partial_files"):
-            lines.append("**Partial files from an incomplete execution.**")
-            for index, item in enumerate(partial, 1):
-                label = f"Partial artifact {index}"
-                link = f"[{label}]({quote(item['path'])})"
-                lines.append("!" + link if item["media_type"] in image_types else link)
-        if lines:
-            self.note("\n\n".join(lines), kind="execution_sources", execution_id=record["execution_id"],
-                      status=record["status"], evidence_id=evidence_id)
+        for item in [*record.get("files", []), *record.get("partial_files", [])]:
+            media = item["media_type"]
+            if item.get("inline") or media not in {"image/png", "image/jpeg"}:
+                continue
+            try:
+                with (self.root / item["path"]).open("rb") as stream:
+                    blob = stream.read(item["bytes"] + 1)
+            except OSError:
+                continue
+            if len(blob) == item["bytes"] and sha256(blob).hexdigest() == item["sha256"]:
+                cell.outputs.append(nbformat.v4.new_output(
+                    "display_data", data={media: b64encode(blob).decode("ascii")},
+                    metadata=dict(artifact_id=item["artifact_id"], partial=item.get("partial", False))))
+        self.save()
 
     def finish(self, report):
         manifest = self.manifest
-        self.book.metadata.update(status=report["status"], reason=report["reason"])
-        references = "[Run configuration](workflow.json) · [Design](design.json)"
-        status = f"**Run status: {report['status']}**"
+        metadata = self.book.metadata
+        metadata.update(status=report["status"], reason=report["reason"], reference_ids=report["reference_ids"])
         for field, review_status in (
             ("accepted_proposal", "accepted"), ("unreviewed_proposal", "unreviewed"),
             ("pending_proposal", "pending"), ("returned_proposal", "returned for analysis"),
         ):
             if proposal := report.get(field):
-                status += f" · Scientific review: {review_status}"
+                metadata["scientific_review"] = review_status
                 pid = report["proposal_id"] or (report.get("last_review") or {}).get("proposal_id")
                 self.record_proposal(pid, proposal, review_status, report["status"], verified=report["evidence"])
                 break
-        if report["status"] in {"FAILED", "HUMAN_REQUIRED", "BUDGET_EXHAUSTED"}:
-            status += f"\n\n{report['reason']}"
         if summary := report.get("summary"):
-            self.book.metadata["finalization_status"] = summary["status"]
-            if summary["status"] == "completed":
-                refs = [key for key in summary["evidence"] if key in self.evidence]
-                links = " · ".join(f"[{self.evidence[key]}](#evidence-{key})" for key in refs)
-                self.note(summary["text"] + ("\n\n" + links if links else ""), kind="budget_synthesis",
-                          attribution="model", status=report["status"], review_status="unreviewed",
-                          evidence_ids=refs)
-            else:
-                status += "\n\nBudget synthesis incomplete. Recorded results are retained."
-        replay = ""
+            metadata["finalization_status"] = summary["status"]
         if self.executions:
-            bindings = " Also set `BDA_METADATA` to the recorded metadata CSV." if manifest["format"] == "h5ad" else ""
-            replay = (
-                f"\n\nFor replay, use a fresh `{manifest['kernel']}` session with the recorded R environment "
-                "in a new working directory. Set `BDA_DATASET` to the read-only input and `BDA_DESIGN` to "
-                f"the saved design JSON before starting R.{bindings} Input SHA-256: `{manifest['sha256']}`. "
-                "Run the cells in recorded order. An R error can leave partial state. "
-                "Review the code and save replay results separately."
-            )
-        self.note(f"{status}\n\n{references}{replay}",
-                  kind="run_end", status=report["status"])
+            bindings = dict(BDA_DATASET=manifest["dataset"], BDA_DESIGN="design.json")
+            if manifest["format"] == "h5ad":
+                bindings["BDA_METADATA"] = "metadata.csv"
+            metadata["replay"] = dict(kernel=manifest["kernel"], bindings=bindings,
+                                      dataset_sha256=manifest["sha256"], configuration="workflow.json")
+        self.save()
