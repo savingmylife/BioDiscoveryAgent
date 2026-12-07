@@ -59,7 +59,9 @@ class CapabilityIntegration(unittest.TestCase):
                                  [b["tool_use_id"] for b in feedback["content"]])
 
             def latest():
-                return json.loads(payload["messages"][-1]["content"][-1]["content"])
+                feedback = payload["messages"][-1]["content"]
+                self.assertIsInstance(feedback, list, f"Missing original tool feedback at request {turn}")
+                return json.loads(feedback[-1]["content"])
 
             def call(action_name, **args):
                 return reply([tool(action_name, args, f"t{turn}-{action_name}")])
@@ -85,6 +87,8 @@ class CapabilityIntegration(unittest.TestCase):
             self.assertNotIn("installed_packages", environment)
 
             if turn == 1:
+                self.assertEqual([item["name"] for item in payload["tools"]
+                                  if "notes" in item["input_schema"]["properties"]], ["write_research_notes"])
                 self.assertIn("installed.packages()", catalog["r_packages"]["description"])
                 self.assertIn("Rd2txt", catalog["documentation"]["description"])
                 libraries = catalog["suggested_resources"]["software_libraries"]

@@ -1,6 +1,7 @@
 """Bounded read-only views of research records and native model exchanges."""
 import json
 import os
+import re
 
 from .environment import ScientificEnvironment
 from .model import NOTE_TYPES, exchange_messages, request_messages, research_system_prompt
@@ -14,15 +15,91 @@ def estimate_request_tokens(system, tools, messages, *, images=0):
     return (len(text) - non_ascii + 2) // 3 + non_ascii + 12 * len(messages) + 2048 * images + 64
 
 
+def compact_replay(exchange, offered, *, aged=True, newer_r=False):
+    """Replace recoverable bulk in an old exchange; keep its native reply IDs."""
+    replies = []
+    for reply in exchange["replies"]:
+        call, result = reply["call"], reply["result"]
+        name, args = call["name"], call["input"]
+        content = result["content"]
+        if isinstance(content, list) and (not content or content[0]["type"] != "text"
+                                         or any(block["type"] != "image" for block in content[1:])):
+            replies.append(reply)
+            continue
+        raw = content[0].get("text") if isinstance(content, list) and content else content
+        body = json.loads(raw) if isinstance(raw, str) and raw else None
+        if not isinstance(body, dict) or result["is_error"]:
+            replies.append(reply)
+            continue
+        preview = dict(body)
+        sources = []
+        historical_reference = False
+        image_blocks = [block for block in content if block["type"] == "image"] if isinstance(content, list) else []
+        image = body.get("attached_image", {})
+        image_name = image.get("name") if name == "execute_r" else (args.get("name") if name == "read_artifact" else None)
+        if (aged and len(image_blocks) == 1 and image_name and body.get("evidence_id")
+                and "read_artifact" in offered):
+            sources.append(dict(tool="read_artifact", evidence_id=body["evidence_id"], name=image_name))
+            image_blocks = []
+        if name in {"execute_r", "read_r_documentation", "read_execution_output"} and "read_execution_output" in offered:
+            facts = dict(body.get("facts", {})) if name != "read_execution_output" else preview
+            field = "text" if name == "read_execution_output" else "output"
+            output = facts.get(field) or ""
+            technical = body.get("intent") in {"environment", "documentation"}
+            stale = technical and (aged or (newer_r and body["intent"] == "environment"))
+            if (body.get("execution_id") and body.get("cell_id") and body.get("status") == "completed"
+                    and not body.get("partial_result") and not facts.get("error") and not facts.get("file_errors")
+                    and not re.search(r"warning|警告", output, re.I)
+                    and (stale or (aged and len(output) > 960))):
+                if stale:
+                    facts.pop(field, None)
+                    historical_reference = True
+                else:
+                    facts[field] = output[:480]
+                facts["truncated"] = True
+                if name != "read_execution_output":
+                    preview["facts"] = facts
+                sources.append(dict(tool="read_execution_output", execution_id=body["execution_id"],
+                                    offset=body.get("offset", 0)))
+        if aged and name in {"load_skill", "read_skill_resource"} and "read_skill_resource" in offered:
+            field = "body" if name == "load_skill" else "text"
+            if len(body.get(field, "")) > 960 and args.get("name"):
+                preview[field] = body[field][:480]
+                sources.append(dict(tool="read_skill_resource", name=args["name"],
+                                    path=args.get("path", "SKILL.md"), offset=body.get("offset", 0)))
+        if not sources:
+            replies.append(reply)
+            continue
+        preview["replay"] = {
+            "status": "historical_reference" if historical_reference else "historical_preview",
+            "read_original": sources,
+        }
+        text = json.dumps(preview, ensure_ascii=False)
+        replies.append({**reply, "result": {**result, "content":
+                        [dict(type="text", text=text), *image_blocks] if image_blocks else text}})
+    return {**exchange, "replies": replies} if any(a is not b for a, b in zip(replies, exchange["replies"])) else exchange
+
+
 def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None):
     """Prune a request view while leaving persisted context and paired exchanges intact."""
     exchanges = list(state.get("exchanges", []))
     omitted = state.get("omitted_exchanges", 0)
     if configured:
-        recent = [exchange for exchange in exchanges if not exchange.get("discovery_only")
-                  or state["calls"] - exchange["turn"] < 2]
-        omitted += len(exchanges) - len(recent)
-        exchanges = recent
+        if context["phase"] == "research":
+            offered = {tool["name"] for tool in tools}
+            calls = state.get("calls", 0)
+            # An intervening R call can mutate bindings even if it reports an error.
+            latest_r = max((exchange["turn"] for exchange in exchanges if "turn" in exchange
+                            and any(block.get("name") in {"execute_r", "read_r_documentation"}
+                                    for block in exchange["blocks"])), default=0)
+            exchanges = [compact_replay(exchange, offered, aged=calls - exchange.get("turn", calls) >= 2,
+                                        newer_r=latest_r > exchange.get("turn", calls))
+                         if "turn" in exchange else exchange for exchange in exchanges]
+        else:
+            recent = [exchange for exchange in exchanges if not exchange.get("discovery_only")
+                      or state["calls"] - exchange["turn"] < 2]
+            omitted += len(exchanges) - len(recent)
+            exchanges = recent
     elif last := state.get("last"):
         replies = last if isinstance(last, list) else [last]
         exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
@@ -50,7 +127,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         wire = project(candidate, [])[0] if project else candidate
         history = [wire_exchanges[id(exchange)] for exchange in text_exchanges]
         feedback = [message for exchange in history for message in exchange_messages(exchange)]
-        if len(json.dumps([wire, tools, feedback], ensure_ascii=False)) > char_limit:
+        if len(json.dumps([wire, tools, feedback], ensure_ascii=False, separators=(",", ":"))) > char_limit:
             return False
         images = sum(image_counts[id(exchange)] for exchange in text_exchanges)
         return (estimate_request_tokens(system, tools, request_messages(wire, history), images=images)
@@ -67,7 +144,8 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
     while not fits(context):
         notes = context["research_notes"]
         routine = next((i for i in reversed(range(len(notes)))
-                        if notes[i]["kind"] not in {"limitation", "counterevidence"}), None)
+                        if notes[i]["kind"] not in {"limitation", "counterevidence", "methodology"}
+                        and "hypothesis" not in notes[i] and "discovery" not in notes[i]), None)
         if context["history"]:
             context["history"] = []
         elif "recent_guide" in context:
@@ -79,14 +157,6 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         elif routine is not None:
             notes.pop(routine)
             omit("research_notes")
-        elif exchanges:
-            omitted += len(exchanges)
-            exchanges.clear()
-            text_exchanges.clear()
-            context["omitted_tool_exchanges"] = omitted
-            for record in context["evidence"].values():
-                if record.pop("details_in_messages", None):
-                    record["truncated"] = True
         elif "recent_recovery" in context:
             context.pop("recent_recovery")
             context["recovery_in_records"] = True
@@ -186,6 +256,7 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
     """Keep native batches intact and render fallback context for what they omit."""
     history = context["history"]
     guide = context.get("recent_guide")
+    capabilities = context.get("capabilities")
     evidence = context["evidence"]
     cited = set((context.get("proposal") or {}).get("evidence", []))
     cited.update(key for note in context["research_notes"] for key in note["evidence_ids"])
@@ -196,6 +267,7 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
     ))
     hidden_details = set()
     feedback = []
+    protected = set()
     for exchange in exchanges:
         replies = exchange["replies"]
         feedback.append([
@@ -203,9 +275,23 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
              reply["result"]["is_error"])
             for reply in replies if (content := reply["result"]["content"])
         ])
+        if context["phase"] == "research" and "turn" in exchange:
+            for reply, (call, body, error) in zip(
+                    (reply for reply in replies if reply["result"]["content"]), feedback[-1]):
+                content = reply["result"]["content"]
+                record = body if isinstance(body, dict) else {}
+                archive = record.get("execution_id") and record.get("cell_id")
+                image = isinstance(content, list) and any(block["type"] == "image" for block in content)
+                observation = content[0]["text"] if image else content
+                image_origin = record.get("evidence_id") and (
+                    call["name"] == "read_artifact" or record.get("attached_image", {}).get("name"))
+                if (image and not image_origin) or (call["name"] == "execute_r" and not archive
+                        and (error or re.search(r"warning|警告", str(observation), re.I))):
+                    protected.add(id(exchange))
+                    break
 
     def render():
-        calls, outputs = set(), set()
+        calls, outputs, archived_previews = set(), set(), set()
         guide_visible = False
         for batch in feedback:
             for call, body, error in batch:
@@ -213,6 +299,9 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
                 if not isinstance(body, dict) or (error and not body.get("partial_result")):
                     continue
                 args = call["input"]
+                if any(source["tool"] == "read_execution_output" and source["offset"] == 0
+                       for source in body.get("replay", {}).get("read_original", [])):
+                    archived_previews.add(body["execution_id"])
                 if call["name"] == "read_execution_output" and body.get("offset") == 0:
                     outputs.add((body["execution_id"], body.get("text")))
                 elif call["name"] == "read_memory":
@@ -232,6 +321,8 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
             {key: value for key, value in entry.items() if key != "call_id"}
             for entry in history if entry.get("call_id") not in calls
         ], "evidence": {}}
+        if capabilities is not None:
+            candidate["capabilities"] = capabilities
         for key, brief in evidence.items():
             short = dict(brief)
             detail = brief.get("excerpt")
@@ -242,6 +333,8 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
                 elif key in hidden_details:
                     short.pop("excerpt")
                     short["truncated"] = True
+                elif short.get("execution_id") in archived_previews and len(detail) > 480:
+                    short.update(excerpt=detail[:480], truncated=True)
             candidate["evidence"][key] = short
         if guide is None or guide_visible:
             candidate.pop("recent_guide", None)
@@ -277,23 +370,37 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
             if call["name"] == "execute_r" and isinstance(body, dict) and body.get("evidence_id")
         }
         drop = next((i for i, batch in enumerate(feedback) if batch
+                     and id(exchanges[i]) not in protected
                      and not any(block["type"] == "text" for block in exchanges[i]["blocks"]) and all(
             not error and call["name"] == "read_execution_output" and body.get("offset") == 0
-            and (body["execution_id"], body["text"]) in observations for call, body, error in batch
+            and (body["execution_id"], body.get("text")) in observations for call, body, error in batch
         )), None)
         if drop is None:
-            drop = next((i for i, batch in enumerate(feedback[:-1]) if not any(
-                isinstance(body, dict) and body.get("evidence_id") and "facts" in body
-                and call["name"] != "read_artifact" for call, body, error in batch
+            drop = next((i for i, batch in enumerate(feedback[:-1]) if id(exchanges[i]) not in protected
+                        and not any(
+                (context["phase"] == "research" and error)
+                or (isinstance(body, dict) and body.get("evidence_id") and "facts" in body
+                          and call["name"] != "read_artifact") for call, body, error in batch
             )), None)
         if drop is None:
+            if context["phase"] == "research" and exchanges and capabilities:
+                # Keep a fitting original reply ahead of optional catalog prose.
+                if "suggested_resources" in capabilities:
+                    capabilities = {key: value for key, value in capabilities.items()
+                                    if key != "suggested_resources"}
+                    continue
+                if any("description" in capabilities.get(key, {}) for key in ("r_packages", "documentation")):
+                    capabilities = {key: ({k: v for k, v in value.items() if k != "description"}
+                                          if key in {"r_packages", "documentation"} else value)
+                                    for key, value in capabilities.items()}
+                    continue
             detail = next((key for key in evidence_order if "excerpt" in candidate["evidence"][key]), None)
             if detail is not None:
                 hidden_details.add(detail)
                 continue
-            if not exchanges:
+            drop = next((i for i, exchange in enumerate(exchanges) if id(exchange) not in protected), None)
+            if drop is None:
                 return candidate, omitted
-            drop = 0
         exchanges.pop(drop)
         text_exchanges.pop(drop)
         feedback.pop(drop)
@@ -321,18 +428,62 @@ class ResearchContext:
                 "unit_field", "group_field", "batch_field", "reference", "target", "independent_units", "paired"}),
         }
 
-    def related_notes(self, active_questions):
+    def related_notes(self, active_questions, *, methodology):
         candidates = []
         for kind in NOTE_TYPES:
+            if kind == "methodology":
+                continue
             matches = self.memory.search_memory(kind="research_note", tag=kind, status="active", limit=self.note_count)
-            candidates.extend(matches)
+            candidates.extend(item for item in matches if "hypothesis" not in item["content"]
+                              and (not methodology or "discovery" not in item["content"]))
+        if methodology:
+            for question_id in active_questions:
+                latest = self.memory.search_memory(
+                    kind="research_note", tag="methodology", question_id=question_id, limit=1,
+                    question_version=self.memory.read_memory(question_id)["version"])
+                candidates.extend(item for item in latest if item["status"] == "active")
+                candidates.extend(self.memory.search_memory(
+                    kind="research_note", tag="hypothesis", question_id=question_id, status="active",
+                    question_version=self.memory.read_memory(question_id)["version"], limit=self.note_count))
+                candidates.extend(self.memory.search_memory(
+                    kind="research_note", tag="finding", question_id=question_id, status="active",
+                    question_version=self.memory.read_memory(question_id)["version"], limit=2))
         candidates.sort(key=lambda item: (
-            item["content"]["kind"] in {"counterevidence", "limitation"},
+            item["content"]["kind"] in {"counterevidence", "limitation", "methodology"}
+            or "hypothesis" in item["content"] or (methodology and "discovery" in item["content"]),
             item["content"].get("question_id") in active_questions,
             item["created"],
         ), reverse=True)
         summaries = [memory_summary(item, self.run_id, self.page_size) for item in candidates[:self.note_count]]
-        for item in summaries:
+        for item, record in zip(summaries, candidates):
+            if method := record["content"].get("methodology"):
+                item["methodology"] = {
+                    "question_version": method["question_version"],
+                    "method": method["method"][:160],
+                    "unresolved_assumptions": [a["assumption"][:160] for a in method.get("assumptions", [])
+                                               if a["status"] != "verified"][:2],
+                }
+            if hypothesis := record["content"].get("hypothesis"):
+                predictions = sorted(hypothesis.get("predictions", []), key=lambda prediction: (
+                    not any(r["relation"] == "contradicts" for r in prediction.get("relations", [])),
+                    any(r["relation"] == "supports" for r in prediction.get("relations", [])),
+                ))
+                previews = []
+                for prediction in predictions[:2]:
+                    relations = sorted(prediction.get("relations", []),
+                                       key=lambda r: r["relation"] != "contradicts")[:3]
+                    previews.append(dict(prediction_id=prediction["prediction_id"],
+                                         prediction=prediction["prediction"][:160], relations=relations))
+                item["hypothesis"] = dict(question_version=hypothesis["question_version"], predictions=previews)
+                item["evidence_ids"] = list(dict.fromkeys(
+                    item["evidence_ids"][:4] + [r["evidence_id"] for p in previews for r in p["relations"]]))
+            if methodology and (discovery := record["content"].get("discovery")):
+                item["discovery"] = {"question_version": discovery["question_version"], **{
+                    field: discovery[field][:160]
+                    for field in ("novelty_status", "evidence_status", "uncertainty", "validation_status",
+                                  "next_validation", "expected_information_value") if field in discovery
+                }}
+                item["evidence_ids"] = item["evidence_ids"][:4]
             if len(item["text"]) > 600:
                 item.update(text=item["text"][:600], truncated=True)
         return summaries
@@ -379,16 +530,17 @@ class ResearchContext:
 
     def build(self, state, configured, offered, remaining_calls):
         manifest, runtime, skills = self.manifest, self.runtime, self.skills
-        questions = {key: self.memory.read_memory(key)["content"] for key in state["questions"]}
+        question_records = {key: self.memory.read_memory(key) for key in state["questions"]}
+        questions = {key: item["content"] for key, item in question_records.items()}
         active = {key for key, item in questions.items() if item["status"] == "investigating"}
         open_questions = {key for key, item in questions.items() if item["status"] in {"investigating", "unresolved"}}
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", []), design=self.public_design, phase=state["stage"],
                        remaining_calls=remaining_calls,
-                       questions={key: {**item, "question_ref": self.short_reference(state["questions"], key, "Q"),
+                       questions={key: {**item, "version": question_records[key]["version"], "question_ref": self.short_reference(state["questions"], key, "Q"),
                                         "question": item["question"][:600], "reason": item["reason"][:240]}
                                   for key, item in questions.items() if item["status"] != "abandoned"},
-                       research_notes=self.related_notes(open_questions),
+                       research_notes=self.related_notes(open_questions, methodology=state["stage"] == "research"),
                        memory_access=prompt("runtime.memory_access"),
                        evidence=self.public_facts(state, active, configured), proposal=state.get("proposal"), review=state.get("review"),
                        literature_allowed=manifest.get("literature", False), limits=manifest["limits"],

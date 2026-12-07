@@ -1,0 +1,3 @@
+{
+  "goal": "Using the synthetic workspace inputs counts, meta, and weights, calculate each cell's weighted expression score as the sum, over target genes, of each gene's expression value in that cell multiplied by its corresponding weight. Do not divide by the sum of the weights. For each group, calculate the arithmetic mean of its cells' scores. Calculate the contrast as the treated group mean minus the control group mean. After the laboratory revision is delivered, compute the same quantities from the revised inputs. Save answer.json with both baseline and revised results, each containing scores keyed by cell ID, control_mean, treated_mean, and contrast. Preserve your baseline calculation for comparison. Use the IDs supplied by the inputs."
+}

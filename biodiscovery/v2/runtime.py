@@ -292,6 +292,8 @@ class RRuntime:
                      '                      description=substr(p[, "Title"], 1L, 180L))\n'
                      '  suppressWarnings(jsonlite::write_json(index, ".bda-r-library-index"))\n'
                      '}), error=function(e) NULL))')
+            setup += "\n" + Path(__file__).with_name("object_inspection.R").read_text(encoding="utf-8")
+            setup += "\n" + Path(__file__).with_name("pseudobulk.R").read_text(encoding="utf-8")
         loader, _ = self._cell(setup, "Load the study inputs", origin="initialization")
         if self.exchange is not None:
             index = self.exchange / ".bda-r-library-index"
@@ -358,6 +360,11 @@ class RRuntime:
         worker.start()
         self.stack.callback(worker.join, 2)
         self.stack.callback(done.set)
+
+    def read_documentation(self, package, topic, *, execution_id):
+        source = Path(__file__).with_name("local_documentation.R").read_text(encoding="utf-8")
+        code = f"local({{\npkg <- {json.dumps(package)}\ntopic <- {json.dumps(topic)}\n{source}\n}})"
+        return self.execute(code, f"Read local R help for {package}::{topic}", [], execution_id=execution_id)
 
     def execute(self, code, purpose, files, *, execution_id=None, question_id=None):
         if self.mode == "trusted":

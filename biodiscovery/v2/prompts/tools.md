@@ -107,3 +107,46 @@ Summarize observed cell and experimental unit counts, replication and batch over
 
 Describe the difference in mean captured cell counts per observed unit in two groups. Report
 replication and batch limitations separately; the difference is descriptive.
+
+## read_r_documentation
+
+Read installed R help for an explicit package and topic. Use when the installed
+signature, arguments, object classes, statistical semantics or return value are
+unclear. See the local help preview, including the installed version and lookup
+status. Continue with read_execution_output and the returned offset. The help
+may include Usage, Arguments, Value, Details and Examples when supplied by the
+package. Examples are displayed as text. Find prior queries with read_memory
+using kind=documentation.
+
+## methodology_notes
+
+Use kind=methodology for an optional method rationale linked to question_id and
+its current question_version. Record the estimand, experimental unit, method,
+rationale, and any assumptions or alternatives. Use observation_ids for
+environment executions, evidence_ids for computational evidence and
+documentation_ids for documentation executions. An assumption marked verified or contradicted requires its own
+observation or computational support. Read the full note by record ID.
+
+## methodology_skill_sources
+
+Use skill_resources to cite loaded Skill texts.
+
+## hypothesis_notes
+
+A hypothesis note may contain a structured hypothesis with the current
+question_version, observation_ids, and predictions. Keep each prediction_id
+stable within the note across revisions. Assign each prediction's evidence
+relations explicitly as supports, contradicts, or inconclusive. A revision
+replaces the structured content; include only judgments you intend to reaffirm.
+Competing hypotheses can be separate notes for the same question version.
+
+## discovery_notes
+
+A finding note may include an optional discovery record for the current
+question_version. Cite key data results in evidence_ids and related notes in
+hypothesis_ids. Use literature_ids for retrieved bibliographic evidence behind
+a possible increment. A search that returned no results cannot establish
+novelty. Record novelty as unknown when the comparison remains unresolved.
+Evidence may be insufficient, and validation may be unavailable in the current
+data. Record the most consequential uncertainty and what a proposed validation
+could change. Read the full note by record ID.

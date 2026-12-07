@@ -110,7 +110,16 @@ class CliIntegration(unittest.TestCase):
             skill_tools = {"load_skill", "read_skill_resource"}
             for context, tools, _ in disabled.turns:
                 baseline = enabled.turns[-1 if context["phase"] == "critic" else 0][1]
-                self.assertEqual(tools, [tool for tool in baseline if tool["name"] not in skill_tools])
+                expected = json.loads(json.dumps([tool for tool in baseline if tool["name"] not in skill_tools]))
+                write_notes, = [tool for tool in expected if tool["name"] == "write_research_notes"]
+                notes = write_notes["input_schema"]["properties"]["notes"]
+                method = notes["items"]["properties"]["methodology"]["properties"]
+                self.assertIn("skill_resources", method)
+                del method["skill_resources"]
+                self.assertTrue(notes["description"].endswith(" " + prompt("tools.methodology_skill_sources")))
+                notes["description"] = notes["description"].removesuffix(" " + prompt("tools.methodology_skill_sources"))
+                self.assertEqual(tools, expected)
+                self.assertNotIn("skill", json.dumps(tools).lower())
                 self.assertFalse({"skill_index", "guides", "recent_guide"} & context.keys())
                 self.assertNotIn("skill_resources", context["r_session"])
                 self.assertNotIn("skills", context["capabilities"])

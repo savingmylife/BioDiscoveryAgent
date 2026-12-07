@@ -50,7 +50,7 @@ class Memory:
         return self.read_memory(key)
 
     def search_memory(self, query="", kind=None, limit=20, *, key=None, version=None,
-                      question_id=None, tag=None, status=None, offset=0, research_only=False):
+                      question_id=None, tag=None, status=None, offset=0, research_only=False, question_version=None):
         """Latest records by default. An ID selects its revision history."""
         if not 1 <= limit <= 100 or offset < 0 or (version is not None and key is None):
             raise ValueError("Invalid memory page or version")
@@ -64,10 +64,14 @@ class Memory:
             AND (:tag IS NULL OR :tag IN (SELECT value FROM json_each(body, '$.tags')))
             AND (:question IS NULL OR (kind='hypothesis' AND id=:question)
                  OR :question IN (SELECT value FROM json_each(body, '$.refs')))
+            AND (:question_version IS NULL OR coalesce(json_extract(body, '$.content.methodology.question_version'),
+                 json_extract(body, '$.content.hypothesis.question_version'),
+                 json_extract(body, '$.content.discovery.question_version'))=:question_version)
             AND instr(lower(id || body || coalesce(reason, '')),lower(:query))>0
             ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
             dict(key=key, version=version, kind=kind, status=status, tag=tag, question=question_id,
-                 query=query, limit=limit, offset=offset, research_only=research_only))
+                 query=query, limit=limit, offset=offset, research_only=research_only,
+                 question_version=question_version))
         return [self.read_memory(row["id"], row["version"]) for row in rows]
 
     def identical_active_note(self, content):

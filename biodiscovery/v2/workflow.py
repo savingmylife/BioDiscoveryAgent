@@ -12,7 +12,7 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
 from .model import (
-    ABANDON, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
+    ABANDON, DOCUMENTATION, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, REVIEW, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
@@ -103,13 +103,20 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     research_budget = total_budget - reserved
     history_size = settings["history_items"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
-                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, ABANDON]),
+                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION, ABANDON]),
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE] if manifest.get("literature") else []),
                       FINISH, WRITE_MARKDOWN, REVIEW])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     for schema in schemas.values():
         schema["properties"]["independent"] = dict(
             type="boolean", description=prompt("tools.independent"))
+        if notes := schema["properties"].get("notes"):
+            method_fields = notes["items"]["properties"]["methodology"]["properties"]
+            if skills is None:
+                method_fields.pop("skill_resources", None)
+    if skills is not None:
+        schemas["write_research_notes"]["properties"]["notes"]["description"] += (
+            " " + prompt("tools.methodology_skill_sources"))
     schemas["read_artifact"]["properties"]["limit"]["maximum"] = settings["page_rows"]
     schemas["read_memory"]["properties"]["limit"]["maximum"] = settings["memory_page_records"]
     page_size = settings["output_chars"]
@@ -117,6 +124,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     image_bytes = runtime.limits.image_mb << 20
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
+    # Advertise notes once; the validator still accepts notes on their original tools.
+    tools = [
+        {**tool, "input_schema": {**tool["input_schema"], "properties": {
+            key: value for key, value in tool["input_schema"]["properties"].items() if key != "notes"}}}
+        if tool["name"] != "write_research_notes" and "notes" in tool["input_schema"]["properties"]
+        else tool
+        for tool in tools
+    ]
     run_id = manifest["run_id"]
     native_refs = manifest.get("workflow") in {"biodiscovery-v2.2", "biodiscovery-v2.3"}
     references = {prefix: [] for prefix in ("X", "N", "P", "V")}
@@ -263,6 +278,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         if context is None:
             return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
                         reason="Required model context exceeds configured input budget")
+        originals = {id(exchange["blocks"]): exchange for exchange in state.get("exchanges", [])}
+        retained_exchanges = [originals.get(id(exchange["blocks"]), exchange) for exchange in exchanges]
         last = state.get("last")
         attempt = state["calls"] + 1
 
@@ -313,7 +330,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if public_text and configured:
                     incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
                                                incomplete=True)
-                    update.update(exchanges=[*exchanges, incomplete_exchange], omitted_exchanges=omitted)
+                    update.update(exchanges=[*retained_exchanges, incomplete_exchange], omitted_exchanges=omitted)
             error_type = type(error).__name__
             if not retryable_request(error):
                 return dict(update, status="FAILED", reason=f"Model request failed ({error_type})",
@@ -334,7 +351,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                       response_blocks=response.blocks, stop_reason=response.stop_reason, response_ready=True,
                       request_retries=0, request_feedback="", retry_output_tokens=0)
         if configured:
-            update.update(exchanges=exchanges, omitted_exchanges=omitted)
+            update.update(exchanges=retained_exchanges, omitted_exchanges=omitted)
         return update
 
     def log_reply(call, result, is_error, png=None):
@@ -346,6 +363,34 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                             is_error=is_error, content=content))
         append_trace(root / "tool_calls.jsonl", reply)
         return reply
+
+    def methodology_sources(state, reference_state, body):
+        refs = []
+        for field, intent in (("observation_ids", "environment"), ("documentation_ids", "documentation")):
+            if field not in body:
+                continue
+            ids = [resolve_reference(reference_state, value, "X") for value in body[field]]
+            if len(ids) != len(set(ids)):
+                raise ValueError("Duplicate methodological execution references")
+            for key in ids:
+                row = memory.read_memory(key)
+                rec = row["content"]
+                if (row["kind"] != "analysis" or row["status"] != "completed" or intent not in row["tags"]
+                        or not rec.get("facts", {}).get("output", "").strip()):
+                    raise ValueError(f"Expected a completed {intent} execution with recorded output")
+                source = root / rec["transcript"]
+                if not source.is_file() or digest(source) != rec["transcript_sha256"]:
+                    raise ValueError("Methodological source transcript failed integrity validation")
+            body[field] = ids
+            refs.extend(ids)
+        if "evidence_ids" in body:
+            ids = resolve_arguments(reference_state, {"evidence_ids": body["evidence_ids"]})["evidence_ids"]
+            for key in ids:
+                if not verify_reference(state, key).get("execution_id"):
+                    raise ValueError("Methodology evidence_ids must cite computational evidence")
+            body["evidence_ids"] = ids
+            refs.extend(ids)
+        return refs
 
     def prepare_notes(state, notes, reference_state):
         revisions = set()
@@ -373,7 +418,93 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             body = dict(kind=note["kind"], text=note["text"], question_id=question_id,
                         evidence_ids=evidence_ids, support="cited_evidence" if evidence_ids else "uncited")
             refs = ([question_id] if question_id else []) + evidence_ids
-            prepared.append((key, body, refs, status, reason))
+            method = note.get("methodology")
+            if (note["kind"] == "methodology") != (method is not None):
+                raise ValueError("Use methodology with kind=methodology")
+            if method is not None:
+                if question_id is None or method["question_version"] != memory.read_memory(question_id)["version"]:
+                    raise ValueError("Methodology requires the current question ID and its exact version")
+                if key and old["content"].get("question_id") != question_id:
+                    raise ValueError("A methodology revision must retain its original question")
+                refs.extend(methodology_sources(state, reference_state, method))
+                for assumption in method.get("assumptions", []):
+                    support = methodology_sources(state, reference_state, assumption)
+                    if assumption["status"] in {"verified", "contradicted"} and not support:
+                        raise ValueError("A checked assumption requires observation_ids or computational evidence_ids")
+                    refs.extend(support)
+                for item in method.get("skill_resources", []):
+                    if skills is None or item["name"] not in reference_state["loaded"]:
+                        raise ValueError("Load the cited skill before recording a methodological source")
+                    try:
+                        page = skills.resource(item["name"], item["path"], limit=skill_size)
+                    except OSError as exc:
+                        raise ValueError("Skill source unavailable") from exc
+                    item["preview_sha256"] = sha256(page["text"].encode()).hexdigest()
+                    item["preview_chars"] = len(page["text"])
+                body["methodology"] = method
+            hypothesis = note.get("hypothesis")
+            if hypothesis is not None:
+                if note["kind"] != "hypothesis" or question_id is None:
+                    raise ValueError("Structured hypothesis requires kind=hypothesis and a question ID")
+                if hypothesis["question_version"] != memory.read_memory(question_id)["version"]:
+                    raise ValueError("Hypothesis requires the current question version")
+                if key and old["content"].get("question_id") not in {None, question_id}:
+                    raise ValueError("A hypothesis revision must retain its original question")
+                refs.extend(methodology_sources(state, reference_state, hypothesis))
+                prediction_ids = set()
+                for prediction in hypothesis.get("predictions", []):
+                    pid = prediction["prediction_id"]
+                    if pid in prediction_ids or not prediction["prediction"].strip():
+                        raise ValueError("Provide distinct prediction IDs and nonblank predictions")
+                    prediction_ids.add(pid)
+                    cited = set()
+                    for relation in prediction.get("relations", []):
+                        eid = resolve_reference(reference_state, relation["evidence_id"], "E")
+                        if eid in cited:
+                            raise ValueError("Use one relation per evidence ID within each prediction")
+                        verify_reference(state, eid)
+                        relation["evidence_id"] = eid
+                        cited.add(eid)
+                        refs.append(eid)
+                body["hypothesis"] = hypothesis
+            elif key and "hypothesis" in old["content"]:
+                raise ValueError("Provide the complete structured hypothesis on revision")
+            discovery = note.get("discovery")
+            if discovery is not None:
+                if (note["kind"] != "finding" or question_id is None
+                        or discovery["question_version"] != memory.read_memory(question_id)["version"]):
+                    raise ValueError("Discovery requires kind=finding and the current question version")
+                if key and old["content"].get("question_id") not in {None, question_id}:
+                    raise ValueError("A discovery revision must retain its original question")
+                literature = resolve_arguments(reference_state, {
+                    "evidence_ids": discovery.get("literature_ids", [])
+                })["evidence_ids"]
+                for eid in literature:
+                    source = verify_reference(state, eid)
+                    if source.get("operation") != "search_literature" or not source.get("facts", {}).get("records"):
+                        raise ValueError("literature_ids must cite retrieved bibliographic records")
+                if discovery.get("novelty_status") == "possible_increment" or "possible_increment" in discovery:
+                    if (discovery.get("novelty_status") != "possible_increment" or not literature
+                            or not discovery.get("possible_increment", "").strip()):
+                        raise ValueError("A possible increment requires a comparison and retrieved literature")
+                hypotheses = [resolve_reference(reference_state, value, "N")
+                              for value in discovery.get("hypothesis_ids", [])]
+                if len(set(hypotheses)) != len(hypotheses):
+                    raise ValueError("Duplicate discovery hypothesis references")
+                versions = {}
+                for nid in hypotheses:
+                    row = memory.read_memory(nid)
+                    content = row["content"]
+                    hypothesis_version = content.get("hypothesis", {}).get("question_version")
+                    if (row["kind"] != "research_note" or row["status"] != "active"
+                            or content.get("kind") != "hypothesis" or content.get("question_id") != question_id
+                            or hypothesis_version not in {None, discovery["question_version"]}):
+                        raise ValueError("Cite an active hypothesis for this question and version")
+                    versions[nid] = row["version"]
+                discovery.update(literature_ids=literature, hypothesis_ids=hypotheses, hypothesis_versions=versions)
+                body["discovery"] = discovery
+                refs.extend([*literature, *hypotheses])
+            prepared.append((key, body, list(dict.fromkeys(refs)), status, reason))
         return prepared
 
     def save_notes(notes):
@@ -383,7 +514,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 record = memory.update_memory(key, dict(content=body, refs=refs, status=status), reason)
                 version = record["version"]
             else:
-                if existing := memory.identical_active_note(body):
+                if body["kind"] != "methodology" and (existing := memory.identical_active_note(body)):
                     saved.append(dict(record_id=existing["id"], version=existing["version"], reused=True))
                     continue
                 key = memory.save_memory("research_note", body, refs, [body["kind"]])
@@ -431,6 +562,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     item["claims"].append(claim)
                 if requested := record["content"].get("requested_decision"):
                     item["requested_decision"] = requested
+            if key is not None and detailed:
+                for field in ("methodology", "hypothesis", "discovery"):
+                    if field in record["content"]:
+                        item[field] = record["content"][field]
             if not detailed:
                 for field in ("revision_reason", "reason", "rationale", "interpretation", "limitations", "error", "excerpt"):
                     item.pop(field, None)
@@ -561,6 +696,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                               next_offset=offset + limit if len(chunk) > limit else None)
                 if rec.get("request", {}).get("intent") in DISCOVERY_INTENTS:
                     result["intent"] = rec["request"]["intent"]
+                    result["observation_scope"] = "at_execution"
                 if rec.get("partial_result"):
                     result.update(partial_result=True, evidence_id=rec["evidence_id"])
             elif name == "read_artifact":
@@ -618,7 +754,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 else:
                     result["retrieval"] = location
                 update["literature_seen"] = seen
-            elif name in runtime.operations or name == "execute_r":
+            elif name in runtime.operations or name in {"execute_r", "read_r_documentation"}:
+                documentation = name == "read_r_documentation"
+                if documentation:
+                    args["intent"] = "documentation"
+                    args["purpose"] = f"Read local R help for {args['package']}::{args['topic']}"
                 discovery = args.get("intent") in DISCOVERY_INTENTS
                 key = args.get("question_id")
                 if key and key not in state["questions"]:
@@ -645,6 +785,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if name == "execute_r":
                         record = runtime.execute(args["code"], args["purpose"], args.get("files", []),
                                                  execution_id=op, question_id=key)
+                    elif documentation:
+                        record = runtime.read_documentation(args["package"], args["topic"], execution_id=op)
                     else:
                         record = runtime.observe(name, args["purpose"], execution_id=op, question_id=key)
                 except ApprovalRequired as exc:
@@ -664,7 +806,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     return dict(status="HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED", reason=reason,
                                 stop_phase="r_execution", error_type=type(error).__name__,
                                 last=log_reply(call, dict(execution_id=op, reason=reason), True))
-                if name == "execute_r" and record["status"] == "output_restricted":
+                if record["status"] == "output_restricted":
                     memory.update_memory(op, dict(status="output_restricted", content=dict(request=args, **record)),
                                          "R output exceeded the capture budget")
                     result = dict(status="output_restricted", execution_id=op,
@@ -675,7 +817,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     status = record["status"]
                     memory.update_memory(op, dict(status=status, content=dict(request=args, **record)),
                                          "Recorded local capability query")
-                    result = dict(status=status, intent=args["intent"], execution_id=op, facts=record["facts"])
+                    result = dict(status=status, intent=args["intent"], execution_id=op, cell_id=record["cell_id"],
+                                  observation_scope="at_execution", facts=record["facts"])
                     is_error = status == "code_error"
                 elif record["facts"].get("error") is not None and not record.get("partial_result"):
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
@@ -712,11 +855,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     if image:
                         _, png = view_file(root, image, 0, 1, [], image_bytes=image_bytes)
                         result["attached_image"] = {"artifact_id": image["artifact_id"], "name": image["name"]}
-                if name == "execute_r" and record["status"] != "output_restricted":
+                if name in {"execute_r", "read_r_documentation"} and record["status"] != "output_restricted":
                     facts = result.get("facts", result)
                     output = facts["output"]
-                    truncated = facts["truncated"] or len(output) > page_size
-                    facts.update(output=output[:page_size], truncated=truncated)
+                    limit = min(page_size, 1600) if documentation else page_size
+                    if documentation and output.startswith("BDA_R_DOC ") and "\n" in output:
+                        result["documentation"] = json.loads(output.split("\n", 1)[0][len("BDA_R_DOC "):])
+                    truncated = facts["truncated"] or len(output) > limit
+                    facts.update(output=output[:limit], truncated=truncated)
                     if truncated:
                         result["continuation"] = dict(tool="read_execution_output", execution_id=op,
                                                       offset=len(facts["output"]))
@@ -775,6 +921,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     runtime.notebook.record_proposal(state["proposal_id"], state["proposal"],
                                                      "returned for analysis", "INCOMPLETE")
                 result = update["review"]
+            if (name == "execute_r" and is_error and isinstance(result, dict)
+                    and "read_r_documentation" in offered and re.search(
+                        r"unused argument|could not find function|no applicable method|no slot of name",
+                        str(record["facts"].get("error") or ""), re.I)):
+                result["documentation_hint"] = "If the installed interface is uncertain, query its package and topic with read_r_documentation."
             if notes:
                 saved = save_notes(notes)
                 result = dict(result, research_notes=saved)
@@ -857,7 +1008,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         replies = []
         failed = False
         r_state_uncertain = False
-        requires_stable_r = {"execute_r", "review", "propose_finish", *runtime.operations}
+        requires_stable_r = {"execute_r", "read_r_documentation", "review", "propose_finish", *runtime.operations}
         blocks = state["response_blocks"]
         try:
             for block in blocks:
@@ -897,7 +1048,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             discovery_only = bool(replies)
             for reply in replies:
                 call = reply["call"]
-                if call["name"] == "execute_r" and call["input"].get("intent") in DISCOVERY_INTENTS:
+                if (call["name"] == "read_r_documentation" or
+                        call["name"] == "execute_r" and call["input"].get("intent") in DISCOVERY_INTENTS):
                     continue
                 if call["name"] == "read_memory" and call["input"].get("kind") in DISCOVERY_INTENTS:
                     continue

@@ -41,6 +41,10 @@ EXECUTE["input_schema"]["properties"]["recovery"] = dict(
     type="object", additionalProperties=False, required=["action", "execution_id"],
     properties=dict(action={"enum": ["diagnose", "validate", "resume"]}, execution_id=TEXT),
     description=prompt("tools.recovery"))
+DOCUMENTATION = schema("read_r_documentation", prompt("tools.read_r_documentation"), dict(
+    package={"type": "string", "maxLength": 128, "pattern": r"^[A-Za-z][A-Za-z0-9.]*$"},
+    topic={"type": "string", "maxLength": 160, "pattern": r"^[ -~]+$"},
+))
 ABANDON = schema("abandon_recovery", prompt("tools.abandon_recovery"), dict(execution_id=TEXT, reason=TEXT))
 READ = schema("read_artifact", prompt("tools.read_artifact"),
               dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
@@ -91,7 +95,7 @@ REVIEW = schema("review", prompt("tools.review"), dict(
     )),
 ))
 
-NOTE_TYPES = ("finding", "interpretation", "hypothesis", "counterevidence", "limitation")
+NOTE_TYPES = ("methodology", "finding", "interpretation", "hypothesis", "counterevidence", "limitation")
 MEMORY = schema("read_memory", prompt("tools.read_memory"),
                 dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
                      kind={"enum": ["question", "analysis", "environment", "documentation", "evidence",
@@ -99,12 +103,62 @@ MEMORY = schema("read_memory", prompt("tools.read_memory"),
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
+METHOD_TEXT = {**TEXT, "maxLength": 400}
+METHOD_REFS = {**REFS, "maxItems": 4}
+METHOD_SUPPORT = dict(observation_ids=METHOD_REFS, evidence_ids=METHOD_REFS)
+METHODOLOGY = dict(type="object", additionalProperties=False,
+                   required=["question_version", "estimand", "experimental_unit", "method", "rationale"],
+                   properties=dict(
+                       question_version={"type": "integer", "minimum": 1},
+                       estimand=METHOD_TEXT, experimental_unit=METHOD_TEXT, method=METHOD_TEXT,
+                       rationale=METHOD_TEXT, **METHOD_SUPPORT, documentation_ids=METHOD_REFS,
+                       skill_resources=dict(type="array", maxItems=4, items=dict(
+                           type="object", additionalProperties=False, required=["name", "path"],
+                           properties=dict(name={**TEXT, "maxLength": 64}, path={**TEXT, "maxLength": 256}))),
+                       assumptions=dict(type="array", maxItems=6, items=dict(
+                           type="object", additionalProperties=False, required=["assumption", "status"],
+                           properties=dict(assumption=METHOD_TEXT, **METHOD_SUPPORT,
+                                           status={"enum": ["unresolved", "verified", "contradicted"]}))),
+                       alternatives=dict(type="array", maxItems=4, items=METHOD_TEXT),
+                   ))
+HYPOTHESIS = dict(
+    type="object", additionalProperties=False, required=["question_version"],
+    properties=dict(
+        question_version={"type": "integer", "minimum": 1}, observation_ids=METHOD_REFS,
+        predictions=dict(type="array", maxItems=6, items=dict(
+            type="object", additionalProperties=False, required=["prediction_id", "prediction"],
+            properties=dict(
+                prediction_id={"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
+                prediction=METHOD_TEXT,
+                relations=dict(type="array", maxItems=6, items=dict(
+                    type="object", additionalProperties=False, required=["evidence_id", "relation"],
+                    properties=dict(evidence_id=TEXT, relation={"enum": ["supports", "contradicts", "inconclusive"]}))),
+            ))),
+    ),
+)
+DISCOVERY = dict(
+    type="object", additionalProperties=False, required=["question_version"],
+    properties=dict(
+        question_version={"type": "integer", "minimum": 1},
+        hypothesis_ids=METHOD_REFS,
+        biological_significance=METHOD_TEXT,
+        novelty_status={"enum": ["unknown", "possible_increment"]},
+        possible_increment=METHOD_TEXT,
+        literature_ids=METHOD_REFS,
+        evidence_status={"enum": ["insufficient", "preliminary"]},
+        uncertainty=METHOD_TEXT,
+        validation_status={"enum": ["proposed", "not_verifiable_with_current_data"]},
+        next_validation=METHOD_TEXT,
+        expected_information_value=METHOD_TEXT,
+    ),
+)
 NOTES = dict(type="array", items=dict(
     type="object", additionalProperties=False, required=["kind", "text"],
-    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT,
-                    question_id=TEXT, evidence_ids=REFS, note_id=TEXT,
+    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, question_id=TEXT, evidence_ids=REFS, note_id=TEXT,
+                    methodology=METHODOLOGY, hypothesis=HYPOTHESIS, discovery=DISCOVERY,
                     status={"enum": ["active", "superseded", "abandoned"]}, reason=TEXT)),
-    description=prompt("tools.notes"))
+    description="\n\n".join(prompt(f"tools.{section}") for section in
+                            ("notes", "methodology_notes", "hypothesis_notes", "discovery_notes")))
 WRITE_NOTES = schema(
     "write_research_notes",
     prompt("tools.write_research_notes"),
