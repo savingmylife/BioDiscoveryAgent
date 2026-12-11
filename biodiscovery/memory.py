@@ -5,7 +5,7 @@ from uuid import uuid4
 
 
 class Memory:
-    kinds = {"dataset", "analysis", "evidence", "hypothesis", "literature", "critique", "research_note"}
+    kinds = {"dataset", "analysis", "evidence", "hypothesis", "literature", "research_note"}
 
     def __init__(self, path, dataset_id, run_id):
         self.db = sqlite3.connect(path)

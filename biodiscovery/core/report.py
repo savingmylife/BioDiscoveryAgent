@@ -3,28 +3,16 @@ import json
 
 from .context import estimate_request_tokens
 from .model import request_messages
-from .prompts import phase_prompt
+from .prompts import summary_prompt
 
 def evidence_labels(report):
     return {key: f"E{number:02d}" for number, key in enumerate(report["evidence"], 1)}
 
 
-def displayed_proposal(report):
-    for field, label in (
-        ("accepted_proposal", "Reviewed model interpretation"),
-        ("unreviewed_proposal", "Unreviewed model interpretation"),
-        ("pending_proposal", "Model proposal awaiting approval"),
-        ("returned_proposal", "Model proposal returned for analysis"),
-    ):
-        if proposal := report.get(field):
-            return label, proposal
-    return None, None
-
-
 def synthesis_context(report, manifest, output_tokens):
     """Bound a prose-only request using existing verified records and active notes."""
     settings = manifest["model_limits"]
-    system = phase_prompt("summary")
+    system = summary_prompt()
     labels = evidence_labels(report)
     context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
                    status=report["status"], questions=[], notes=[], evidence=[],
@@ -46,13 +34,6 @@ def synthesis_context(report, manifest, output_tokens):
     for key in dict.fromkeys([*report["open_questions"], *questions]):
         item = questions[key]
         add("questions", dict(question=item["question"], status=item["status"]))
-    review_state, proposal = displayed_proposal(report)
-    if proposal:
-        context["proposal"] = dict(review_state=review_state, interpretation=proposal["interpretation"],
-                                   limitations=proposal["limitations"],
-                                   evidence=[labels[key] for key in proposal["evidence"] if key in labels])
-        if not fits():
-            context.pop("proposal")
     for note in sorted(report["research_notes"].values(),
                        key=lambda item: item["kind"] not in {"counterevidence", "limitation"}):
         if note["status"] == "active":

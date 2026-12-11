@@ -74,12 +74,6 @@ class ResearchNotebook:
         self.save()
         return dict(cell_id=cell.id, index=len(self.book.cells) - 1)
 
-    def record_proposal(self, proposal_id, proposal, review_status, status, *, verified=None):
-        refs = [key for key in proposal["evidence"] if verified is None or key in verified]
-        self.book.metadata.setdefault("proposals", {})[proposal_id] = dict(
-            review_status=review_status, status=status, evidence_ids=refs)
-        self.save()
-
     def record_literature(self, evidence_id, artifact):
         self.book.metadata.setdefault("literature_evidence", {})[evidence_id] = artifact
         self.save()
@@ -91,7 +85,7 @@ class ResearchNotebook:
             entry = dict(index=index, cell_id=cell.id, cell_type=cell.cell_type,
                          source=cell.source[source_offset:end], source_truncated=end < len(cell.source))
             for key in ("kind", "origin", "execution_id", "status", "evidence_id", "evidence_ids",
-                        "partial_result", "review_status"):
+                        "partial_result"):
                 if key in meta:
                     entry[key] = meta[key]
             if cell.cell_type == "code":
@@ -138,15 +132,8 @@ class ResearchNotebook:
         manifest = self.manifest
         metadata = self.book.metadata
         metadata.update(status=report["status"], reason=report["reason"], reference_ids=report["reference_ids"])
-        for field, review_status in (
-            ("accepted_proposal", "accepted"), ("unreviewed_proposal", "unreviewed"),
-            ("pending_proposal", "pending"), ("returned_proposal", "returned for analysis"),
-        ):
-            if proposal := report.get(field):
-                metadata["scientific_review"] = review_status
-                pid = report["proposal_id"] or (report.get("last_review") or {}).get("proposal_id")
-                self.record_proposal(pid, proposal, review_status, report["status"], verified=report["evidence"])
-                break
+        if conclusion := report.get("conclusion"):
+            metadata["conclusion"] = conclusion
         if summary := report.get("summary"):
             metadata["finalization_status"] = summary["status"]
         if self.executions:

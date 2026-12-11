@@ -19,14 +19,16 @@ RDS 默认采用 `isolated`。启动时校验 Conda、R 包、用户 scope 和�
 
 普通 R 错误的实际信息和执行状态进入运行记录和模型反馈。模型可在同一 R 会话中继续，错误前的部分赋值可能仍在。查询错误和可恢复输出限制也进入运行记录。超时、内核退出和安全违规停止运行。文献检索需要通过 `--literature` 单独启用。
 
+模型用 `finish` 提交结论、证据、局限和未解决问题。研究请求预算耗尽后，预留请求可根据已保存的科研记录生成阶段性总结。
+
 ## 模型资源配置
 
 | 配置 | 默认值 | 用途 |
 | --- | ---: | --- |
 | `--budget` | 24 | 实际请求数，含失败和重试 |
-| `--finalization-budget` | 1 | 从总预算预留的评审或收敛请求数 |
+| `--finalization-budget` | 1（预算允许时） | 从总预算预留的总结请求数 |
 | `BDA_MODEL_OUTPUT_TOKENS` | 8192 | 研究请求的常规输出预算 |
-| `BDA_MODEL_CRITIC_OUTPUT_TOKENS` / `BDA_MODEL_SUMMARY_OUTPUT_TOKENS` | 同研究额度 | 独立配置评审和总结的常规输出上限 |
+| `BDA_MODEL_SUMMARY_OUTPUT_TOKENS` | 同研究额度 | 预算耗尽后总结的常规输出上限 |
 | `BDA_MODEL_MAX_OUTPUT_TOKENS` | 16384 | 截断重试时的输出预算上限 |
 | `BDA_MODEL_CONTEXT_TOKENS` | 65536 | 模型服务的上下文容量，用于本地保守估算 |
 | `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |

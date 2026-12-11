@@ -61,7 +61,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     notebook = ResearchNotebook(output, kernel)
     notebook.start(manifest)
-    initial = dict(stage="research", calls=0, usage=[], questions=[], evidence=[], loaded={})
+    initial = dict(calls=0, usage=[], questions=[], evidence=[], loaded={})
     state = initial.copy()
     config = dict(configurable={"thread_id": manifest["run_id"]}, recursion_limit=2 * budget + 4)
     runtime = memory = None
@@ -120,16 +120,6 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                 questions[key] = memory.read_memory(key)["content"]
             except (KeyError, ValueError, OSError):
                 state.update(status="FAILED", reason="Research question record could not be read")
-        proposal = state.get("proposal") or None
-        proposal_id = state.get("proposal_id") or None
-        last_review = state.get("review")
-        delivered = proposal and state["status"] == proposal["status"]
-        accepted = (delivered and proposal.get("request_review") and proposal_id and last_review
-                    and last_review["decision"] == "accept" and last_review["proposal_id"] == proposal_id)
-        unreviewed = proposal if delivered and not proposal.get("request_review") else None
-        returned = None
-        if proposal is None and last_review and last_review["decision"] == "reanalyze":
-            returned = memory.read_memory(last_review["proposal_id"])["content"]
         notes = {}
         if memory is not None:
             offset = 0
@@ -140,18 +130,17 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                                       reason=item["reason"])
                 offset += len(page)
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
-                      questions=questions, research_notes=notes, proposal_id=proposal_id,
-                      accepted_proposal=proposal if accepted else None,
-                      pending_proposal=proposal if not accepted and not unreviewed else None,
-                      unreviewed_proposal=unreviewed,
+                      questions=questions, research_notes=notes, conclusion=state.get("conclusion"),
                       open_questions=[key for key, item in questions.items()
                                       if item["status"] in {"investigating", "unresolved"}],
-                      returned_proposal=returned, last_review=last_review, evidence=evidence,
+                      evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error, reference_ids=state.get("reference_ids", {}),
                       **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
-        if state["stage"] == "finalization" and not proposal and report["status"] in {"BUDGET_EXHAUSTED", "PARTIAL"}:
+        if report["conclusion"] and report["conclusion"]["status"] != report["status"]:
+            report["conclusion"] = None
+        if finalization_budget and report["status"] == "BUDGET_EXHAUSTED":
             notebook.book.metadata["phase"] = "finalization"
             notebook.save()
             summary, responses = summarize_study(model, output, report, manifest, usage["calls"])
@@ -222,7 +211,7 @@ def main(argv=None):
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
     p.add_argument("--finalization-budget", type=int,
-                   help="Calls reserved for review or synthesis within --budget (default: 1 if budget permits)")
+                   help="Calls reserved for synthesis within --budget (default: 1 if budget permits)")
     p.add_argument("--summarize-on-budget-exhaustion", action="store_true",
                    help=argparse.SUPPRESS)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),

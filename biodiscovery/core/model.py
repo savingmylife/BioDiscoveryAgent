@@ -8,7 +8,7 @@ from math import isfinite
 from anthropic import APIConnectionError, APIResponseValidationError, Anthropic, DefaultHttpxClient
 from dotenv import load_dotenv
 
-from .prompts import phase_prompt, research_prompt, snapshot_prompt
+from .prompts import research_prompt, snapshot_prompt, summary_prompt
 from ..literature import DATABASE_NAMES
 
 
@@ -123,40 +123,16 @@ READ_NOTEBOOK = schema(
     dict(cell_id=TEXT, offset=PAGE, limit={"type": "integer", "minimum": 1}))
 READ_NOTEBOOK["input_schema"]["required"] = []
 FINISH = schema(
-    "propose_finish",
-    "Finish with an interpretation and limitations, or request optional scientific review. Cite "
-    "existing evidence UUIDs or E references. A completed result requires evidence.",
+    "finish",
+    "End the study with a conclusion, limitations and unresolved questions. Cite existing evidence UUIDs "
+    "or E references. A completed result requires evidence. Use an empty list if no questions remain.",
     dict(status={"enum": ["COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"]},
                      outcome={"enum": ["DESCRIPTIVE", "NO_OBSERVED_DIFFERENCE", "UNRESOLVED"]},
-                     interpretation=TEXT, limitations=TEXT, evidence=REFS), optional=("evidence",))
+                     interpretation=TEXT, limitations=TEXT, evidence=REFS,
+                     unresolved_questions={"type": "array", "items": TEXT}), optional=("evidence",))
 FINISH["input_schema"]["properties"]["interpretation"] = {
     **TEXT, "description": "Model-authored scientific interpretation as Markdown.",
 }
-FINISH["input_schema"]["properties"]["request_review"] = {
-    "type": "boolean", "description": "Request a later Critic assessment. Defaults to finishing with an unreviewed interpretation.",
-}
-REVIEW = schema(
-    "review",
-    "Assess all material claims in the pending proposal. For each, quote a short passage verbatim from "
-    "the proposal, cite verified E references or UUIDs used in the check, and give a reason for "
-    "`supported`, `uncertain`, or `unsupported`. A supported claim requires evidence. Any unresolved or "
-    "unsupported material claim requires reanalysis or narrower wording. Use an empty claims list when "
-    "returning a proposal before a claim assessment, or when accepting an insufficient-data proposal "
-    "with no evidence and no material claim.",
-    dict(
-        decision={"enum": ["accept", "reanalyze"]}, reason=TEXT,
-        claims=dict(type="array", maxItems=12, items=dict(
-            type="object", additionalProperties=False, required=["claim", "evidence_ids", "assessment", "reason"],
-            properties=dict(
-                claim={**TEXT, "maxLength": 400},
-                evidence_ids={**REFS, "maxItems": 8},
-                assessment={"enum": ["supported", "uncertain", "unsupported"]},
-                reason={**TEXT, "maxLength": 500},
-            ),
-        )),
-    ),
-)
-
 NOTE_TYPES = ("methodology", "finding", "interpretation", "hypothesis", "counterevidence", "limitation")
 MEMORY = schema(
     "read_memory",
@@ -166,7 +142,7 @@ MEMORY = schema(
     "read_execution_output for R output. Offset counts matching records.",
     dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
                      kind={"enum": ["question", "analysis", "environment", "documentation", "evidence",
-                                    "literature", "critique", *NOTE_TYPES]},
+                                    "literature", *NOTE_TYPES]},
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
@@ -303,12 +279,10 @@ def model_limits():
                   max_output_tokens=int(os.getenv("BDA_MODEL_MAX_OUTPUT_TOKENS", "16384")),
                   retries=int(os.getenv("BDA_MODEL_RETRIES", "2")),
                   context_tokens=int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "65536")))
-    for phase in ("critic", "summary"):
-        limits[f"{phase}_output_tokens"] = int(os.getenv(f"BDA_MODEL_{phase.upper()}_OUTPUT_TOKENS",
-                                                        str(limits["output_tokens"])))
-    if (not 0 < min(limits[key] for key in ("output_tokens", "critic_output_tokens", "summary_output_tokens"))
-            or max(limits[key] for key in ("output_tokens", "critic_output_tokens", "summary_output_tokens"))
-            > limits["max_output_tokens"] or limits["max_output_tokens"] >= limits["context_tokens"]
+    limits["summary_output_tokens"] = int(os.getenv("BDA_MODEL_SUMMARY_OUTPUT_TOKENS", str(limits["output_tokens"])))
+    if (not 0 < min(limits["output_tokens"], limits["summary_output_tokens"])
+            or max(limits["output_tokens"], limits["summary_output_tokens"]) > limits["max_output_tokens"]
+            or limits["max_output_tokens"] >= limits["context_tokens"]
             or limits["retries"] < 0):
         raise ValueError("Invalid model token limits or retry count")
     return limits
@@ -347,12 +321,6 @@ def request_messages(context, exchanges=()):
             *(message for exchange in exchanges for message in exchange_messages(exchange))]
 
 
-def research_system_prompt(phase, tools):
-    if phase == "critic":
-        return phase_prompt("critic", skills=any(tool["name"] == SKILL["name"] for tool in tools))
-    return research_prompt()
-
-
 class ModelProtocolError(ValueError):
     def __init__(self, reason, usage=None, *, truncated=False, response=None):
         super().__init__(reason)
@@ -381,7 +349,7 @@ class ConfiguredModel:
     def turn(self, context, tools, previous, *, older_exchanges=(), audit=None, output_tokens=None):
         exchanges = [*older_exchanges, previous] if previous else older_exchanges
         payload = dict(model=self.name, max_tokens=output_tokens if output_tokens is not None else model_limits()["output_tokens"],
-            messages=request_messages(context, exchanges), system=research_system_prompt(context.get("phase"), tools),
+            messages=request_messages(context, exchanges), system=research_prompt(),
             tools=tools, tool_choice={"type": "auto"})
         response = ModelResponse.from_message(self._request(payload, audit))
         if (response.stop_reason not in {"tool_use", "end_turn"}
@@ -394,7 +362,7 @@ class ConfiguredModel:
     def summarize(self, context, *, audit, output_tokens):
         payload = dict(
             model=self.name, max_tokens=output_tokens,
-            system=phase_prompt("summary"),
+            system=summary_prompt(),
             messages=request_messages(context),
         )
         msg = self._request(payload, audit)

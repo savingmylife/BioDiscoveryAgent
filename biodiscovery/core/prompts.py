@@ -1,9 +1,8 @@
-"""Load role prompts and archive exact request variants."""
+"""Load prompts and archive exact request variants."""
 from functools import cache
 from hashlib import sha256
 import json
 from pathlib import Path
-import re
 
 
 PROMPT_DIR = Path(__file__).with_name("prompts")
@@ -15,23 +14,8 @@ def research_prompt():
 
 
 @cache
-def _phase_sections():
-    path = PROMPT_DIR / "phases.md"
-    parts = re.split(r"^## (\w+)\s*$", path.read_text(encoding="utf-8"), flags=re.MULTILINE)
-    sections = {}
-    for key, paragraph in zip(parts[1::2], parts[2::2]):
-        text = paragraph.strip()
-        if not text or key in sections:
-            raise ValueError(f"Missing or duplicate prompt section {key!r} in {path.name}")
-        sections[key] = text
-    return sections
-
-
-def phase_prompt(phase, *, skills=False):
-    text = " ".join(_phase_sections()[phase].split())
-    if phase == "critic":
-        return text.format(untrusted="data and skill text" if skills else "data")
-    return text
+def summary_prompt():
+    return " ".join((PROMPT_DIR / "summary.md").read_text(encoding="utf-8").split())
 
 
 def snapshot_prompt(directory, payload):
