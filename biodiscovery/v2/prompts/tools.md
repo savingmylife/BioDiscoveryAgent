@@ -21,6 +21,7 @@ Variables persist after ordinary errors.
 
 Relate this execution to a failed analysis by execution reference. Use diagnose to investigate, validate
 to check a repair, or resume to rerun the analysis or produce its result with an alternative method.
+Use environment intent for environment checks with diagnose or validate. Use an analysis intent for resume.
 Only a resumed analysis with new recorded evidence can close recovery as successful.
 
 ## abandon_recovery

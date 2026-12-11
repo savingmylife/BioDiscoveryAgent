@@ -1167,26 +1167,68 @@ class ReviewedLifecycleIntegration(unittest.TestCase):
         failure = action("execute_r", purpose="Measure a synthetic count.", code='n <- 10L; stop("fixture")',
                          question_id="Q01")
 
+        check_environment = action("execute_r", purpose="Inspect the environment before measuring.",
+                                   code='cat("ready")', intent="environment")
+
         def validate_repair(ctx):
             self.assertEqual(ctx["execution_recovery"]["status"], "diagnosing")
-            return "execute_r", dict(purpose="Verify the repair.", code="stopifnot(n == 10L)",
-                                     recovery=dict(action="validate", execution_id="X01"))
+            invalid_target, invalid_question, invalid_resume, diagnosed = model.turns[-1][2]
+            for rejected, message in (
+                (invalid_target, "Use a failed execution"),
+                (invalid_question, "Use the original question"),
+                (invalid_resume, "an analysis intent to resume"),
+            ):
+                self.assertTrue(rejected["result"]["is_error"])
+                self.assertIn(message, rejected["result"]["content"])
+            result = json.loads(diagnosed["result"]["content"])
+            self.assertEqual(result["facts"]["output"], "TRUE")
+            self.assertNotIn("evidence_id", result)
+            return "execute_r", dict(purpose="Verify the repair.", code='stopifnot(n == 10L); cat("validated")',
+                                     intent="environment", recovery=dict(action="validate", execution_id="X02"))
 
         def resume(ctx):
             self.assertEqual(ctx["execution_recovery"]["status"], "repair_validation")
+            result = json.loads(model.turns[-1][2]["result"]["content"])
+            self.assertEqual(result["facts"]["output"], "validated")
+            self.assertNotIn("evidence_id", result)
             return "execute_r", dict(purpose="Measure the count with the repaired analysis.", code="cat(n)",
-                                     recovery=dict(action="resume", execution_id="X01"))
+                                     recovery=dict(action="resume", execution_id="X02"))
 
-        model = Actions([question, failure, failure,
-                         action("execute_r", purpose="Inspect the retained state.", code="cat(is.integer(n))",
-                                recovery=dict(action="diagnose", execution_id="X01")),
-                         validate_repair, resume, incomplete, accept])
+        class RecoveryActions(Actions):
+            def turn(self, ctx, tools, last):
+                call, usage = super().turn(ctx, tools, last)
+                recovery = call["input"].get("recovery", {}).get("action")
+                if recovery == "resume":
+                    no_output = dict(call, id="resume-without-evidence", input={**call["input"], "code": "invisible(n)"})
+                    return [no_output, call], usage
+                if recovery != "diagnose":
+                    return call, usage
+                rejected = [
+                    dict(recovery=dict(action="diagnose", execution_id="X01")),
+                    dict(question_id="Q02"),
+                    dict(recovery=dict(action="resume", execution_id="X02")),
+                ]
+                return [
+                    *[dict(call, id=f"invalid-recovery-{i}", input={**call["input"], **args})
+                      for i, args in enumerate(rejected)],
+                    call,
+                ], usage
+
+        model = RecoveryActions([question, question, check_environment, failure, failure,
+                                 action("execute_r", purpose="Inspect the retained state.", code="cat(is.integer(n))",
+                                        intent="environment", independent=True,
+                                        recovery=dict(action="diagnose", execution_id="X02")),
+                                 validate_repair, resume, incomplete, accept])
         report = run_study(self.data, self.run, "Check recovery transitions", {}, model,
                            mode="reviewed", kernel=self.kernel, no_skills=True, approve=lambda *_: True)
         self.assertEqual(report["status"], "INSUFFICIENT_DATA", report["reason"])
         self.assertEqual(report["execution_recovery"], {})
         episode, = report["recovery_episodes"]
         self.assertEqual(episode["status"], "recovered")
+        self.assertEqual([(step["action"], step["status"]) for step in episode["attempts"]],
+                         [("diagnose", "code_error"), ("diagnose", "completed"), ("validate", "completed"),
+                          ("resume", "no_visible_output"), ("resume", "completed")])
+        self.assertTrue(all(attempt["evidence_id"] is None for attempt in episode["attempts"][1:4]))
         result = report["evidence"][episode["resolution_evidence_id"]]
         self.assertEqual(result["facts"]["output"], "10")
         self.assertEqual(result["question_id"], episode["target"]["question_id"])

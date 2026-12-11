@@ -270,7 +270,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                        if state["stage"] == "critic" else model_settings["output_tokens"])
         output_tokens = state.get("retry_output_tokens") or base_tokens
         context = context_builder.build(state, configured, offered, budget - state["calls"])
-        context, exchanges, omitted = prepare_context(
+        # Compaction is for this request. Only apply appends completed exchanges to the checkpoint.
+        context, exchanges, _ = prepare_context(
             context, state, offered, settings["context_chars"], model_settings["context_tokens"],
             output_tokens, configured=configured,
             project=(lambda candidate, history: public_references(state, candidate, history)) if native_refs else None,
@@ -278,8 +279,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         if context is None:
             return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
                         reason="Required model context exceeds configured input budget")
-        originals = {id(exchange["blocks"]): exchange for exchange in state.get("exchanges", [])}
-        retained_exchanges = [originals.get(id(exchange["blocks"]), exchange) for exchange in exchanges]
         last = state.get("last")
         attempt = state["calls"] + 1
 
@@ -330,7 +329,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if public_text and configured:
                     incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
                                                incomplete=True)
-                    update.update(exchanges=[*retained_exchanges, incomplete_exchange], omitted_exchanges=omitted)
+                    update["exchanges"] = [*state.get("exchanges", []), incomplete_exchange]
             error_type = type(error).__name__
             if not retryable_request(error):
                 return dict(update, status="FAILED", reason=f"Model request failed ({error_type})",
@@ -350,8 +349,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
                       response_blocks=response.blocks, stop_reason=response.stop_reason, response_ready=True,
                       request_retries=0, request_feedback="", retry_output_tokens=0)
-        if configured:
-            update.update(exchanges=retained_exchanges, omitted_exchanges=omitted)
         return update
 
     def log_reply(call, result, is_error, png=None):
@@ -764,8 +761,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if key and key not in state["questions"]:
                     raise ValueError("Unknown research question")
                 if recovery_action := args.get("recovery"):
-                    if discovery:
-                        raise ValueError("Capability queries do not change analysis recovery. Use an analysis intent to resume.")
+                    if discovery and (args["intent"] != "environment" or recovery_action["action"] == "resume"):
+                        raise ValueError("Use environment for diagnosis or validation, and an analysis intent to resume recovery.")
                     linked_failure = recovery_target(reference_state, recovery_action["execution_id"],
                                                      include_exhausted=True)
                     if linked_failure is None:
@@ -958,7 +955,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             else:
                 entry["message"] = result[:400]
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
-        if name == "execute_r" and isinstance(result, dict) and args.get("intent") not in DISCOVERY_INTENTS:
+        analysis = args.get("intent") not in DISCOVERY_INTENTS
+        if name == "execute_r" and isinstance(result, dict) and (analysis or args.get("recovery")):
             recovery = state.get("recovery", {})
             if not recovery and args.get("recovery"):
                 recovery = dict(failures=[linked_failure])
@@ -973,7 +971,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if args.get("recovery") and not recovery.get("started_turn"):
                     recovery["started_turn"] = max(1, state["calls"] - 1)
                 update["recovery"] = recovery
-            if result.get("status") == "code_error":
+            if analysis and result.get("status") == "code_error":
                 error = str(result.get("facts", result).get("error", ""))[:400]
                 prior = recovery.get("failures", [])
                 attempt = dict(execution_id=result["execution_id"], error=error, purpose=args["purpose"][:240],
@@ -992,7 +990,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["recovery"]["action"] = (
                         "Continue in the current session or move to another question. "
                         "Recovery annotations are optional; use resume to associate a new result explicitly.")
-            elif recovery and not is_error:
+            elif analysis and recovery and not is_error:
                 update["recovery"]["consecutive"] = 0
                 if action == "resume" and result.get("evidence_id"):
                     episode = dict(recovery, status="recovered", target=linked_failure,
@@ -1044,7 +1042,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                           stop_phase="notebook_recording", error_type=type(error).__name__)
         update["last"] = replies[0] if len(replies) == 1 else replies
         update["reference_ids"] = {prefix: list(keys) for prefix, keys in reference_lists({**state, **update}).items()}
-        if "exchanges" in state and len(replies) == len(state["actions"]):
+        if isinstance(model, ConfiguredModel) and len(replies) == len(state["actions"]):
             discovery_only = bool(replies)
             for reply in replies:
                 call = reply["call"]
@@ -1062,7 +1060,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 break
             exchange = redact_credentials(dict(blocks=blocks, replies=replies, stop_reason=state["stop_reason"],
                                                 turn=state["calls"], discovery_only=discovery_only))
-            update["exchanges"] = [*state["exchanges"], exchange]
+            update["exchanges"] = [*state.get("exchanges", []), exchange]
         next_state = {**state, **update}
         if state["calls"] >= request_limit(next_state) and not next_state.get("status"):
             update.update(budget_end(next_state, "Model request budget exhausted; findings and open questions retained"))

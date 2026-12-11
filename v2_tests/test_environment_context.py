@@ -205,7 +205,9 @@ class EnvironmentContextTests(unittest.TestCase):
     def test_token_estimate_includes_rendered_prompt_schemas_and_images(self):
         context = basic_context()
         tool = dict(type="tool_use", id="paired", name="execute_r", input={"code": "plot(1:3)", "purpose": "Plot"})
-        content = [dict(type="text", text=json.dumps({"status": "completed"})),
+        archived = dict(status="completed", evidence_id="E01", execution_id="X01", cell_id="cell",
+                        attached_image=dict(name="plot.png"))
+        content = [dict(type="text", text=json.dumps(archived)),
                    dict(type="image", source=dict(type="base64", media_type="image/png", data="eA=="))]
         response = dict(type="tool_result", tool_use_id="paired", content=content, is_error=False)
         exchange = dict(blocks=[tool], replies=[dict(call=tool, result=response)])
@@ -221,6 +223,13 @@ class EnvironmentContextTests(unittest.TestCase):
         _, history, omitted = prepare_context(context, state, [EXECUTE], 100000, base + 4000, 100,
                                               configured=True)
         self.assertEqual((history, omitted), ([exchange], 0))
+
+        unarchived = {**response, "content": [dict(type="text", text='{"status": "completed"}'), content[1]]}
+        original = {**exchange, "replies": [dict(call=tool, result=unarchived)]}
+        prepared, history, omitted = prepare_context(context, {"exchanges": [original]}, [EXECUTE],
+                                                     100000, base + 550, 100, configured=True)
+        self.assertIsNone(prepared)
+        self.assertEqual((history, omitted), ([original], 0))
 
     def test_context_pressure_drops_routine_notes_before_caveats_and_questions(self):
         context = basic_context()

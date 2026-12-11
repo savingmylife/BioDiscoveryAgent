@@ -8,6 +8,7 @@ from unittest.mock import patch
 import httpx2 as httpx
 import nbformat
 from anthropic import Anthropic
+from langgraph.checkpoint.sqlite import SqliteSaver
 
 from biodiscovery.agent import run_study
 from biodiscovery.v2.artifacts import SCAN_ENTRIES, archive_file, scan_files
@@ -158,6 +159,28 @@ class ReliabilityTests(unittest.TestCase):
         self.assertEqual(len(report["research_notes"]), 1)
         for key in [*report["questions"], *report["research_notes"]]:
             self.assertNotIn(key, json.dumps(requests))
+
+    def test_request_pruning_keeps_original_exchange_in_checkpoint(self):
+        public_text = dict(type="text", text="Fixture observation. " * 1600)
+        read = tool("read_memory", {}, "original-read")
+
+        def finish(payload):
+            context = json.loads(payload["messages"][0]["content"])
+            self.assertEqual(context["omitted_tool_exchanges"], 1)
+            self.assertEqual(len(payload["messages"]), 1)
+            return reply([tool("propose_finish", dict(status="INSUFFICIENT_DATA", outcome="UNRESOLVED",
+                          interpretation="No result.", limitations="Fixture."))])
+
+        with patch.dict(os.environ, {"BDA_CONTEXT_CHARS": "25000"}):
+            report, run, _ = self.study([lambda _: reply([public_text, read]), finish], budget=2, reserve=0)
+        self.assertEqual(report["status"], "INSUFFICIENT_DATA", report["reason"])
+        config = dict(configurable=dict(thread_id=report["run_id"]))
+        with SqliteSaver.from_conn_string(str(run / "graph.sqlite")) as saver:
+            exchanges = saver.get(config)["channel_values"]["exchanges"]
+        original = exchanges[0]
+        self.assertEqual(original["blocks"], [public_text, read])
+        recorded = json.loads((run / "tool_calls.jsonl").read_text().splitlines()[0])
+        self.assertEqual(original["replies"], [recorded])
 
     def test_file_discovery_bounds_and_rejects_escaping_links(self):
         with tempfile.TemporaryDirectory() as tmp:

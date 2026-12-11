@@ -15,8 +15,16 @@ def estimate_request_tokens(system, tools, messages, *, images=0):
     return (len(text) - non_ascii + 2) // 3 + non_ascii + 12 * len(messages) + 2048 * images + 64
 
 
-def compact_replay(exchange, offered, *, aged=True, newer_r=False):
-    """Replace recoverable bulk in an old exchange; keep its native reply IDs."""
+def replay_feedback(exchange):
+    return [
+        (reply["call"], json.loads(content[0]["text"] if isinstance(content, list) else content),
+         reply["result"]["is_error"])
+        for reply in exchange["replies"] if (content := reply["result"]["content"])
+    ]
+
+
+def compact_replay(exchange, offered, *, aged=True, newer_r=False, pressure=False):
+    """Replace recoverable bulk in the request while keeping native reply IDs."""
     replies = []
     for reply in exchange["replies"]:
         call, result = reply["call"], reply["result"]
@@ -37,7 +45,7 @@ def compact_replay(exchange, offered, *, aged=True, newer_r=False):
         image_blocks = [block for block in content if block["type"] == "image"] if isinstance(content, list) else []
         image = body.get("attached_image", {})
         image_name = image.get("name") if name == "execute_r" else (args.get("name") if name == "read_artifact" else None)
-        if (aged and len(image_blocks) == 1 and image_name and body.get("evidence_id")
+        if ((aged or pressure) and len(image_blocks) == 1 and image_name and body.get("evidence_id")
                 and "read_artifact" in offered):
             sources.append(dict(tool="read_artifact", evidence_id=body["evidence_id"], name=image_name))
             image_blocks = []
@@ -50,18 +58,23 @@ def compact_replay(exchange, offered, *, aged=True, newer_r=False):
             if (body.get("execution_id") and body.get("cell_id") and body.get("status") == "completed"
                     and not body.get("partial_result") and not facts.get("error") and not facts.get("file_errors")
                     and not re.search(r"warning|警告", output, re.I)
-                    and (stale or (aged and len(output) > 960))):
+                    and (stale or (len(output) > (480 if pressure else 960) and (aged or pressure)))):
                 if stale:
                     facts.pop(field, None)
+                    preview.pop("next_offset" if name == "read_execution_output" else "continuation", None)
                     historical_reference = True
                 else:
                     facts[field] = output[:480]
+                    if name == "read_execution_output":
+                        preview["next_offset"] = body["offset"] + len(facts[field])
+                    elif "continuation" in body:
+                        preview["continuation"] = {**body["continuation"], "offset": len(facts[field])}
                 facts["truncated"] = True
                 if name != "read_execution_output":
                     preview["facts"] = facts
                 sources.append(dict(tool="read_execution_output", execution_id=body["execution_id"],
                                     offset=body.get("offset", 0)))
-        if aged and name in {"load_skill", "read_skill_resource"} and "read_skill_resource" in offered:
+        if (aged or pressure) and name in {"load_skill", "read_skill_resource"} and "read_skill_resource" in offered:
             field = "body" if name == "load_skill" else "text"
             if len(body.get(field, "")) > 960 and args.get("name"):
                 preview[field] = body[field][:480]
@@ -70,9 +83,12 @@ def compact_replay(exchange, offered, *, aged=True, newer_r=False):
         if not sources:
             replies.append(reply)
             continue
+        previous_replay = body.get("replay", {})
+        previous_sources = previous_replay.get("read_original", [])
         preview["replay"] = {
-            "status": "historical_reference" if historical_reference else "historical_preview",
-            "read_original": sources,
+            "status": "historical_reference" if historical_reference or
+            previous_replay.get("status") == "historical_reference" else "historical_preview",
+            "read_original": [*previous_sources, *(source for source in sources if source not in previous_sources)],
         }
         text = json.dumps(preview, ensure_ascii=False)
         replies.append({**reply, "result": {**result, "content":
@@ -80,21 +96,59 @@ def compact_replay(exchange, offered, *, aged=True, newer_r=False):
     return {**exchange, "replies": replies} if any(a is not b for a, b in zip(replies, exchange["replies"])) else exchange
 
 
+def research_replay_priorities(exchanges, feedback, active_failures):
+    """Rank whole batches by their most valuable reply, with chronological ties."""
+    priorities = []
+    latest_analysis = latest_success = None
+    for index, (exchange, batch) in enumerate(zip(exchanges, feedback)):
+        priority = 0
+        for call, body, error in batch:
+            record = body if isinstance(body, dict) else {}
+            name = call["name"]
+            technical = (exchange.get("discovery_only") or name == "read_r_documentation"
+                         or record.get("intent") in {"environment", "documentation"})
+            if not error:
+                latest_success = index
+            if error:
+                rank = 2 if record.get("execution_id") in active_failures or record.get("partial_result") else 0
+            elif technical:
+                rank = 0
+            elif name in {"read_execution_output", "read_artifact", "read_memory"}:
+                rank = 3
+            elif record.get("evidence_id"):
+                if record.get("execution_id") and "facts" in record:
+                    latest_analysis = index
+                rank = 2
+            else:
+                rank = 1
+            priority = max(priority, rank)
+        priorities.append(priority)
+    for index in (latest_analysis, latest_success, len(exchanges) - 1 if exchanges else None):
+        if index is not None:
+            priorities[index] = 4
+    return priorities
+
+
 def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None):
     """Prune a request view while leaving persisted context and paired exchanges intact."""
     exchanges = list(state.get("exchanges", []))
     omitted = state.get("omitted_exchanges", 0)
+    priorities = None
+    offered = {tool["name"] for tool in tools}
     if configured:
         if context["phase"] == "research":
-            offered = {tool["name"] for tool in tools}
+            feedback = [replay_feedback(exchange) for exchange in exchanges]
+            active_failures = {failure["execution_id"]
+                               for failure in context.get("execution_recovery", {}).get("failures", [])}
+            priorities = research_replay_priorities(exchanges, feedback, active_failures)
             calls = state.get("calls", 0)
             # An intervening R call can mutate bindings even if it reports an error.
             latest_r = max((exchange["turn"] for exchange in exchanges if "turn" in exchange
                             and any(block.get("name") in {"execute_r", "read_r_documentation"}
                                     for block in exchange["blocks"])), default=0)
-            exchanges = [compact_replay(exchange, offered, aged=calls - exchange.get("turn", calls) >= 2,
+            exchanges = [compact_replay(exchange, offered, aged=priority < 3 and calls - exchange["turn"] >= 2,
                                         newer_r=latest_r > exchange.get("turn", calls))
-                         if "turn" in exchange else exchange for exchange in exchanges]
+                         if "turn" in exchange else exchange for exchange, priority in zip(exchanges, priorities)]
         else:
             recent = [exchange for exchange in exchanges if not exchange.get("discovery_only")
                       or state["calls"] - exchange["turn"] < 2]
@@ -104,8 +158,9 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         replies = last if isinstance(last, list) else [last]
         exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
 
-    text_exchanges, image_counts = [], {}
-    for exchange in exchanges:
+    text_exchanges, image_counts, wire_exchanges = [], {}, {}
+
+    def register(exchange):
         replies, count = [], 0
         for reply in exchange["replies"]:
             result = reply["result"]
@@ -114,12 +169,21 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                 result = {**result, "content": [block for block in result["content"] if block["type"] != "image"]}
             replies.append({**reply, "result": result})
         text = {**exchange, "replies": replies}
-        text_exchanges.append(text)
         image_counts[id(text)] = count
-    projected = project({}, text_exchanges)[1] if configured and project else text_exchanges
-    wire_exchanges = {id(raw): projected[i] for i, raw in enumerate(text_exchanges)}
-    system = research_system_prompt(context["phase"], tools) if configured else ""
+        return text
 
+    text_exchanges.extend(register(exchange) for exchange in exchanges)
+    projected = project({}, text_exchanges)[1] if configured and project else text_exchanges
+    wire_exchanges.update((id(raw), wire) for raw, wire in zip(text_exchanges, projected))
+
+    def replace_replay(index, exchange):
+        text = register(exchange)
+        wire_exchanges[id(text)] = project({}, [text])[1][0] if project else text
+        image_counts.pop(id(text_exchanges[index]))
+        wire_exchanges.pop(id(text_exchanges[index]))
+        exchanges[index], text_exchanges[index] = exchange, text
+
+    system = research_system_prompt(context["phase"], tools) if configured else ""
     def fits(candidate):
         if not configured:
             previous = text_exchanges[0]["replies"] if text_exchanges else None
@@ -134,7 +198,15 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                 + output_tokens <= token_limit)
 
     if configured:
-        context, omitted = compact_context(context, exchanges, text_exchanges, omitted, fits)
+        context, omitted = compact_context(context, exchanges, text_exchanges, omitted, fits,
+                                           priorities=priorities, offered=offered, replace_replay=replace_replay)
+
+    if fits(context):
+        return context, exchanges, omitted
+    context = {**context, "research_notes": [dict(note) for note in context["research_notes"]],
+               "evidence": dict(context["evidence"]), "questions": dict(context["questions"])}
+    if "omitted_records" in context:
+        context["omitted_records"] = dict(context["omitted_records"])
 
     def omit(category):
         counts = context.setdefault("omitted_records", {})
@@ -252,7 +324,40 @@ def context_limits():
     return limits
 
 
-def compact_context(context, exchanges, text_exchanges, omitted, fits):
+def read_span(call, body, error):
+    if (error or not isinstance(body, dict) or body.get("status") != "completed"
+            or not body.get("execution_id") or body.get("partial_result") or "replay" in body):
+        return None
+    if call["name"] == "read_execution_output":
+        source, offset, text = body.get("output_source"), body.get("offset"), body.get("text")
+        if (body.get("cell_id") and source and body.get("offset_unit") == "characters" and type(offset) is int
+                and offset >= 0 and isinstance(text, str) and text):
+            return (body["execution_id"], source), offset, text
+    elif call["name"] == "execute_r":
+        # A successful execute_r result is a prefix of the character transcript.
+        if text := body.get("facts", {}).get("output"):
+            return (body["execution_id"], "transcript"), 0, text
+    return None
+
+
+def covered_read(span, alternatives, index, retained):
+    source, offset, text = span
+    end = offset + len(text)
+    covered = offset
+    for other_index, other_offset, other_text in alternatives.get(source, []):
+        if other_index == index or other_index not in retained:
+            continue
+        start = max(offset, other_offset)
+        stop = min(end, other_offset + len(other_text))
+        if start <= covered < stop and text[start - offset:stop - offset] == (
+                other_text[start - other_offset:stop - other_offset]):
+            covered = stop
+            if covered == end:
+                return True
+    return False
+
+
+def compact_context(context, exchanges, text_exchanges, omitted, fits, *, priorities, offered, replace_replay):
     """Keep native batches intact and render fallback context for what they omit."""
     history = context["history"]
     guide = context.get("recent_guide")
@@ -266,18 +371,12 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
         key in cited, evidence[key].get("question_id") in active,
     ))
     hidden_details = set()
-    feedback = []
+    feedback = [replay_feedback(exchange) for exchange in exchanges]
     protected = set()
-    for exchange in exchanges:
-        replies = exchange["replies"]
-        feedback.append([
-            (reply["call"], json.loads(content[0]["text"] if isinstance(content, list) else content),
-             reply["result"]["is_error"])
-            for reply in replies if (content := reply["result"]["content"])
-        ])
-        if context["phase"] == "research" and "turn" in exchange:
+    for exchange, batch in zip(exchanges, feedback):
+        if priorities is not None:
             for reply, (call, body, error) in zip(
-                    (reply for reply in replies if reply["result"]["content"]), feedback[-1]):
+                    (reply for reply in exchange["replies"] if reply["result"]["content"]), batch):
                 content = reply["result"]["content"]
                 record = body if isinstance(body, dict) else {}
                 archive = record.get("execution_id") and record.get("cell_id")
@@ -285,10 +384,45 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
                 observation = content[0]["text"] if image else content
                 image_origin = record.get("evidence_id") and (
                     call["name"] == "read_artifact" or record.get("attached_image", {}).get("name"))
-                if (image and not image_origin) or (call["name"] == "execute_r" and not archive
-                        and (error or re.search(r"warning|警告", str(observation), re.I))):
+                unarchived_r = call["name"] in {"execute_r", "read_r_documentation"} and not archive and (
+                    error or record.get("evidence_id") or record.get("facts") or record.get("output"))
+                if ((image and not image_origin) or unarchived_r
+                        or (not archive and re.search(r"warning|警告", str(observation), re.I))):
                     protected.add(id(exchange))
                     break
+
+    def drop_exchange(index):
+        nonlocal omitted
+        exchanges.pop(index)
+        text_exchanges.pop(index)
+        feedback.pop(index)
+        if priorities is not None:
+            priorities.pop(index)
+        omitted += 1
+
+    if priorities is not None:
+        # Only remove whole, pure read batches. Keep the newest effective exchange,
+        # and compare against text that is actually present in the replay.
+        spans_by_batch = [[read_span(*reply) for reply in batch] for batch in feedback]
+        alternatives = {}
+        for index, spans in enumerate(spans_by_batch):
+            for source, offset, text in (span for span in spans if span is not None):
+                alternatives.setdefault(source, []).append((index, offset, text))
+        for spans in alternatives.values():
+            spans.sort(key=lambda span: span[1])
+        retained = set(range(len(exchanges)))
+        for index in range(len(exchanges)):
+            exchange, batch = exchanges[index], feedback[index]
+            if (priorities[index] >= 4 or id(exchange) in protected or not batch
+                    or len(batch) != len(exchange["blocks"])
+                    or any(call["name"] != "read_execution_output" for call, _, _ in batch)):
+                continue
+            if all(span is not None and covered_read(span, alternatives, index, retained)
+                   for span in spans_by_batch[index]):
+                retained.remove(index)
+        for index in reversed(range(len(exchanges))):
+            if index not in retained:
+                drop_exchange(index)
 
     def render():
         calls, outputs, archived_previews = set(), set(), set()
@@ -342,6 +476,8 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
             candidate["omitted_tool_exchanges"] = omitted
         return candidate
 
+    history_trimmed = False
+    previewed = set()
     while True:
         candidate = render()
         if fits(candidate):
@@ -356,30 +492,23 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
                 else:
                     hidden_details.add(key)
             return candidate, omitted
-        if candidate["history"]:
-            history = []
+        if candidate["history"] and not history_trimmed:
+            history = [entry for entry in history if entry.get("error") and entry.get("execution_id")
+                       and entry.get("message")][-1:] if priorities is not None else []
+            history_trimmed = True
             continue
         if "recent_guide" in candidate:
             guide = None
             continue
-        # A reread of an observation already present can yield its space even
-        # when it is the latest batch. Keep mixed batches and new pages intact.
-        observations = {
-            (body["execution_id"], body["facts"]["output"])
-            for batch in feedback for call, body, error in batch
-            if call["name"] == "execute_r" and isinstance(body, dict) and body.get("evidence_id")
-        }
-        drop = next((i for i, batch in enumerate(feedback) if batch
-                     and id(exchanges[i]) not in protected
-                     and not any(block["type"] == "text" for block in exchanges[i]["blocks"]) and all(
-            not error and call["name"] == "read_execution_output" and body.get("offset") == 0
-            and (body["execution_id"], body.get("text")) in observations for call, body, error in batch
-        )), None)
-        if drop is None:
+        ranked_drop = None
+        if priorities is not None:
+            ranked_drop = min((i for i, exchange in enumerate(exchanges) if id(exchange) not in protected),
+                              key=priorities.__getitem__, default=None)
+            drop = ranked_drop if ranked_drop is not None and priorities[ranked_drop] < 2 else None
+        else:
             drop = next((i for i, batch in enumerate(feedback[:-1]) if id(exchanges[i]) not in protected
                         and not any(
-                (context["phase"] == "research" and error)
-                or (isinstance(body, dict) and body.get("evidence_id") and "facts" in body
+                (isinstance(body, dict) and body.get("evidence_id") and "facts" in body
                           and call["name"] != "read_artifact") for call, body, error in batch
             )), None)
         if drop is None:
@@ -398,13 +527,34 @@ def compact_context(context, exchanges, text_exchanges, omitted, fits):
             if detail is not None:
                 hidden_details.add(detail)
                 continue
-            drop = next((i for i, exchange in enumerate(exchanges) if id(exchange) not in protected), None)
+            if priorities is None:
+                drop = 0 if exchanges else None
+            else:
+                drop = ranked_drop
+                if drop is not None:
+                    # Try previews before losing either the latest analysis or recent feedback.
+                    candidates = [drop]
+                    if priorities[drop] >= 4:
+                        candidates.extend(i for i in range(len(exchanges))
+                                          if i != drop and id(exchanges[i]) not in protected)
+                    for index in candidates:
+                        exchange = exchanges[index]
+                        key = id(exchange["blocks"])
+                        if key in previewed:
+                            continue
+                        previewed.add(key)
+                        compacted = compact_replay(exchange, offered, aged=False, pressure=True)
+                        if compacted is not exchange:
+                            replace_replay(index, compacted)
+                            feedback[index] = replay_feedback(compacted)
+                            break
+                    else:
+                        candidates = []
+                    if candidates:
+                        continue
             if drop is None:
                 return candidate, omitted
-        exchanges.pop(drop)
-        text_exchanges.pop(drop)
-        feedback.pop(drop)
-        omitted += 1
+        drop_exchange(drop)
 
 
 class ResearchContext:
