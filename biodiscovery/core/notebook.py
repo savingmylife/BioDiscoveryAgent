@@ -47,7 +47,7 @@ class ResearchNotebook:
         self.book.metadata.update(run_id=manifest["run_id"], status="INITIALIZING", r_seed=manifest["r_seed"])
         self.save()
 
-    def begin_cell(self, source, purpose, origin, execution_id, question_id):
+    def begin_cell(self, source, purpose, origin, execution_id):
         execution_id = execution_id or uuid4().hex
         number = len(self.executions) + 1
         script = self.root / "executions" / f"{number:03d}.R"
@@ -56,7 +56,7 @@ class ResearchNotebook:
         cell = nbformat.v4.new_code_cell(source, metadata=dict(
             execution_id=execution_id, execution_number=number, previous_execution_id=self.previous,
             script=str(script.relative_to(self.root)), purpose=purpose, origin=origin,
-            script_sha256=sha256(source.encode("utf-8")).hexdigest(), question_id=question_id,
+            script_sha256=sha256(source.encode("utf-8")).hexdigest(),
             status="executing",
         ))
         self.book.cells.append(cell)

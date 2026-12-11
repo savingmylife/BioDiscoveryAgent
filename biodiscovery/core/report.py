@@ -10,12 +10,12 @@ def evidence_labels(report):
 
 
 def synthesis_context(report, manifest, output_tokens):
-    """Bound a prose-only request using existing verified records and active notes."""
+    """Bound a prose-only request using existing verified records and model notes."""
     settings = manifest["model_limits"]
     system = summary_prompt()
     labels = evidence_labels(report)
     context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
-                   status=report["status"], questions=[], notes=[], evidence=[],
+                   status=report["status"], notes=[], evidence=[],
                    scope="Selected recorded material. Some records may be omitted to fit the request.")
     def fits():
         return (len(json.dumps(context, ensure_ascii=False)) <= manifest["context_limits"]["context_chars"]
@@ -30,14 +30,10 @@ def synthesis_context(report, manifest, output_tokens):
         if not fits():
             context[field].pop()
 
-    questions = report["questions"]
-    for key in dict.fromkeys([*report["open_questions"], *questions]):
-        item = questions[key]
-        add("questions", dict(question=item["question"], status=item["status"]))
     for note in sorted(report["research_notes"].values(),
                        key=lambda item: item["kind"] not in {"counterevidence", "limitation"}):
         if note["status"] == "active":
-            add("notes", dict(kind=note["kind"], text=note["text"],
+            add("notes", dict(kind=note["kind"], text=note["text"], attribution=note["attribution"],
                               evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
     included = []
     for key, record in reversed(list(report["evidence"].items())):

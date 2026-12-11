@@ -61,7 +61,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     notebook = ResearchNotebook(output, kernel)
     notebook.start(manifest)
-    initial = dict(calls=0, usage=[], questions=[], evidence=[], loaded={})
+    initial = dict(calls=0, usage=[], evidence=[], loaded={})
     state = initial.copy()
     config = dict(configurable={"thread_id": manifest["run_id"]}, recursion_limit=2 * budget + 4)
     runtime = memory = None
@@ -114,12 +114,6 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                 evidence[key] = verify(memory, output, key)
             except (IntegrityError, OSError, ValueError, KeyError):
                 state.update(status="FAILED", reason="Evidence integrity check failed")
-        questions = {}
-        for key in state.get("questions", []):
-            try:
-                questions[key] = memory.read_memory(key)["content"]
-            except (KeyError, ValueError, OSError):
-                state.update(status="FAILED", reason="Research question record could not be read")
         notes = {}
         if memory is not None:
             offset = 0
@@ -130,9 +124,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                                       reason=item["reason"])
                 offset += len(page)
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
-                      questions=questions, research_notes=notes, conclusion=state.get("conclusion"),
-                      open_questions=[key for key, item in questions.items()
-                                      if item["status"] in {"investigating", "unresolved"}],
+                      research_notes=notes, conclusion=state.get("conclusion"),
                       evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error, reference_ids=state.get("reference_ids", {}),

@@ -113,11 +113,11 @@ class RRuntime:
         self.closed = True
         self.stack.close()
 
-    def _cell(self, source, label, *, origin="controller", execution_id=None, question_id=None,
+    def _cell(self, source, label, *, origin="controller", execution_id=None,
               allow_code_error=False):
         if self.closed or not self.usable:
             raise RuntimeError("The R session is unavailable")
-        cell, index, script = self.notebook.begin_cell(source, label, origin, execution_id, question_id)
+        cell, index, script = self.notebook.begin_cell(source, label, origin, execution_id)
         try:
             self.client.output_size = 0
             self.client.execute_cell(cell, index)
@@ -347,7 +347,7 @@ class RRuntime:
         code = f"local({{\npkg <- {json.dumps(package)}\ntopic <- {json.dumps(topic)}\n{source}\n}})"
         return self.execute(code, f"Read local R help for {package}::{topic}", [], execution_id=execution_id)
 
-    def execute(self, code, purpose, files, *, execution_id=None, question_id=None):
+    def execute(self, code, purpose, files, *, execution_id=None):
         if self.mode == "trusted":
             raise ApprovalRequired("Free execution requires isolation or individual approval")
         if self.mode == "reviewed" and (self.approve is None or not self.approve(code, purpose, files)):
@@ -367,8 +367,7 @@ class RRuntime:
                 except (OSError, ValueError) as exc:
                     if name in files:
                         issues.append(f"{name}: Could not inspect before execution ({type(exc).__name__})")
-            _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id,
-                                 question_id=question_id, allow_code_error=True)
+            _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id, allow_code_error=True)
             current = scan_files(directory)
             discovered = []
             if candidates is None or current is None:
@@ -462,7 +461,7 @@ class RRuntime:
                             output_blocks_sha256=digest(self.root / blocks))
         return text, "\n".join(parts[:observed_parts]), visible_output or bool(images), images, output_index
 
-    def observe(self, operation, purpose, *, execution_id=None, question_id=None):
+    def observe(self, operation, purpose, *, execution_id=None):
         expression = self.operations[operation]
         self.initialize_study()
         artifact = Path("artifacts") / (uuid4().hex + ".json")
@@ -470,8 +469,7 @@ class RRuntime:
         source = (f'if (file.exists("{artifact.as_posix()}")) stop("Artifact already exists")\n'
                   f'jsonlite::write_json({expression}, "{artifact.as_posix()}", '
                   'auto_unbox = TRUE, null = "null", digits = NA)')
-        _, cell = self._cell(source, purpose, origin="trusted_tool", execution_id=execution_id,
-                             question_id=question_id)
+        _, cell = self._cell(source, purpose, origin="trusted_tool", execution_id=execution_id)
         output = self.root / artifact
         facts = json.loads(output.read_text())
         _, _, _, _, output_index = self._capture_outputs(cell)

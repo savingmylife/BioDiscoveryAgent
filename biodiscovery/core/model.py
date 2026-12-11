@@ -19,16 +19,7 @@ def schema(name, description, fields, *, optional=()):
 
 TEXT = {"type": "string", "minLength": 1}
 REFS = {"type": "array", "items": TEXT, "uniqueItems": True}
-PLAN = schema(
-    "set_question",
-    "Create a new scientific question with operation=create and omit question_id. For any change to an "
-    "existing question, including resolving it, use operation=update and its original UUID or Q "
-    "reference.",
-    dict(operation={"enum": ["create", "update"]}, question_id=TEXT, question=TEXT, reason=TEXT,
-         status={"enum": ["investigating", "unresolved", "abandoned", "resolved"]}),
-)
-PLAN["input_schema"]["required"].remove("question_id")
-OBSERVE = [schema(name, description, dict(question_id=TEXT, purpose=TEXT)) for name, description in (
+OBSERVE = [schema(name, description, dict(purpose=TEXT)) for name, description in (
     ("inspect_design", "Summarize observed cell and experimental unit counts, replication and batch overlap."),
     ("compare_yield", "Return the descriptive difference in mean captured cell counts per observed unit between two "
                 "groups, including replication and batch limitations."))]
@@ -38,13 +29,10 @@ EXECUTE = schema(
     "Variables may persist after errors. Inline plots and supported new or modified files are archived. "
     "The result contains execution and cell references, bounded output, and evidence or artifact "
     "references when available. List files explicitly if needed.",
-    dict(question_id=TEXT, purpose=TEXT, code={"type":"string","minLength":1},
+    dict(purpose=TEXT, code={"type":"string","minLength":1},
          files={"type":"array","items":{"type":"string", "maxLength": 1024}, "uniqueItems":True, "maxItems": 64}),
     optional=("files",),
 )
-for tool in (EXECUTE, *OBSERVE):
-    tool["input_schema"]["required"].remove("question_id")
-    tool["input_schema"]["properties"]["question_id"] = {"type": "string"}
 EXECUTE["input_schema"]["properties"]["intent"] = dict(
     enum=["exploration", "hypothesis_test", "environment", "documentation"],
     description="Use environment for runtime queries and documentation for installed software help. Both record "
@@ -86,7 +74,7 @@ OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_jso
 WRITE_MARKDOWN = schema(
     "write_markdown",
     "Append Markdown verbatim to this run's notebook. Optional evidence_ids link existing evidence in "
-    "cell metadata. Structured research notes are stored by write_research_notes.",
+    "cell metadata. Use write_research_notes to save research notes.",
     dict(markdown={**TEXT, "maxLength": 12000}, evidence_ids=REFS))
 WRITE_MARKDOWN["input_schema"]["required"] = ["markdown"]
 READ_NOTEBOOK = schema(
@@ -108,86 +96,32 @@ FINISH = schema(
 FINISH["input_schema"]["properties"]["interpretation"] = {
     **TEXT, "description": "Model-authored scientific interpretation as Markdown.",
 }
-NOTE_TYPES = ("methodology", "finding", "interpretation", "hypothesis", "counterevidence", "limitation")
+NOTE_TYPES = ("question", "observation", "methodology", "hypothesis", "finding", "interpretation",
+              "counterevidence", "limitation")
 MEMORY = schema(
     "read_memory",
-    "By default list a small index of questions and scientific notes. Select kind=analysis, evidence, "
-    "environment, or documentation to locate those records. Filters combine. Use Q, N, X, or E "
-    "references. Set detail=true for bounded excerpts. Use read_notebook for code and "
+    "By default list model-authored research notes. Filter by kind or query. Use N, X, or E references. "
+    "A record_id lists revisions; add version to select one revision. Set detail=true for bounded excerpts. "
+    "Use read_notebook for code and "
     "read_execution_output for R output. Offset counts matching records.",
-    dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
-                     kind={"enum": ["question", "analysis", "environment", "documentation", "evidence", *NOTE_TYPES]},
+    dict(record_id=TEXT, version={"type": "integer", "minimum": 1},
+                     kind={"enum": ["analysis", "environment", "documentation", "evidence", *NOTE_TYPES]},
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
-METHOD_TEXT = {**TEXT, "maxLength": 400}
-METHOD_REFS = {**REFS, "maxItems": 4}
-METHOD_SUPPORT = dict(observation_ids=METHOD_REFS, evidence_ids=METHOD_REFS)
-METHODOLOGY = dict(type="object", additionalProperties=False,
-                   required=["question_version", "estimand", "experimental_unit", "method", "rationale"],
-                   properties=dict(
-                       question_version={"type": "integer", "minimum": 1},
-                       estimand=METHOD_TEXT, experimental_unit=METHOD_TEXT, method=METHOD_TEXT,
-                       rationale=METHOD_TEXT, **METHOD_SUPPORT, documentation_ids=METHOD_REFS,
-                       skill_resources=dict(type="array", maxItems=4, items=dict(
-                           type="object", additionalProperties=False, required=["name", "path"],
-                           properties=dict(name={**TEXT, "maxLength": 64}, path={**TEXT, "maxLength": 256}))),
-                       assumptions=dict(type="array", maxItems=6, items=dict(
-                           type="object", additionalProperties=False, required=["assumption", "status"],
-                           properties=dict(assumption=METHOD_TEXT, **METHOD_SUPPORT,
-                                           status={"enum": ["unresolved", "verified", "contradicted"]}))),
-                       alternatives=dict(type="array", maxItems=4, items=METHOD_TEXT),
-                   ))
-HYPOTHESIS = dict(
-    type="object", additionalProperties=False, required=["question_version"],
-    properties=dict(
-        question_version={"type": "integer", "minimum": 1}, observation_ids=METHOD_REFS,
-        predictions=dict(type="array", maxItems=6, items=dict(
-            type="object", additionalProperties=False, required=["prediction_id", "prediction"],
-            properties=dict(
-                prediction_id={"type": "string", "pattern": "^[A-Za-z][A-Za-z0-9_-]{0,31}$"},
-                prediction=METHOD_TEXT,
-                relations=dict(type="array", maxItems=6, items=dict(
-                    type="object", additionalProperties=False, required=["evidence_id", "relation"],
-                    properties=dict(evidence_id=TEXT, relation={"enum": ["supports", "contradicts", "inconclusive"]}))),
-            ))),
-    ),
-)
-DISCOVERY = dict(
-    type="object", additionalProperties=False, required=["question_version"],
-    properties=dict(
-        question_version={"type": "integer", "minimum": 1},
-        hypothesis_ids=METHOD_REFS,
-        biological_significance=METHOD_TEXT,
-        evidence_status={"enum": ["insufficient", "preliminary"]},
-        uncertainty=METHOD_TEXT,
-        validation_status={"enum": ["proposed", "not_verifiable_with_current_data"]},
-        next_validation=METHOD_TEXT,
-        expected_information_value=METHOD_TEXT,
-    ),
-)
-NOTES = dict(type="array", items=dict(
+NOTES = dict(type="array", minItems=1, items=dict(
     type="object", additionalProperties=False, required=["kind", "text"],
-    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, question_id=TEXT, evidence_ids=REFS, note_id=TEXT,
-                    methodology=METHODOLOGY, hypothesis=HYPOTHESIS, discovery=DISCOVERY,
-                    status={"enum": ["active", "superseded", "abandoned"]}, reason=TEXT)),
+    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, evidence_ids=REFS, note_id=TEXT, reason=TEXT)),
     description=(
-        "Cite evidence that existed before the call. To revise a note, reuse its note_id and kind and supply "
-        "replacement content and a reason. Status defaults to active. Structured records use the current "
-        "question_version. Methodology observation_ids refer to environment executions and documentation_ids "
-        "to documentation executions. A verified or contradicted assumption requires its own observation or "
-        "evidence. Hypothesis revisions replace structured content and prediction IDs are stable across "
-        "revisions. Discovery records link supporting hypotheses and evidence by ID. "
-        "Retrieve the full record with read_memory."
+        "Write natural-language research notes. Optionally cite existing computational evidence. "
+        "To revise a note, provide its note_id, replacement kind and text, and a revision reason."
     ),
 )
 WRITE_NOTES = schema(
     "write_research_notes",
-    "Create or revise structured research notes independently of other tools.",
-    dict(notes={**NOTES, "minItems": 1}),
+    "Create or revise model-authored research notes.",
+    dict(notes=NOTES),
 )
-for tool in (PLAN, EXECUTE, *OBSERVE, FINISH):
-    tool["input_schema"]["properties"]["notes"] = NOTES
 
 
 def redact_credentials(value):
