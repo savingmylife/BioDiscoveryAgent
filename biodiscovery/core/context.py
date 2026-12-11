@@ -113,7 +113,7 @@ def research_replay_priorities(exchanges, feedback):
                 rank = 2 if record.get("partial_result") else 0
             elif technical:
                 rank = 0
-            elif name in {"read_execution_output", "read_artifact", "read_memory", "read_paper"}:
+            elif name in {"read_execution_output", "read_artifact", "read_memory"}:
                 rank = 3
             elif record.get("evidence_id"):
                 if record.get("execution_id") and "facts" in record:
@@ -279,8 +279,6 @@ def memory_summary(record, run_id, excerpt_limit):
         if kind == "evidence":
             entry["scope"] = body["scope"]
             source["evidence_id"] = key
-            if "literature" in record["tags"]:
-                entry["kind"] = "literature"
         entry["operation"] = body["operation"]
         entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
         if intent := body.get("request", {}).get("intent"):
@@ -592,10 +590,10 @@ class ResearchContext:
                 item["hypothesis"] = dict(question_version=hypothesis["question_version"], predictions=previews)
                 item["evidence_ids"] = list(dict.fromkeys(
                     item["evidence_ids"][:4] + [r["evidence_id"] for p in previews for r in p["relations"]]))
-            if methodology and (discovery := record["content"].get("discovery")):
+            if discovery := record["content"].get("discovery"):
                 item["discovery"] = {"question_version": discovery["question_version"], **{
                     field: discovery[field][:160]
-                    for field in ("novelty_status", "evidence_status", "uncertainty", "validation_status",
+                    for field in ("evidence_status", "uncertainty", "validation_status",
                                   "next_validation", "expected_information_value") if field in discovery
                 }}
                 item["evidence_ids"] = item["evidence_ids"][:4]
@@ -662,7 +660,7 @@ class ResearchContext:
                            "batching": "Calls run in order. Wait for feedback before using new IDs or results.",
                        },
                        evidence=self.public_facts(state, active, configured),
-                       literature_allowed=manifest.get("literature", False), limits=manifest["limits"],
+                       limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
         if skills is not None:
             context.update(skill_index=skills.index, guides=state["loaded"])

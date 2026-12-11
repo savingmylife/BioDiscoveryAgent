@@ -10,14 +10,12 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
 from .model import (
-    DOCUMENTATION, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, READ_PAPER, WRITE_MARKDOWN,
+    DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
 from .context import ResearchContext, memory_summary, prepare_context
-from ..literature import PAGE_STATUSES
-from .literature import LiteratureLibrary
 from .artifacts import view_file
 from .runtime import ApprovalRequired, digest, execution_status
 
@@ -59,21 +57,23 @@ def verify(memory, root, key):
     if record["kind"] != "evidence" or "verified" not in record["tags"]:
         raise ValueError("Expected a verified evidence ID")
     data = record["content"]
-    if execution_id := data.get("execution_id"):
-        execution = memory.read_memory(execution_id)
-        partial = "partial_output" in record["tags"]
-        expected_status = "code_error" if partial else "completed"
-        if (execution["kind"] != "analysis" or execution["status"] != expected_status
-                or bool(data.get("partial_result")) != partial
-                or bool(execution["content"].get("partial_result")) != partial
-                or (partial and (data.get("status") != "code_error" or data["facts"].get("error") is None
-                                 or not data.get("visible_output")))
-                or execution_id not in record["refs"]
-                or execution["content"].get("evidence_id") != key
-                or any(execution["content"].get(field) != data[field] for field in (
-                    "cell_id", "script", "artifact", "sha256",
-                ))):
-            raise IntegrityError("Evidence does not match its recorded execution")
+    execution_id = data.get("execution_id")
+    if not execution_id:
+        raise IntegrityError("Evidence is missing its recorded execution")
+    execution = memory.read_memory(execution_id)
+    partial = "partial_output" in record["tags"]
+    expected_status = "code_error" if partial else "completed"
+    if (execution["kind"] != "analysis" or execution["status"] != expected_status
+            or bool(data.get("partial_result")) != partial
+            or bool(execution["content"].get("partial_result")) != partial
+            or (partial and (data.get("status") != "code_error" or data["facts"].get("error") is None
+                             or not data.get("visible_output")))
+            or execution_id not in record["refs"]
+            or execution["content"].get("evidence_id") != key
+            or any(execution["content"].get(field) != data[field] for field in (
+                "cell_id", "script", "artifact", "sha256",
+            ))):
+        raise IntegrityError("Evidence does not match its recorded execution")
     path = root / data["artifact"]
     sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
     sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
@@ -95,9 +95,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     history_size = settings["history_items"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION]),
-                      MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE, READ_PAPER] if manifest.get("literature") else []),
+                      MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
                       FINISH, WRITE_MARKDOWN])
-    literature = LiteratureLibrary(root, memory) if manifest.get("literature") else None
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     for schema in schemas.values():
         schema["properties"]["independent"] = dict(
@@ -116,8 +115,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     image_bytes = runtime.limits.image_mb << 20
     schemas["read_execution_output"]["properties"]["limit"]["maximum"] = page_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
-    if literature is not None:
-        schemas["read_paper"]["properties"]["limit"]["maximum"] = min(page_size, 16000)
     # Advertise notes once; the validator still accepts notes on their original tools.
     tools = [
         {**tool, "input_schema": {**tool["input_schema"], "properties": {
@@ -423,17 +420,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     raise ValueError("Discovery requires kind=finding and the current question version")
                 if key and old["content"].get("question_id") not in {None, question_id}:
                     raise ValueError("A discovery revision must retain its original question")
-                literature = resolve_arguments(reference_state, {
-                    "evidence_ids": discovery.get("literature_ids", [])
-                })["evidence_ids"]
-                for eid in literature:
-                    source = verify_reference(state, eid)
-                    if source.get("operation") != "search_literature" or not source.get("facts", {}).get("records"):
-                        raise ValueError("literature_ids must cite retrieved bibliographic records")
-                if discovery.get("novelty_status") == "possible_increment" or "possible_increment" in discovery:
-                    if (discovery.get("novelty_status") != "possible_increment" or not literature
-                            or not discovery.get("possible_increment", "").strip()):
-                        raise ValueError("A possible increment requires a comparison and retrieved literature")
                 hypotheses = [resolve_reference(reference_state, value, "N")
                               for value in discovery.get("hypothesis_ids", [])]
                 if len(set(hypotheses)) != len(hypotheses):
@@ -448,9 +434,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                             or hypothesis_version not in {None, discovery["question_version"]}):
                         raise ValueError("Cite an active hypothesis for this question and version")
                     versions[nid] = row["version"]
-                discovery.update(literature_ids=literature, hypothesis_ids=hypotheses, hypothesis_versions=versions)
+                discovery.update(hypothesis_ids=hypotheses, hypothesis_versions=versions)
                 body["discovery"] = discovery
-                refs.extend([*literature, *hypotheses])
+                refs.extend(hypotheses)
             prepared.append((key, body, list(dict.fromkeys(refs)), status, reason))
         return prepared
 
@@ -473,7 +459,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def read_memory(state, args):
         category = args.get("kind")
         kind, tag = {
-            "question": ("hypothesis", "question"), "literature": ("evidence", "literature"),
+            "question": ("hypothesis", "question"),
             **{intent: ("analysis", intent) for intent in DISCOVERY_INTENTS},
             **{kind: ("research_note", kind) for kind in NOTE_TYPES},
         }.get(category, (category, None))
@@ -531,7 +517,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         args = {key: val for key, val in raw_args.items() if key not in {"notes", "independent"}}
         update = {}
         is_error = False
-        retrieval_failed = False
         png = None
         try:
             if redact_credentials(call) != call:
@@ -638,17 +623,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                       page_chars=page_size, image_bytes=image_bytes)
                 result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
                               artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
-            elif name == "search_literature":
-                result = literature.search(**args)
-                retrieval_failed = result["status"] not in PAGE_STATUSES
-                if (eid := result.get("evidence_id")) and eid not in state["evidence"]:
-                    update["evidence"] = [*state["evidence"], eid]
-                    runtime.notebook.record_literature(eid, result["facts"]["retrieval"])
-            elif name == "read_paper":
-                args.setdefault("limit", min(page_size, 4000))
-                result = literature.read_paper(**args)
-                for eid in result["evidence_ids"]:
-                    verify_reference(state, eid)
             elif name in runtime.operations or name in {"execute_r", "read_r_documentation"}:
                 documentation = name == "read_r_documentation"
                 if documentation:
@@ -785,7 +759,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update["last"] = log_reply(call, result, is_error, png)
         entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", ""))))[:240],
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
-                     error=is_error or retrieval_failed)
+                     error=is_error)
         if isinstance(model, ConfiguredModel):
             entry["call_id"] = call["id"]
         if isinstance(result, dict):
@@ -801,8 +775,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             else:
                 entry["message"] = result[:400]
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
-        if retrieval_failed:
-            entry.update(failure_kind="literature_failure", message=result["diagnostics"]["message"])
         update["history"] = [*state.get("history", []), entry][-history_size:]
         return update
 
@@ -837,7 +809,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         reply = action_update.pop("last")
                         update.update(action_update)
                         failure = update.get("history", [{}])[-1].get("failure_kind")
-                        if reply["result"]["is_error"] or failure == "literature_failure":
+                        if reply["result"]["is_error"]:
                             failed = True
                             r_state_uncertain |= failure in {"code_error", "output_restricted"}
                 replies.append(reply)

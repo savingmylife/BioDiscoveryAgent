@@ -9,7 +9,6 @@ from anthropic import APIConnectionError, APIResponseValidationError, Anthropic,
 from dotenv import load_dotenv
 
 from .prompts import research_prompt, snapshot_prompt, summary_prompt
-from ..literature import DATABASE_NAMES
 
 
 def schema(name, description, fields, *, optional=()):
@@ -67,30 +66,6 @@ READ = schema(
     "UUID or reference. Offset, limit and columns may be omitted to read the first bounded page.",
     dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
                    limit={"type":"integer","minimum":1}, columns=REFS), optional=("offset", "limit", "columns"))
-LITERATURE = schema(
-    "search_literature",
-    "Search authorized public bibliographic terms. Never send restricted study data, individual records or "
-    "research measurements. Without database, starts with PubMed and may try another database on service failure. "
-    "Use native syntax: PubMed supports Boolean operators and [Title/Abstract] field tags, Europe PMC supports "
-    "Boolean operators and TITLE_ABS: fields, and Semantic Scholar paper search accepts keywords or phrases. "
-    "Use next_cursor with the same query and limit. A cursor fixes its database even if database is omitted. "
-    "Read status, diagnostics and alternatives to distinguish zero hits from provider failure. PubMed returns "
-    "querytranslation, warninglist and errorlist when present. Paper IDs are usable after this tool returns.",
-    dict(query={"type": "string", "minLength": 2, "maxLength": 300},
-         limit={"type": "integer", "minimum": 1, "maximum": 5},
-         database={"enum": list(DATABASE_NAMES)},
-         cursor={"type": "string", "minLength": 1, "maxLength": 2048}),
-)
-LITERATURE["input_schema"]["required"] = ["query"]
-READ_PAPER = schema(
-    "read_paper",
-    "Read the bibliography, local abstract and evidence sources for a paper_id returned by search_literature. "
-    "Offset counts characters. Use next_offset for another abstract page. No external request is made.",
-    dict(paper_id={**TEXT, "pattern": "^paper-[0-9a-f]{24}$"},
-         offset={"type": "integer", "minimum": 0},
-         limit={"type": "integer", "minimum": 1, "maximum": 16000}),
-    optional=("offset", "limit"),
-)
 SKILL = schema(
     "load_skill",
     "Read an indexed methodological guide and list its reference materials and standalone scripts.",
@@ -141,8 +116,7 @@ MEMORY = schema(
     "references. Set detail=true for bounded excerpts. Use read_notebook for code and "
     "read_execution_output for R output. Offset counts matching records.",
     dict(record_id=TEXT, version={"type": "integer", "minimum": 1}, question_id=TEXT,
-                     kind={"enum": ["question", "analysis", "environment", "documentation", "evidence",
-                                    "literature", *NOTE_TYPES]},
+                     kind={"enum": ["question", "analysis", "environment", "documentation", "evidence", *NOTE_TYPES]},
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
                      limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
@@ -185,9 +159,6 @@ DISCOVERY = dict(
         question_version={"type": "integer", "minimum": 1},
         hypothesis_ids=METHOD_REFS,
         biological_significance=METHOD_TEXT,
-        novelty_status={"enum": ["unknown", "possible_increment"]},
-        possible_increment=METHOD_TEXT,
-        literature_ids=METHOD_REFS,
         evidence_status={"enum": ["insufficient", "preliminary"]},
         uncertainty=METHOD_TEXT,
         validation_status={"enum": ["proposed", "not_verifiable_with_current_data"]},
@@ -206,8 +177,8 @@ NOTES = dict(type="array", items=dict(
         "question_version. Methodology observation_ids refer to environment executions and documentation_ids "
         "to documentation executions. A verified or contradicted assumption requires its own observation or "
         "evidence. Hypothesis revisions replace structured content and prediction IDs are stable across "
-        "revisions. Discovery records link supporting hypotheses, evidence and retrieved literature by ID. "
-        "An empty search does not establish novelty. Retrieve the full record with read_memory."
+        "revisions. Discovery records link supporting hypotheses and evidence by ID. "
+        "Retrieve the full record with read_memory."
     ),
 )
 WRITE_NOTES = schema(
@@ -215,7 +186,7 @@ WRITE_NOTES = schema(
     "Create or revise structured research notes independently of other tools.",
     dict(notes={**NOTES, "minItems": 1}),
 )
-for tool in (PLAN, EXECUTE, *OBSERVE, LITERATURE, FINISH):
+for tool in (PLAN, EXECUTE, *OBSERVE, FINISH):
     tool["input_schema"]["properties"]["notes"] = NOTES
 
 

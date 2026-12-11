@@ -74,10 +74,6 @@ class ResearchNotebook:
         self.save()
         return dict(cell_id=cell.id, index=len(self.book.cells) - 1)
 
-    def record_literature(self, evidence_id, artifact):
-        self.book.metadata.setdefault("literature_evidence", {})[evidence_id] = artifact
-        self.save()
-
     def read_notebook(self, *, offset, limit, cell_id=None, source_budget):
         def describe(cell, index, source_offset, source_length):
             meta = cell.metadata

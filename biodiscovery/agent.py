@@ -23,7 +23,7 @@ from .core.workflow import IntegrityError, compile_graph, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
-              mode="trusted", limits=None, approve=None, literature=False, background="", constraints="",
+              mode="trusted", limits=None, approve=None, background="", constraints="",
               finalization_budget=None, summarize_on_budget_exhaustion=False):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
@@ -53,7 +53,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     manifest = dict(workflow="biodiscovery-v0", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
-                    background=background, constraints=constraints, literature=literature, skills_enabled=skills is not None,
+                    background=background, constraints=constraints, skills_enabled=skills is not None,
                     finalization_budget=finalization_budget,
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
@@ -216,7 +216,6 @@ def main(argv=None):
                    help=argparse.SUPPRESS)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
-    p.add_argument("--literature", action="store_true", help="Authorize public queries to the registered literature services")
     p.add_argument("--no-skills", action="store_true", help="Run without indexing Skills or offering Skill tools")
     defaults = Limits()
     for key, value in asdict(defaults).items():
@@ -241,7 +240,7 @@ def main(argv=None):
         report = run_study(args.dataset, args.output, goal, design, ConfiguredModel(), budget=args.budget,
                            kernel=args.kernel, mode=mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
-                           literature=args.literature, no_skills=args.no_skills,
+                           no_skills=args.no_skills,
                            finalization_budget=args.finalization_budget,
                            summarize_on_budget_exhaustion=args.summarize_on_budget_exhaustion)
     except (OSError, ValueError) as exc:

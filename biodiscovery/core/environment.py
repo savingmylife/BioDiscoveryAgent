@@ -1,5 +1,4 @@
-"""Model-facing catalog over the existing R, Skill, and literature interfaces."""
-from ..literature import DATABASE_NAMES
+"""Model-facing catalog over the existing R and Skill interfaces."""
 
 
 class ScientificEnvironment:
@@ -36,12 +35,4 @@ class ScientificEnvironment:
             catalog["skills"] = dict(index="skill_index", access=["load_skill", "read_skill_resource"],
                                      status="available", permission="Local indexed text only.")
             catalog.setdefault("know_how", []).append("skill_index")
-        if "search_literature" in by_name:
-            databases = by_name["search_literature"]["input_schema"]["properties"]["database"]["enum"]
-            catalog["external_services"] = [
-                dict(name=DATABASE_NAMES[key], access="search_literature", database=key, status="enabled",
-                     description="Published bibliographic records and abstracts.",
-                     permission="Public search terms only. Service reachability is checked on use.")
-                for key in databases]
-            catalog.setdefault("data_resources", {})["literature"] = "external_services"
         return catalog
