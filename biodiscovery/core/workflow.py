@@ -11,7 +11,8 @@ from langgraph.graph import END, START, StateGraph
 
 from .model import (
     DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
-    SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
+    SKILL, SKILL_RESOURCE, THINKING_BLOCK_TYPES, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
+    ThinkingReplayRejected,
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
@@ -110,6 +111,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     references = {"X": [], "N": []}
     offered = {tool["name"] for tool in tools}
     artifact_labels = {}
+    thinking_by_turn = {}
 
     def budget_end(reason):
         return dict(status="BUDGET_EXHAUSTED", reason=reason)
@@ -200,9 +202,21 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         configured = isinstance(model, ConfiguredModel)
         output_tokens = state.get("retry_output_tokens") or model_settings["output_tokens"]
         context = context_builder.build(state, configured, tools, research_budget - state["calls"])
-        # Compaction is for this request. Only apply appends completed exchanges to the checkpoint.
+        # Rebuild the native response in the request view; the checkpoint contains public blocks.
+        request_state = state
+        if thinking_by_turn:
+            exchanges = []
+            for exchange in state.get("exchanges", []):
+                native = thinking_by_turn.get(exchange.get("turn"))
+                if native:
+                    public = iter(exchange["blocks"])
+                    blocks = [native[i] if i in native else next(public)
+                              for i in range(len(exchange["blocks"]) + len(native))]
+                    exchange = {**exchange, "blocks": blocks}
+                exchanges.append(exchange)
+            request_state = {**state, "exchanges": exchanges}
         context, exchanges, _ = prepare_context(
-            context, state, tools, settings["context_chars"], model_settings["context_tokens"],
+            context, request_state, tools, settings["context_chars"], model_settings["context_tokens"],
             output_tokens, configured=configured,
             project=lambda candidate, history: public_references(state, candidate, history),
         )
@@ -238,7 +252,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 audit("driver_action", dict(content=response.blocks, usage=response.usage,
                                             stop_reason=response.stop_reason))
             actions, usage = response.calls, response.usage
-            if not response.blocks or any(not isinstance(block, dict) or block.get("type") not in {"text", "tool_use"}
+            allowed = {"text", "tool_use", *THINKING_BLOCK_TYPES} if configured else {"text", "tool_use"}
+            if not response.blocks or any(not isinstance(block, dict) or block.get("type") not in allowed
                                           for block in response.blocks) or any(
                 not isinstance(call, dict) or call.get("type") != "tool_use"
                 or not isinstance(call.get("id"), str) or not call["id"].strip()
@@ -262,7 +277,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     update["exchanges"] = [*state.get("exchanges", []), incomplete_exchange]
             error_type = type(error).__name__
             if not retryable_request(error):
-                return dict(update, status="FAILED", reason=f"Model request failed ({error_type})",
+                reason = str(error) if isinstance(error, ThinkingReplayRejected) else f"Model request failed ({error_type})"
+                return dict(update, status="FAILED", reason=reason,
                             stop_phase="model_request", error_type=error_type)
             retries = state.get("request_retries", 0)
             if attempt >= research_budget or retries >= model_settings["retries"]:
@@ -276,8 +292,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                              "Request complete tool calls with shorter code or fewer actions if needed.")
             return dict(update, request_retries=retries + 1, request_feedback=feedback,
                         retry_output_tokens=output_tokens)
+        native = {i: block for i, block in enumerate(response.blocks) if block["type"] in THINKING_BLOCK_TYPES}
+        if native:
+            thinking_by_turn[attempt] = native
         update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
-                      response_blocks=response.blocks, stop_reason=response.stop_reason, response_ready=True,
+                      response_blocks=[block for i, block in enumerate(response.blocks) if i not in native],
+                      stop_reason=response.stop_reason, response_ready=True,
                       request_retries=0, request_feedback="", retry_output_tokens=0)
         return update
 
@@ -620,10 +640,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         requires_stable_r = {"execute_r", "read_r_documentation", "finish", *runtime.operations}
         blocks = state["response_blocks"]
         try:
-            for block in blocks:
-                if block["type"] == "text":
-                    continue
-                call = block
+            for call in state["actions"]:
                 if update.get("status"):
                     reply = log_reply(call, "Skipped after a terminal action.", True)
                 elif failed and (call["input"].get("independent") is not True

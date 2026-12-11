@@ -124,7 +124,10 @@ WRITE_NOTES = schema(
 )
 
 
-def redact_credentials(value):
+THINKING_BLOCK_TYPES = {"thinking", "redacted_thinking"}
+
+
+def redact_credentials(value, *, opaque_blocks=()):
     """Remove exact configured API credentials from model payloads and traces."""
     secrets = {os.environ[key] for key in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN")
                if os.getenv(key)}
@@ -133,6 +136,8 @@ def redact_credentials(value):
 
     def clean(item):
         if isinstance(item, dict):
+            if id(item) in opaque_blocks:
+                return item
             return {clean(key): clean(content) for key, content in item.items()}
         if isinstance(item, list):
             return [clean(content) for content in item]
@@ -148,7 +153,7 @@ def append_trace(path, event):
     """Record application payloads without reasoning, transport headers or inline images."""
     def clean(value):
         if isinstance(value, dict):
-            if value.get("type") in {"thinking", "redacted_thinking"}:
+            if value.get("type") in THINKING_BLOCK_TYPES:
                 return {"type": value["type"], "omitted": True}
             if value.get("type") == "base64" and isinstance(value.get("data"), str):
                 return {"type": "base64", "media_type": value.get("media_type"),
@@ -206,8 +211,8 @@ class ModelResponse:
     @classmethod
     def from_message(cls, message):
         fields = {"text": {"type", "text"}, "tool_use": {"type", "id", "name", "input"}}
-        blocks = [block.model_dump(include=fields[block.type], mode="json")
-                  for block in message.content if block.type in fields]
+        blocks = [block.model_dump(include=fields.get(block.type), mode="json", exclude_unset=True)
+                  for block in message.content if block.type in fields or block.type in THINKING_BLOCK_TYPES]
         blocks = [redact_credentials(block) if block["type"] == "text" else block for block in blocks]
         return cls(blocks, message.usage.model_dump() if message.usage else None,
                    message.stop_reason)
@@ -232,6 +237,10 @@ class ModelProtocolError(ValueError):
         self.usage = usage
         self.truncated = truncated
         self.response = response
+
+
+class ThinkingReplayRejected(ValueError):
+    """The gateway rejected a request that included native thinking history."""
 
 
 def retryable_request(error):
@@ -259,7 +268,8 @@ class ConfiguredModel:
         response = ModelResponse.from_message(self._request(payload, audit))
         if (response.stop_reason not in {"tool_use", "end_turn"}
                 or response.stop_reason == "tool_use" and not response.calls
-                or not (response.calls or any(block.get("text", "").strip() for block in response.blocks))):
+                or not (response.calls or any(block["type"] == "text" and block["text"].strip()
+                                              for block in response.blocks))):
             raise ModelProtocolError(f"Expected a complete public response; stop={response.stop_reason}",
                                      response.usage, truncated=response.stop_reason == "max_tokens", response=response)
         return response
@@ -279,14 +289,23 @@ class ConfiguredModel:
         return text, usage
 
     def _request(self, payload, audit):
-        payload = redact_credentials(payload)
+        # Native assistant history is opaque, including signatures and extension fields.
+        thinking = {id(block) for message in payload["messages"]
+                    if message["role"] == "assistant" and isinstance(message["content"], list)
+                    for block in message["content"] if block["type"] in THINKING_BLOCK_TYPES}
+        payload = redact_credentials(payload, opaque_blocks=thinking)
         if audit:
             audit("request", payload)
         try:
             msg = self.client.messages.create(**payload)
         except Exception as exc:
+            status = getattr(exc, "status_code", None)
             if audit:
-                audit("request_error", {"type": type(exc).__name__, "status": getattr(exc, "status_code", None)})
+                audit("request_error", {"type": type(exc).__name__, "status": status})
+            if thinking and status in {400, 422}:
+                raise ThinkingReplayRejected(
+                    f"Gateway rejected a request with native thinking history (HTTP {status})."
+                ) from None
             raise
         if audit:
             audit("response", msg.model_dump(mode="json", exclude_unset=True))

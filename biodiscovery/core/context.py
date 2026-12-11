@@ -4,7 +4,7 @@ import os
 import re
 
 from .environment import ScientificEnvironment
-from .model import request_messages
+from .model import THINKING_BLOCK_TYPES, request_messages
 from .prompts import research_prompt
 
 
@@ -208,6 +208,11 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         if base is None:
             selected[latest] = archive_preview(exchanges[latest], offered)
             base = fit_seed(selected)
+        if base is None and exchanges[latest]["replies"] and any(
+            block["type"] in THINKING_BLOCK_TYPES for block in exchanges[latest]["blocks"]
+        ):
+            # Continuing a tool response requires its native exchange, including thinking.
+            return None, [], len(exchanges)
     if base is None:
         selected = dict(required)
         base = fit_seed(selected)
