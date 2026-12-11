@@ -95,7 +95,7 @@ def compact_replay(exchange, offered, *, aged=True, newer_r=False, pressure=Fals
     return {**exchange, "replies": replies} if any(a is not b for a, b in zip(replies, exchange["replies"])) else exchange
 
 
-def research_replay_priorities(exchanges, feedback, active_failures):
+def research_replay_priorities(exchanges, feedback):
     """Rank whole batches by their most valuable reply, with chronological ties."""
     priorities = []
     latest_analysis = latest_success = None
@@ -109,7 +109,7 @@ def research_replay_priorities(exchanges, feedback, active_failures):
             if not error:
                 latest_success = index
             if error:
-                rank = 2 if record.get("execution_id") in active_failures or record.get("partial_result") else 0
+                rank = 2 if record.get("partial_result") else 0
             elif technical:
                 rank = 0
             elif name in {"read_execution_output", "read_artifact", "read_memory", "read_paper"}:
@@ -137,9 +137,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
     if configured:
         if context["phase"] == "research":
             feedback = [replay_feedback(exchange) for exchange in exchanges]
-            active_failures = {failure["execution_id"]
-                               for failure in context.get("execution_recovery", {}).get("failures", [])}
-            priorities = research_replay_priorities(exchanges, feedback, active_failures)
+            priorities = research_replay_priorities(exchanges, feedback)
             calls = state.get("calls", 0)
             # An intervening R call can mutate bindings even if it reports an error.
             latest_r = max((exchange["turn"] for exchange in exchanges if "turn" in exchange
@@ -243,9 +241,6 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         elif routine is not None:
             notes.pop(routine)
             omit("research_notes")
-        elif "recent_recovery" in context:
-            context.pop("recent_recovery")
-            context["recovery_in_records"] = True
         elif (note := next((item for item in notes if len(item["text"]) > 160), None)) is not None:
             note.update(text=note["text"][:160], truncated=True)
         else:
@@ -716,12 +711,6 @@ class ResearchContext:
             context["recent_guide"] = {key: value for key, value in guide.items() if key != "turn"}
         if state.get("request_feedback"):
             context["request_feedback"] = state["request_feedback"]
-        if state.get("recovery"):
-            context["execution_recovery"] = state["recovery"]
-        if (episodes := state.get("recovery_episodes")) and episodes[-1].get("ended_by") == "local_recovery_limit":
-            episode = episodes[-1]
-            if state["calls"] - episode["ended_turn"] < 2:
-                context["recent_recovery"] = episode
         if self.reserved:
             context["reserved_finalization_calls"] = self.reserved
         return context

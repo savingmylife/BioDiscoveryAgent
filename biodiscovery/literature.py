@@ -452,7 +452,3 @@ class LiteratureSearch:
                                filter="Excluded journals starting with Frontiers and conference or abstract supplements "
                                       "from retrieved page"))
         return finish(page)
-
-
-def search_literature(query: str, limit: int = 10, cursor: str | None = None, *, database: str | None = None):
-    return LiteratureSearch().search(query, limit, cursor, database=database)

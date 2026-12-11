@@ -29,4 +29,3 @@ python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --use-conf
 | `biodiscovery/core/notebook.py`、`artifacts.py` | 执行记录、产物归档和分页读取 |
 | `biodiscovery/core/skills.py`、`skills/` | Skill 索引及按需加载 |
 | `biodiscovery/memory.py`、`biodiscovery/literature.py`、`biodiscovery/core/literature.py` | SQLite 记忆、文献适配器和运行内归档 |
-| `scripts/literature_experiment.py` | 独立文献实验入口 |

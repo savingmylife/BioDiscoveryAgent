@@ -148,8 +148,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                                       if item["status"] in {"investigating", "unresolved"}],
                       returned_proposal=returned, last_review=last_review, evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
-                      cleanup_error=cleanup_error, execution_recovery=state.get("recovery", {}),
-                      recovery_episodes=state.get("recovery_episodes", []), reference_ids=state.get("reference_ids", {}),
+                      cleanup_error=cleanup_error, reference_ids=state.get("reference_ids", {}),
                       **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
         if state["stage"] == "finalization" and not proposal and report["status"] in {"BUDGET_EXHAUSTED", "PARTIAL"}:

@@ -10,7 +10,7 @@ from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
 from .model import (
-    ABANDON, DOCUMENTATION, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, READ_PAPER, REVIEW, WRITE_MARKDOWN,
+    DOCUMENTATION, EXECUTE, FINISH, LITERATURE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, PLAN, READ, READ_NOTEBOOK, READ_PAPER, REVIEW, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
@@ -36,8 +36,6 @@ class State(TypedDict, total=False):
     response_blocks: list
     response_ready: bool
     stop_reason: str | None
-    recovery: dict
-    recovery_episodes: list
     request_retries: int
     request_feedback: str
     retry_output_tokens: int
@@ -99,7 +97,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     research_budget = total_budget - reserved
     history_size = settings["history_items"]
     tools = deepcopy([PLAN, *([SKILL, SKILL_RESOURCE] if skills is not None else []),
-                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION, ABANDON]),
+                      *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION]),
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK, *([LITERATURE, READ_PAPER] if manifest.get("literature") else []),
                       FINISH, WRITE_MARKDOWN, REVIEW])
     literature = LiteratureLibrary(root, memory) if manifest.get("literature") else None
@@ -142,8 +140,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         result = dict(status="BUDGET_EXHAUSTED", reason=reason)
         if reserved and not state.get("proposal"):
             result["stage"] = "finalization"
-        if (recovery := state.get("recovery")) and recovery.get("started_turn"):
-            result["recovery"] = dict(recovery, status="failed", ended_by="request_budget")
         return result
 
     def short_reference(keys, key, prefix):
@@ -177,8 +173,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 if len(set(refs)) != len(refs):
                     raise ValueError("Duplicate evidence references resolve to the same ID")
                 args[field] = refs
-        if "recovery" in args:
-            args["recovery"] = resolve_arguments(state, dict(args["recovery"]))
         if "claims" in args:
             args["claims"] = [resolve_arguments(state, dict(claim)) for claim in args["claims"]]
         return args
@@ -227,18 +221,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
 
     def available(state):
         unavailable = {"write_markdown", "propose_finish"} if state["stage"] == "critic" else {"review"}
-        if not state.get("recovery"):
-            unavailable.add("abandon_recovery")
         return [tool for tool in tools if tool["name"] not in unavailable]
-
-    def recovery_target(state, execution_id, *, include_exhausted=False):
-        recovery = state.get("recovery") or {}
-        if not recovery and include_exhausted:
-            episodes = state.get("recovery_episodes", [])
-            if episodes and episodes[-1].get("ended_by") == "local_recovery_limit":
-                recovery = episodes[-1]
-        return next((attempt for attempt in recovery.get("failures", [])
-                     if attempt["execution_id"] == execution_id), None)
 
     context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs)
 
@@ -246,19 +229,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         budget = request_limit(state)
         if state["calls"] >= budget:
             return budget_end(state, "Model request budget exhausted; findings and open questions retained")
-        recovery = state.get("recovery", {})
-        if state["stage"] != "critic" and recovery.get("started_turn") and state["calls"] - recovery["started_turn"] >= 3:
-            question_ids = dict.fromkeys(item["question_id"] for item in recovery["failures"]
-                                         if item.get("question_id"))
-            unresolved = [key for key in question_ids
-                          if memory.read_memory(key)["content"]["status"] in {"investigating", "unresolved"}]
-            episode = dict(recovery, status="failed", ended_by="local_recovery_limit", ended_turn=state["calls"],
-                           unresolved_question_ids=unresolved,
-                           action="The local recovery window ended. The R session remains available. "
-                                  "Choose whether to keep repairing, try another method, set the question aside, "
-                                  "or investigate another question.")
-            update = dict(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
-            return {**update, **request_decision({**state, **update}, budget)}
         return request_decision(state, budget)
 
     def request_decision(state, budget):
@@ -654,13 +624,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 limit = args.get("limit", page_size if cell_id else 8)
                 result = runtime.notebook.read_notebook(cell_id=cell_id, offset=args.get("offset", 0),
                                                         limit=limit, source_budget=page_size)
-            elif name == "abandon_recovery":
-                target = recovery_target(reference_state, args["execution_id"])
-                if target is None:
-                    raise ValueError("Use a failed execution from execution_recovery to abandon the analysis")
-                episode = dict(state["recovery"], status="abandoned", target=target, reason=args["reason"])
-                update.update(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
-                result = dict(status="abandoned", execution_id=target["execution_id"])
             elif name == "read_execution_output":
                 try:
                     execution = memory.read_memory(args["execution_id"])
@@ -729,17 +692,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 key = args.get("question_id")
                 if key and key not in state["questions"]:
                     raise ValueError("Unknown research question")
-                if recovery_action := args.get("recovery"):
-                    if discovery and (args["intent"] != "environment" or recovery_action["action"] == "resume"):
-                        raise ValueError("Use environment for diagnosis or validation, and an analysis intent to resume recovery.")
-                    linked_failure = recovery_target(reference_state, recovery_action["execution_id"],
-                                                     include_exhausted=True)
-                    if linked_failure is None:
-                        raise ValueError("Use a failed execution from execution_recovery")
-                    if key and linked_failure["question_id"] and key != linked_failure["question_id"]:
-                        raise ValueError("Use the original question reference for this recovery attempt")
-                    if not key and linked_failure["question_id"]:
-                        key = args["question_id"] = linked_failure["question_id"]
                 question_refs = [key] if key else []
                 tags = ["execution_started"]
                 if discovery:
@@ -786,10 +738,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result = dict(status=status, intent=args["intent"], execution_id=op, cell_id=record["cell_id"],
                                   observation_scope="at_execution", facts=record["facts"])
                     is_error = status == "code_error"
+                    if is_error and name == "execute_r":
+                        result["note"] = "The R session may contain partial assignments."
                 elif record["facts"].get("error") is not None and not record.get("partial_result"):
                     memory.update_memory(op, dict(status="code_error", content=dict(request=args, **record)),
                                          "R returned an ordinary error")
-                    result = dict(status="code_error", execution_id=op, **record["facts"], note="State may include partial assignments; repair the code.")
+                    result = dict(status="code_error", execution_id=op, **record["facts"],
+                                  note="The R session may contain partial assignments.")
                     is_error = True
                 elif name == "execute_r" and not record["visible_output"]:
                     memory.update_memory(op, dict(status="no_visible_output", content=dict(request=args, **record)),
@@ -926,47 +881,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
         if retrieval_failed:
             entry.update(failure_kind="literature_failure", message=result["diagnostics"]["message"])
-        analysis = args.get("intent") not in DISCOVERY_INTENTS
-        if name == "execute_r" and isinstance(result, dict) and (analysis or args.get("recovery")):
-            recovery = state.get("recovery", {})
-            if not recovery and args.get("recovery"):
-                recovery = dict(failures=[linked_failure])
-            if recovery:
-                action = args.get("recovery", {}).get("action", "diagnose")
-                target = args.get("recovery", {}).get("execution_id", recovery["failures"][0]["execution_id"])
-                step = dict(action=action, target_execution_id=target, execution_id=result["execution_id"],
-                            status=result["status"], evidence_id=result.get("evidence_id"))
-                recovery = dict(recovery, attempts=[*recovery.get("attempts", []), step],
-                                status={"diagnose": "diagnosing", "validate": "repair_validation",
-                                        "resume": "resuming"}[action])
-                if args.get("recovery") and not recovery.get("started_turn"):
-                    recovery["started_turn"] = max(1, state["calls"] - 1)
-                update["recovery"] = recovery
-            if analysis and result.get("status") == "code_error":
-                error = str(result.get("facts", result).get("error", ""))[:400]
-                prior = recovery.get("failures", [])
-                attempt = dict(execution_id=result["execution_id"], error=error, purpose=args["purpose"][:240],
-                               turn=state["calls"], code_sha256=sha256(args["code"].encode("utf-8")).hexdigest(),
-                               question_id=args.get("question_id"))
-                failures = [*prior, attempt]
-                update["recovery"] = dict(recovery, consecutive=recovery.get("consecutive", 0) + 1, failures=failures,
-                                          repeated=any(item["error"] == error for item in prior),
-                                          started_turn=recovery.get("started_turn") or (
-                                              state["calls"] if recovery.get("consecutive", 0) else None),
-                                          status="analysis_failed" if not recovery.get("started_turn")
-                                          and not recovery.get("consecutive") else recovery["status"])
-                if update["recovery"]["started_turn"]:
-                    if not recovery.get("started_turn"):
-                        update["recovery"]["status"] = "diagnosing"
-                    update["recovery"]["action"] = (
-                        "Continue in the current session or move to another question. "
-                        "Recovery annotations are optional; use resume to associate a new result explicitly.")
-            elif analysis and recovery and not is_error:
-                update["recovery"]["consecutive"] = 0
-                if action == "resume" and result.get("evidence_id"):
-                    episode = dict(recovery, status="recovered", target=linked_failure,
-                                   resolution_execution_id=result["execution_id"], resolution_evidence_id=result["evidence_id"])
-                    update.update(recovery={}, recovery_episodes=[*state.get("recovery_episodes", []), episode])
         update["history"] = [*state.get("history", []), entry][-history_size:]
         return update
 

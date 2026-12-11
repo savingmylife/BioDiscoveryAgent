@@ -50,14 +50,6 @@ EXECUTE["input_schema"]["properties"]["intent"] = dict(
     enum=["exploration", "hypothesis_test", "environment", "documentation"],
     description="Use environment for runtime queries and documentation for installed software help. Both record "
                 "execution and output without registering scientific evidence.")
-EXECUTE["input_schema"]["properties"]["recovery"] = dict(
-    type="object", additionalProperties=False, required=["action", "execution_id"],
-    properties=dict(action={"enum": ["diagnose", "validate", "resume"]}, execution_id=TEXT),
-    description="Relate this execution to a failed analysis by execution reference. Use diagnose to investigate, "
-                "validate to check a repair, or resume to rerun the analysis or produce its result with an "
-                "alternative method. Use environment intent for environment checks with diagnose or validate. Use "
-                "an analysis intent for resume. Only a resumed analysis with new recorded evidence can close "
-                "recovery as successful.")
 DOCUMENTATION = schema(
     "read_r_documentation",
     "Read local R help for a package and topic as text, including the installed version and lookup "
@@ -68,10 +60,6 @@ DOCUMENTATION = schema(
         topic={"type": "string", "maxLength": 160, "pattern": r"^[ -~]+$"},
     ),
 )
-ABANDON = schema(
-    "abandon_recovery",
-    "Close recovery for a failed analysis and record why it was abandoned.",
-    dict(execution_id=TEXT, reason=TEXT))
 READ = schema(
     "read_artifact",
     "Read a CSV/TSV page, text/JSON excerpt or actual PNG from an earlier execution. Identify the file "

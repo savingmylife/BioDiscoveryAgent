@@ -81,6 +81,3 @@ class Memory:
             AND version=(SELECT MAX(version) FROM records WHERE id=r.id)
             ORDER BY rowid DESC LIMIT 1""", (json.dumps(content, allow_nan=False),)).fetchone()
         return dict(row) if row else None
-
-    def list_memory(self, kind=None, limit=20):
-        return self.search_memory(kind=kind, limit=limit)
