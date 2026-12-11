@@ -1,4 +1,4 @@
-# BioDiscoveryAgent V2 核心架构
+# BioDiscoveryAgent V0 核心架构
 
 > 自主科研重构以 `10cb0af` 为基准。行为和验收范围以源码、测试及真实运行记录为准。
 
@@ -38,20 +38,20 @@ flowchart TD
 | 模块 | 目标职责 | 现有主要位置 |
 | --- | --- | --- |
 | CLI / Lifecycle | 校验输入、创建 run、启动 Runtime、运行图、统一结束状态与资源释放 | `biodiscovery/agent.py` |
-| Controller / Graph | 管理工具权限、状态、预算、调用和结果路由；不决定科研方法 | `biodiscovery/v2/workflow.py` |
-| Research Context | 构建请求视图、整理科研记录、成对裁剪交互并估算模型输入 | `biodiscovery/v2/context.py` |
-| Scientific Environment | 合并本轮已注册的科研工具、软件、方法说明、Skills 及数据资源，生成可选建议 | `biodiscovery/v2/environment.py` |
-| Model Gateway | 模型配置、单轮请求、工具 schema、响应解析、使用量和诊断日志 | `biodiscovery/v2/model.py` |
-| Runtime | 持久化 R 会话、实际代码执行、捕获输出、错误和文件；不自动开展科研分析 | `biodiscovery/v2/runtime.py` |
-| Notebook | 记录真实执行、显式科研决策和结果解释，增量持久化 | `biodiscovery/v2/notebook.py` |
-| Skill | 索引、按需加载专业知识及资源 | `biodiscovery/v2/skills.py`、`skills/` |
-| Artifacts / Evidence | 保存真实产物、有界读取、来源及完整性核验 | `biodiscovery/v2/artifacts.py`、`workflow.py` 中的 `verify` |
-| Scientific Memory | 保存可检索、可修订的科研问题、发现、解释、假设和反证 | `biodiscovery/memory.py`（保留 V1 接口兼容） |
+| Controller / Graph | 管理工具权限、状态、预算、调用和结果路由；不决定科研方法 | `biodiscovery/core/workflow.py` |
+| Research Context | 构建请求视图、整理科研记录、成对裁剪交互并估算模型输入 | `biodiscovery/core/context.py` |
+| Scientific Environment | 提供已注册工具、R 软件索引、Skill 与数据资源入口 | `biodiscovery/core/environment.py` |
+| Model Gateway | 模型配置、单轮请求、工具 schema、响应解析、使用量和诊断日志 | `biodiscovery/core/model.py` |
+| Runtime | 持久化 R 会话、实际代码执行、捕获输出、错误和文件；不自动开展科研分析 | `biodiscovery/core/runtime.py` |
+| Notebook | 记录真实执行、显式科研决策和结果解释，增量持久化 | `biodiscovery/core/notebook.py` |
+| Skill | 索引、按需加载专业知识及资源 | `biodiscovery/core/skills.py`、`skills/` |
+| Artifacts / Evidence | 保存真实产物、有界读取、来源及完整性核验 | `biodiscovery/core/artifacts.py`、`workflow.py` 中的 `verify` |
+| Scientific Memory | 保存可检索、可修订的科研问题、发现、解释、假设和反证 | `biodiscovery/memory.py` |
 | Literature | 经授权检索真实书目 | `biodiscovery/literature.py` |
-| Isolation | 管理权限与计算资源边界 | `biodiscovery/v2/isolation.py` |
+| Isolation | 管理权限与计算资源边界 | `biodiscovery/core/isolation.py` |
 | Critic / Report | 依据实际证据评审，保留研究局限及终止原因 | `workflow.py`、`agent.py` |
 
-模块职责优先于目录形式。允许必要的跨模块修改、拆分过度耦合逻辑和删除明确冗余的 V2 实现；不为表格中的每个职责强制新建文件，不迁移无关 V1 代码。
+模块职责优先于目录形式。按任务范围调整模块，复用现有实现。
 
 ## 3. 运行生命周期与自主科研循环
 
@@ -61,7 +61,7 @@ flowchart TD
 
 通用 RDS 路径启动一个 R Kernel，加载 `obj` 和 `design`，验证对象类型、记录实际环境及随机种子。必要技术检查不属于科研分析。数据在整个 run 中保持同一会话，变量跨 cell 持续存在。
 
-**默认不执行 `initial_observation.R`，不主动读取 metadata 字段、维度、组别、细胞组成、表达矩阵或其他科研摘要后发送给模型。** 已有 initial observation 实现可保留为独立、可选的数据概况参考，不是启动依赖，不为它增加专用必经工具。历史 trusted 路径的有限元数据能力与此分开说明。
+RDS 初始化加载对象和设计。模型通过当前会话按需查询 metadata、细胞组成与表达。trusted 模式提供有限的元数据工具。
 
 第一轮模型请求包含用户授权提供给模型的研究目标、背景、约束、已知设计声明（不含私密原始标识）、运行时类型、`obj` / `design` 访问说明、可用工具、能力索引和剩余预算。R 会话启动后提供简短的版本、平台和进程资源摘要，对象绑定说明不依赖预生成数据摘要。
 
@@ -97,25 +97,28 @@ flowchart TD
 | `set_question` | `operation`、问题、理由、状态、问题 ID（更新时必填） | 用 `create` 创建，用 `update` 和原 ID 修订科学问题，不触发固定分析 |
 | `read_memory` | 可选 `record_id`, `version`, `question_id`, `kind`, `query`, `offset`, `limit` | 查询当前 run 的科研记录。按 ID 默认返回修订历史，否则取各记录的最新版本。分页返回摘要、来源和下一偏移 |
 | `write_research_notes` | `notes` | 独立记录或修订科研笔记，使用同一套证据校验和版本记录 |
-| `search_literature` | `query`、`limit`、可选 `database` 与 `cursor` | 用户授权后按模型选择查询 Europe PMC（默认）、PubMed E-utilities 或 Semantic Scholar |
+| `search_literature` | `query`，可选 `limit`、`database`、`cursor` | 检索已授权的公开主题。未指定库时优先 PubMed，服务不可用时可尝试 Europe PMC、Semantic Scholar |
+| `read_paper` | `paper_id`，可选 `offset`、`limit` | 从本次运行的归档读取单篇书目、摘要分页、检索来源与页级证据引用 |
 | `propose_finish` | 状态、结果类别、解释、局限、证据 ID、可选 `request_review` | 结束并记录未评审解释，或请求 Critic 评审 |
 | `review` | `decision`, `reason` | 接受或要求重新分析，控制器处理预算与状态 |
 
 trusted 路径仅允许既有可信元数据计算（`inspect_design`、`compare_yield`）及适用非计算工具，不提供自由 R 执行。H5AD 维持当前范围。
 
-文献检索使用公开检索词。翻页时使用同一数据库和查询词，并传入上页的 `next_cursor`。期刊和标题过滤适用于三个数据库，原始命中数和分页位置在过滤前确定。统一记录保留 DOI、PMID、摘要及数据库来源。运行内 DOI 或 PMID 重复命中的页面仍归档，重复条目指向既有证据 ID。
+文献检索使用公开检索词。翻页时复用原查询、页长和返回的 `next_cursor`。游标绑定实际数据库。显式指定数据库的调用和分页调用不自动切换。每个 HTTP 端点最多尝试两次，重试受时间预算、退避上限和 `Retry-After` 约束。不可用的服务进入本次运行的冷却期。检索反馈区分零命中、限流、服务不可用、非法查询、连接和解析错误，保留 PubMed 查询翻译与警告。结构化检索失败沿用批次依赖保护，允许显式标记为独立的工具继续运行。
+
+成功页和零命中页使用 SQLite 检索索引和原始 JSON 归档，缓存以实际数据库、查询、页长和游标为键。`literature_requests.jsonl` 记录 HTTP 尝试、切换、冷却和缓存命中。原始命中数和分页位置在期刊及标题过滤前确定。DOI、PMID 和提供方标识用于关联论文。重复页仍归档且引用已有证据。论文 ID 可通过 `read_paper` 从本地重读摘要，证据 ID 仍标识检索页。独立实验入口为 `python -m scripts.literature_experiment`。
 
 模型可用 `write_research_notes` 独立记录或修订，也可在计划执行的科研行动中附带可选的 `notes`。每条说明包含类型（发现、解释、假设、反证、局限）、简洁文本、可选问题 ID 和支持证据 ID。只引用本次行动之前已存在的证据；无证据的假设明确标记。Controller 验证后存为版本化科研记录。模型按叙事需要自行撰写 Notebook 正文，Controller 不自动复制结构化笔记。
 
 ### 4.2 上下文构建
 
-V2 系统提示词、总结提示词、运行环境说明和工具描述由 `biodiscovery/v2/prompts/` 下的 Markdown 管理。启动新进程时读取文本，工具结构和动态上下文仍由 Python 构建。每次运行在 `prompts/<sha256>.json` 中保存实际使用的静态提示词及工具定义，`model_turns.jsonl` 的请求事件用 `prompt_sha256` 引用它。相同配置共用快照，研究数据、工具结果和 Skill 正文不写入提示词快照。
+科研请求的 System Prompt 直接使用 `biodiscovery/core/prompts/Prompts.md` 全文。Critic 和 Summary 使用 `phases.md` 中各自的阶段指令。工具接口说明随 Schema 声明，运行契约和环境信息随请求上下文提供。每次运行在 `prompts/<sha256>.json` 中保存实际使用的静态提示词及工具定义，`model_turns.jsonl` 的请求事件用 `prompt_sha256` 引用它。相同配置共用快照，研究数据、工具结果和 Skill 正文不写入提示词快照。
 
 每轮稳定提供：研究目标/背景/约束、获准发送的设计声明、运行时与对象绑定、工具和剩余预算。动态提供：活跃科研问题、近期实际工具调用及结果、相关科研发现及反证、产物索引、已使用的必要 Skill 内容、待评审提案。保留来源引用。
 
 以有界的近期消息和关键科研记忆替代只按固定历史条数截断。原始结果在本地保存；截断须明确标记并提供继续查询的方式。历史重要发现不因变旧而仅剩 ID；优先保留活跃问题相关的实际数值摘要、解释及其证据引用。已放弃假设保留在记忆中，默认不反复注入。没有足够可信观察时，不合成不存在的发现。
 
-请求容量估算使用与 SDK 共用的消息和 Prompt 构建逻辑，覆盖实际渲染的 System Prompt 与 Notebook 说明、工具 Schema、短引用投影、历史交互及输出预留。图像用独立额度估算，Base64 不计入文本。超额时按整轮裁剪交互，优先保留反证、关键局限及开放问题。记录省略的科研记录类别和数量，本地原始记录仍可按引用读取。目标、背景、约束及授权声明超出所需空间时停止并说明原因。
+请求容量估算使用与 SDK 共用的消息和 Prompt 构建逻辑，覆盖实际 System Prompt、工具 Schema、短引用投影、历史交互及输出预留。图像用独立额度估算，Base64 不计入文本。超额时按整轮裁剪交互，优先保留反证、关键局限及开放问题。记录省略的科研记录类别和数量，本地原始记录仍可按引用读取。目标、背景、约束及授权声明超出所需空间时停止并说明原因。
 
 公开文本和工具调用保留服务返回的块顺序。历史裁剪以整个响应及其工具结果为单位。每次实际请求在 `model_turns.jsonl` 记录 System Prompt、工具定义、研究状态、Memory 和历史各自的 UTF-8 JSON 字节数，响应的服务端用量可按相同 `turn` 和 `phase` 对照。
 
@@ -151,7 +154,7 @@ Kernel 不得取得 API 密钥等秘密。输入与运行产物分离；研究�
 
 `capabilities.agent_tools` 指向本轮实际提供的工具，原生工具定义提供描述与参数。自由 R 模式使用 `execute_r` 和 R 原生接口按需列出包、库路径及会话对象，并把已安装帮助页渲染成纯文本。运行时摘要来自同一 IRkernel 的启动输出，CPU 亲和性、实际进程限制和控制器预算分别记录。trusted 模式没有自由 R 发现接口。
 
-`ScientificEnvironment` 保留不同资源的实际入口。当前可直接调用的固定科研函数来自 trusted 工具注册。软件索引来自当前 R 启动会话的包名、版本和安装标题，方法知识来自 R 帮助和启用的 Skill 文档。研究数据仍由已绑定对象或 trusted 元数据工具访问。建议比较目标及近期开放问题与本地资源描述，查询不变时复用结果。建议不调整可用工具，失败时保留目录与主动查询路径。
+`ScientificEnvironment` 保留不同资源的实际入口。当前可直接调用的固定科研函数来自 trusted 工具注册。自由 R 模式首轮提供当前 R 会话实际扫描的包名与版本，按包名排序。后续轮次保留 `execute_r` 和 `read_r_documentation` 的按需查询入口。启动扫描不可用或索引超出请求预算时标记原因，仍保留查询入口。研究数据仍由已绑定对象或 trusted 元数据工具访问。
 
 `environment` 和 `documentation` 执行保留 Notebook、执行记录和可分页输出，不产生科研证据。可通过 `read_memory` 按对应类型找到执行引用，再分页读取原文。纯发现轮次只在最近两个后续请求中作为成对历史保留。外部书目索引来自当前工具所接受的实际适配器，仅在已授权时展示。服务是否可达以实际调用为准。
 
@@ -167,7 +170,7 @@ CLI 使用 `--no-skills` 时跳过 Skill 索引，并从能力索引、模型上
 
 LangGraph 状态记录运行阶段、当前行动、预算、近期历史、活跃问题/记忆/证据索引、已加载 Skill、待评审提案和停止状态。Graph SQLite 保存调度检查点。Research Memory SQLite 是按 dataset/run 隔离的版本化科研记录；R Kernel 持有实际数据和派生对象。三者职责不同，检查点可读不等于 Kernel 恢复。本轮不承诺跨进程恢复或跨 run 自动记忆。
 
-复用 `Memory.save_memory/read_memory/update_memory/search_memory` 等已有接口。必要时兼容地扩展记录类别与检索字段，不破坏 V1 数据。使用显式状态、修订原因与引用关联；旧假设及反证不可静默覆盖。程序产生的执行与证据记录与模型提出的解释分开保存；模型不得改写原始事实。
+复用 `Memory.save_memory/read_memory/update_memory/search_memory` 等已有接口，保留现有数据库与记录的兼容性。使用显式状态、修订原因与引用关联；旧假设及反证不可静默覆盖。程序产生的执行与证据记录与模型提出的解释分开保存；模型不得改写原始事实。
 
 ### 7.2 统一引用关系
 
@@ -192,7 +195,7 @@ run 目录建立后立即创建合法的 `research.ipynb`，在 metadata 记录�
 
 记录层应与计算层解耦到足以独立创建、追加 Markdown、关联代码 cell、保存状态的程度；优先复用现有 nbformat/nbclient 对象，不另建执行器。引入 Markdown cell 后，执行编号不得依赖 `len(book.cells)`；使用独立、稳定的执行 ID/编号与实际 Notebook cell 索引，避免脚本错配。
 
-模型决定标题、章节、分析前的科学理由、分析后的解释和最终科学总结。Markdown 与 R 调用可在同一轮按顺序执行。模型只能追加 Markdown，科研代码、真实输出、图像、执行编号和证据标识由程序保存。Notebook 读工具提供有界的单元目录和源文本，Critic 可以读取并参考真实执行与结构化记录。Research Notebook Prompt 随正常研究轮发送，Core Scientific Prompt V0.2 原文保留。
+模型决定标题、章节、分析前的科学理由、分析后的解释和最终科学总结。Markdown 与 R 调用可在同一轮按顺序执行。模型只能追加 Markdown，科研代码、真实输出、图像、执行编号和证据标识由程序保存。Notebook 读工具提供有界的单元目录和源文本，Critic 可以读取并参考真实执行与结构化记录。科研指令与分阶段指令的位置见 §4.2。
 
 Notebook 的叙事由模型通过 `write_markdown` 原样写入，模型可自行决定写作时机与结构。执行目的、证据编号、产物和运行状态由 Metadata 记录。独立归档的图片显示在对应代码单元的输出中。公开响应、提案、评审和预算收敛总结保存在既有运行记录中。
 
@@ -233,7 +236,7 @@ Critic 是同一 Agent 的可选职责。Research 通过 `propose_finish` 请求
 
 ## 10. 验收、兼容与实施范围
 
-以 `docs/ROADMAP.md` 的分阶段验收为重构实施依据，`docs/EVALUATION.md` 保留为独立科研评估原则。工程测试、真实 R 计算、真实模型行为、独立科研评价分开报告。不得用离线 SDK fixture 的通过证明真实模型自主能力。
+验证结果区分工程回归、真实 R 计算、真实模型行为和科研评估。
 
 现有 CLI 入口保留：
 
@@ -242,4 +245,4 @@ python -m biodiscovery.agent DATASET NEW_RUN \
   --research RESEARCH.json --kernel KERNEL --use-configured-model
 ```
 
-模式、参数与旧报告字段优先兼容；必要接口调整应记录并更新直接调用方。`run_study` 的现有 Python 默认 trusted 与 CLI RDS 默认 isolated 的差异需要清晰说明，不擅自扩大既有调用权限。保持 V1 入口、历史代码、用户修改及运行结果。只在获得用户授权后使用真实模型、真实研究数据和额外预算；重构阶段以离线测试及合成数据证明工程行为。
+模式、参数与旧报告字段优先兼容。必要接口调整应记录并更新直接调用方。`run_study` 的 Python 默认模式为 trusted，CLI 的 RDS 默认模式为 isolated。保留用户修改、数据和历史运行结果。真实模型、真实研究数据和额外预算需要用户授权。离线测试与合成数据用于验证工程行为。

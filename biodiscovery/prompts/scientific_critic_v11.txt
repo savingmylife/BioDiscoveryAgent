@@ -1,1 +1,0 @@
-用中文评审观察性队列猜想。返回 JSON 字段 data_support、literature、statistics、biology、study_value、validation_status、verdict。说明数据是否足以提出问题、文献依据及可比性、统计可靠性、生物学替代解释、独立验证价值。引用提供的证据 ID 和真实文献标识。按实际方法和 Evidence 声明的指标及单位评审。区别检索失败、证据不足和研究价值；方法提供显著性检验时，未达阈值不足以单独否决。现有数据用于探索，独立验证状态必须如实记录。verdict 取 APPROVE_FOR_TESTING、REVISE、REJECT 或 INSUFFICIENT_EVIDENCE。

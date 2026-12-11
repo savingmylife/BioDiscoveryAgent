@@ -1,7 +1,0 @@
-{
-  "cell_field": "cell.type.coarse",
-  "group_field": "disease",
-  "donor_field": "donor_id",
-  "case": "COVID-19",
-  "control": "normal"
-}

@@ -1,4 +1,4 @@
-"""Run the V2 research loop in a fresh local workspace."""
+"""Run the V0 research loop in a fresh local workspace."""
 import argparse
 import json
 import platform
@@ -12,14 +12,14 @@ from langgraph.checkpoint.sqlite import SqliteSaver
 from langsmith import tracing_context
 
 from .memory import Memory
-from .v2.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials, retryable_request
-from .v2.isolation import Limits
-from .v2.notebook import ResearchNotebook
-from .v2.report import evidence_labels, synthesis_context
-from .v2.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
-from .v2.skills import Skills
-from .v2.context import context_limits
-from .v2.workflow import IntegrityError, compile_graph, verify
+from .core.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials, retryable_request
+from .core.isolation import Limits
+from .core.notebook import ResearchNotebook
+from .core.report import evidence_labels, synthesis_context
+from .core.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
+from .core.skills import Skills
+from .core.context import context_limits
+from .core.workflow import IntegrityError, compile_graph, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
@@ -50,7 +50,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         raise ValueError("Background and constraints must be strings")
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
-    manifest = dict(workflow="biodiscovery-v2.3", run_id=uuid4().hex, dataset=str(dataset),
+    manifest = dict(workflow="biodiscovery-v0", run_id=uuid4().hex, dataset=str(dataset),
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, literature=literature, skills_enabled=skills is not None,

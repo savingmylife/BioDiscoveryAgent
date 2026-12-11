@@ -1,5 +1,0 @@
-依据当前候选版本、观察记录、实验设计、真实检索记录及既往批判返回 JSON。
-literature_critique 应引用实际文献 ID，评价对象可比性、支持、反证和替代解释。
-statistical_critique 应引用 evidence ID 和实际方法，评估独立重复、混杂、效应量、多重检验及选择偏差。
-biological_critique 应区分表达观察与机制解释，提出更简单的解释及独立证伪方案。
-返回上述三个字段、major_issues、revision_suggestions、verdict。verdict 取 APPROVE、REVISE、REJECT 或 INSUFFICIENT_EVIDENCE。缺少真实文献或有效证据时必须说明缺口，不得批准。
