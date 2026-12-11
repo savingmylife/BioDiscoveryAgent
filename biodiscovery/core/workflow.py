@@ -43,7 +43,6 @@ class State(TypedDict, total=False):
     error_type: str
     evidence: list
     loaded: dict
-    active_guide: dict
     reference_ids: dict
 
 
@@ -376,12 +375,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     offset=offset, offset_unit="records", limit=limit,
                     next_offset=offset + limit if len(rows) > limit else None)
 
-    def guide_excerpt(name, page, turn):
-        text = page["text"][:1600]
-        offset = page["offset"]
-        next_offset = offset + len(text) if len(text) < len(page["text"]) else page["next_offset"]
-        return dict(name=name, path="SKILL.md", offset=offset, text=text, next_offset=next_offset, turn=turn)
-
     def apply_one(state, call, reference_state):
         name, raw_args = call["name"], call["input"]
         args = {key: val for key, val in raw_args.items() if key != "independent"}
@@ -403,7 +396,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                               resource_roles={path: ("standalone_script" if path.startswith("scripts/")
                                                      else "reference") for path in resources})
                 update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md"}}
-                update["active_guide"] = guide_excerpt(args["name"], page, state["calls"])
             elif name == "read_skill_resource":
                 if args["name"] not in state["loaded"]:
                     raise ValueError("Load the skill before reading its resources")
@@ -411,8 +403,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     result = skills.resource(args["name"], args["path"], args["offset"], limit=min(page_size, skill_size))
                 except OSError as exc:
                     raise ValueError("Skill resource unavailable") from exc
-                if args["path"] == "SKILL.md":
-                    update["active_guide"] = guide_excerpt(args["name"], result, state["calls"])
             elif name == "read_memory":
                 result = read_memory(state, args)
             elif name == "write_research_notes":
@@ -664,23 +654,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update["last"] = replies[0] if len(replies) == 1 else replies
         update["reference_ids"] = {prefix: list(keys) for prefix, keys in reference_lists({**state, **update}).items()}
         if isinstance(model, ConfiguredModel) and len(replies) == len(state["actions"]):
-            discovery_only = bool(replies)
-            for reply in replies:
-                call = reply["call"]
-                if (call["name"] == "read_r_documentation" or
-                        call["name"] == "execute_r" and call["input"].get("intent") in DISCOVERY_INTENTS):
-                    continue
-                if call["name"] == "read_memory" and call["input"].get("kind") in DISCOVERY_INTENTS:
-                    continue
-                content = reply["result"]["content"]
-                if call["name"] == "read_execution_output" and isinstance(content, str):
-                    record = json.loads(content)
-                    if isinstance(record, dict) and record.get("intent") in DISCOVERY_INTENTS:
-                        continue
-                discovery_only = False
-                break
             exchange = redact_credentials(dict(blocks=blocks, replies=replies, stop_reason=state["stop_reason"],
-                                                turn=state["calls"], discovery_only=discovery_only))
+                                                turn=state["calls"]))
             update["exchanges"] = [*state.get("exchanges", []), exchange]
         if state["calls"] >= research_budget and not update.get("status"):
             update.update(budget_end("Model request budget exhausted; recorded notes and evidence retained"))
