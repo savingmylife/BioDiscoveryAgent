@@ -9,7 +9,62 @@ pseudobulk_seurat <- function(object, unit_col, group_col, cell_type_col = NULL,
   if (!setequal(colnames(counts), colnames(object))) {
     sc_input("The counts layer does not cover all selected cells; subset the object explicitly.")
   }
-  bda_pseudobulk(counts, md, fields)
+  result <- bda_pseudobulk(counts, md, fields)
+  result$aggregation <- list(group_by = fields, unit_col = unit_col, group_col = group_col,
+                             cell_type_col = cell_type_col, covariates = covariates, assay = assay)
+  result
+}
+
+pseudobulk_profiles <- function(aggregated, strata = NULL, genes = NULL,
+                                scale = c("counts", "CPM", "logCPM"),
+                                normalization = c("library_size", "TMM"), prior_count = 2) {
+  scale <- match.arg(scale)
+  normalization <- match.arg(normalization)
+  counts <- aggregated$counts
+  metadata <- aggregated$metadata
+  cells <- aggregated$diagnostics$cells_per_aggregate
+  sc_check_matrix_ids(counts)
+  ids <- colnames(counts)
+  if (!is.data.frame(metadata) || !sc_strings(names(metadata)) ||
+      !setequal(rownames(metadata), ids) || !is.numeric(cells) ||
+      !sc_strings(names(cells)) || !setequal(names(cells), ids) ||
+      any(!is.finite(cells) | cells <= 0 | cells != floor(cells))) {
+    sc_input("Use pseudobulk counts with matching aggregate IDs in metadata and cell counts.")
+  }
+  metadata <- metadata[ids, , drop = FALSE]
+  ids <- ids[sc_select_cells(metadata, strata)]
+  if (!length(ids)) sc_input("No aggregates match the requested strata.")
+  if (is.null(genes)) genes <- rownames(counts)
+  if (!length(genes) || !sc_strings(genes) || !all(genes %in% rownames(counts))) {
+    sc_input("Choose unique gene IDs present in the aggregate counts.")
+  }
+  counts <- counts[, ids, drop = FALSE]
+  values <- counts[genes, , drop = FALSE]
+  library_sizes <- Matrix::colSums(counts)
+  factors <- stats::setNames(rep(1, length(ids)), ids)
+  if (scale != "counts") {
+    sc_require("edgeR")
+    if (any(!is.finite(library_sizes) | library_sizes <= 0)) {
+      sc_input("CPM requires positive, finite library sizes in all selected aggregates.")
+    }
+    if (scale == "logCPM" && (!is.numeric(prior_count) || length(prior_count) != 1L ||
+                              !is.finite(prior_count) || prior_count <= 0)) {
+      sc_input("logCPM requires one finite, positive prior count.")
+    }
+    if (normalization == "TMM") {
+      # Stabilize edgeR's reference choice when libraries are tied.
+      ordered <- sort(ids, method = "radix")
+      tmm <- edgeR::calcNormFactors(counts[, ordered, drop = FALSE], method = "TMM")
+      factors <- stats::setNames(tmm, ordered)[ids]
+    }
+    values <- edgeR::cpm(as.matrix(values), lib.size = library_sizes * factors,
+                         log = scale == "logCPM", prior.count = prior_count)
+  }
+  list(expression = values, metadata = metadata[ids, , drop = FALSE],
+       cells_per_aggregate = cells[ids], aggregation = aggregated$aggregation, scale = scale,
+       normalization = if (scale == "counts") "none" else normalization,
+       library_sizes = library_sizes, normalization_factors = factors,
+       prior_count = if (scale == "logCPM") prior_count else NULL)
 }
 
 fit_pseudobulk_edger <- function(aggregated, unit_col, group_col, target, reference,

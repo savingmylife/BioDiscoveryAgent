@@ -1,9 +1,15 @@
 ---
 name: data-conversion
-description: "Export Seurat matrices, barcodes, feature identifiers, metadata and reductions as a Scanpy-readable Matrix Market bundle with optional gzip."
+description: "Export a selected Seurat assay layer for use in Scanpy or other Matrix Market readers. Write the feature-by-cell matrix with aligned feature identifiers, barcodes and metadata, plus optional embedding coordinates. Gzip export requires R.utils."
 ---
 
 # Seurat data conversion
+
+## Interface at a glance
+
+`export_seurat_for_scanpy()` returns a list with `files` (character paths) and `dimensions` (features, cells). Use `seurat_export_overview()` for a one-row data frame. Use the returned paths for downstream import.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Choose an assay and layer deliberately. Use raw counts for integer-based downstream methods. For multimodal or subset assays verify which barcodes the layer contains. Use a new output directory.
 

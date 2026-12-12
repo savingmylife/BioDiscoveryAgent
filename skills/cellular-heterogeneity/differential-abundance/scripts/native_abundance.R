@@ -95,3 +95,51 @@ plot_milo_abundance <- function(result, family = sc_font()) {
     ggplot2::labs(x = "Neighborhood log CPM", y = paste(result$target, "−", result$reference),
                   colour = "Spatial FDR ≤ 0.1") + theme_sc_minimal(family = family)
 }
+
+milo_neighborhood_overview <- function(result, cell_type_col = NULL, neighborhoods = NULL,
+                                       max_fdr = NULL, limit = 12L, include_sample_counts = FALSE,
+                                       sample_limit = 60L) {
+  model <- result$model
+  table <- milo_abundance_results(result, max_fdr, limit = NULL)
+  if (!is.null(neighborhoods)) table <- table[table$Nhood %in% neighborhoods, , drop = FALSE]
+  matched <- nrow(table)
+  table <- sc_top(table, limit = limit)
+  membership <- miloR::nhoods(model)
+  counts <- miloR::nhoodCounts(model)
+  index <- as.integer(as.character(table$Nhood))
+  if (ncol(membership) != nrow(counts) || anyNA(index) || any(!index %in% seq_len(nrow(counts)))) {
+    sc_input("Neighborhood IDs do not align with native Milo membership and sample counts.")
+  }
+  selected_counts <- counts[index, , drop = FALSE]
+  design <- result$design[colnames(counts), , drop = FALSE]
+  xy <- SingleCellExperiment::reducedDim(model, result$reduction)[, 1:2, drop = FALSE]
+  md <- as.data.frame(SummarizedExperiment::colData(model))
+  if (!is.null(cell_type_col) && (!sc_scalar(cell_type_col) || !cell_type_col %in% names(md))) {
+    sc_input("Choose a cell annotation field from the fitted Milo object.")
+  }
+  cells <- lapply(index, function(i) which(membership[, i] != 0))
+  centers <- lapply(cells, function(i) colMeans(xy[i, , drop = FALSE]))
+  table$x <- vapply(centers, "[", numeric(1), 1L)
+  table$y <- vapply(centers, "[", numeric(1), 2L)
+  table$cells <- lengths(cells)
+  table$reference_samples <- Matrix::rowSums(selected_counts[, design$condition == result$reference, drop = FALSE] > 0)
+  table$target_samples <- Matrix::rowSums(selected_counts[, design$condition == result$target, drop = FALSE] > 0)
+  composition <- if (!is.null(cell_type_col)) do.call(rbind, lapply(seq_along(cells), function(j) {
+    n <- as.data.frame(table(cell_type = md[cells[[j]], cell_type_col], useNA = "ifany"))
+    data.frame(Nhood = table$Nhood[j], cell_type = n$cell_type, cells = n$Freq, fraction = n$Freq / sum(n$Freq))
+  })) else NULL
+  sample_counts <- if (include_sample_counts) sc_top(data.frame(
+    Nhood = rep(table$Nhood, times = ncol(counts)), sample = rep(colnames(counts), each = nrow(table)),
+    condition = rep(design$condition, each = nrow(table)), cells = as.numeric(selected_counts)),
+    limit = sample_limit)
+  list(table = table, composition = composition, sample_counts = sample_counts, matched = matched,
+       sample_count_rows = length(selected_counts),
+       reduction = result$reduction, reference = result$reference, target = result$target)
+}
+
+plot_milo_neighborhoods <- function(overview, family = sc_font()) {
+  ggplot2::ggplot(overview$table, ggplot2::aes(x, y, size = cells, colour = logFC)) +
+    ggplot2::geom_point() + ggplot2::scale_colour_gradient2() +
+    ggplot2::labs(x = paste(overview$reduction, "1"), y = paste(overview$reduction, "2"),
+                  colour = paste(overview$target, "−", overview$reference)) + theme_sc_minimal(family = family)
+}

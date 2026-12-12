@@ -1,0 +1,12 @@
+# transcription-factor-activity interfaces
+
+- `estimate_tf_activity(expression, regulon, min_targets = 5L)` accepts a numeric gene × profile matrix and a data frame of unique `regulator`, `target` pairs with signed numeric `weight`. The list has `status`, named `coverage` of usable target counts, `table`, and the regulon when scored. `tf_activities(result, regulators = NULL, samples = NULL, limit = 20L)` returns a data frame with `regulator`, `sample`, numeric `n_targets`, `activity` (signed univariate t-score), `p_value` and `FDR` when scored. Constant or unsupported profiles may have unavailable statistics.
+- `collectri_network(file = NULL)` returns the local human CollecTRI data frame with `source`, `target`, signed numeric `weight` and copied `mor`, native columns and a release attribute.
+- `run_decoupler_tf(expression, network = collectri_network(), method = "ulm", min_targets = 5L, permutations = 100L, seed = 1L)` uses the same expression orientation and a data frame of `source`, `target`, numeric `mor`. Choose ULM, MLM, WSUM, WMEAN, VIPER or consensus through their lowercase names. The list has `status`, `table`, `coverage`, and after scoring `network`, `method`, `release`, `seed`.
+- `decoupler_tf_results(result, regulators = NULL, profiles = NULL, statistic = NULL, limit = 20L)` returns a data frame with native `statistic`, `source`, `condition`, numeric `score`, `p_value` when supplied, and possible engine-specific columns.
+
+`ok` indicates scoring ran, regardless of significance. `no_supported_regulators` gives an empty data frame when coverage is insufficient. Invalid regulons and engine failures raise errors. Use matching fit objects with the respective plot functions.
+
+## Interpret TF activity by biological unit
+
+Load `tf_activity.R` for `summarize_tf_activity()`. Both scoring engines use the original profile ID to join metadata. Named `filters` can select cell type, donor or condition. Choose one native `statistic` when a method emits several. The query returns observed score distributions, optional unit means, a descriptive target-minus-reference effect, and largest-magnitude signed prior edges. Coverage reports nonzero measured targets and the requested prior denominator where retained. Native results saved before the denominator was added can still report the measured count. The plot uses the group median and interquartile range. Per-profile native p-values describe evidence for activity within the scoring model. Between-condition inference requires a separate analysis of the biological-unit activity scores.

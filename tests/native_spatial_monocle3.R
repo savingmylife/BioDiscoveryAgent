@@ -1,5 +1,6 @@
 root <- Sys.getenv("BDA_SKILL_ROOT", unset = "skills")
 for (relative in c("single-cell-visualization/scripts/common.R", "pseudotime-analysis/scripts/monocle_trajectory.R",
+                   "pseudotime-analysis/scripts/pseudotime.R",
                    "spatial-neighborhood/scripts/giotto.R")) {
   path <- file.path(root, relative)
   if (!file.exists(path)) path <- Sys.glob(file.path(root, "*", relative))
@@ -23,6 +24,10 @@ cds <- fit_monocle3(counts,cell[1:3],num_dim=10L,neighbors=12L,use_partition=FAL
 rows <- monocle_cells(cds,limit=NULL)
 stopifnot(nrow(rows)==length(cell), all(is.finite(rows$pseudotime)),
           stats::cor(rows$pseudotime,stage[match(rows$cell_id,cell)])>.6)
+graph <- trajectory_overview(cds, limit = NULL)
+stopifnot(identical(graph$method, "monocle3"), is.na(graph$lineage_count),
+          graph$topology_edges == igraph::ecount(monocle3::principal_graph(cds$model)$UMAP),
+          setequal(graph$root, monocle3::principal_graph_aux(cds$model)$UMAP$root_pr_nodes))
 render(plot_monocle_trajectory(cds),"monocle3")
 cat("PASS native Monocle3\n")
 # Each of two annotated regions occupies one half of the same image.

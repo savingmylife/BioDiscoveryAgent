@@ -72,4 +72,17 @@ milo <- fit_milo_abundance(sce, "sample", "condition", "reference", "target",
                             k = 8L, d = 5L, prop = .35, robust = FALSE)
 stopifnot(nrow(milo$table) > 5L, any(is.finite(milo$table$SpatialFDR)), nrow(milo_abundance_results(milo)) > 0L)
 render(plot_milo_abundance(milo), "milo")
+SummarizedExperiment::colData(milo$model)$celltype <- celltype[match(colnames(milo$model), colnames(obj_s))]
+nhood <- milo_neighborhood_overview(milo, "celltype", limit = 4L, include_sample_counts = TRUE,
+                                    sample_limit = NULL)
+index <- as.integer(as.character(nhood$table$Nhood))
+membership <- miloR::nhoods(milo$model)
+stopifnot(identical(nhood$table$SpatialFDR, milo$table$SpatialFDR[match(nhood$table$Nhood, milo$table$Nhood)]),
+          all(nhood$table$cells == Matrix::colSums(membership[, index])),
+          all(nhood$sample_counts$cells == as.numeric(miloR::nhoodCounts(milo$model)[index, ])),
+          isTRUE(all.equal(nhood$table$x[1], unname(mean(pca[which(membership[, index[1]] != 0), 1])))),
+          all(abs(aggregate(fraction ~ Nhood, nhood$composition, sum)$fraction - 1) < 1e-9))
+p <- plot_milo_neighborhoods(nhood)
+stopifnot(identical(ggplot2::ggplot_build(p)$plot$data, nhood$table))
+render(p, "milo-neighborhood-centroids")
 cat("PASS native MiloR\n")

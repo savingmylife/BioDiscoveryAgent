@@ -1,11 +1,27 @@
 root <- Sys.getenv("BDA_SKILL_ROOT", unset = "skills")
 for (relative in c("single-cell-visualization/scripts/common.R", "pseudotime-analysis/scripts/pseudotime.R",
-                   "pseudotime-analysis/scripts/monocle_trajectory.R", "dynamic-expression/scripts/dynamics.R",
-                   "dynamic-expression/scripts/tde_modules.R", "gene-coexpression-network/scripts/wgcna.R")) {
+                   "pseudotime-analysis/scripts/monocle_trajectory.R", "pseudotime-analysis/scripts/monocle.R",
+                   "dynamic-expression/scripts/dynamics.R", "dynamic-expression/scripts/tde_modules.R",
+                   "dynamic-expression/scripts/temporal.R", "gene-coexpression-network/scripts/wgcna.R")) {
   path <- file.path(root, relative)
   if (!file.exists(path)) path <- Sys.glob(file.path(root, "*", relative))
   stopifnot(length(path) == 1L)
   source(path)
+}
+for (scripts in list(c("pseudotime-analysis/scripts/monocle.R", "pseudotime-analysis/scripts/monocle_trajectory.R"),
+                     c("dynamic-expression/scripts/temporal.R", "dynamic-expression/scripts/tde_modules.R"))) {
+  for (order in list(scripts, rev(scripts))) {
+    env <- new.env()
+    for (relative in order) {
+      path <- file.path(root, relative)
+      if (!file.exists(path)) path <- Sys.glob(file.path(root, "*", relative))
+      sys.source(path, envir = env)
+    }
+    for (name in ls(env)) {
+      stopifnot(identical(formals(env[[name]]), formals(get(name))),
+                identical(body(env[[name]]), body(get(name))))
+    }
+  }
 }
 out <- Sys.getenv("BDA_TEST_OUTPUT", unset = ".")
 render <- function(p, name) {
@@ -21,8 +37,14 @@ counts <- matrix(rpois(length(ids)*n, 5), length(ids), dimnames = list(ids, cell
 for (k in 1:6) counts[k,] <- rpois(n, 1+stage*(k+1))
 for (k in 7:12) counts[k,] <- rpois(n, 1+(5-stage)*(k-5))
 counts <- Matrix::Matrix(counts, sparse = TRUE)
-mono2 <- fit_monocle2(counts, ids[1:12], cell[1], centers = 8)
-stopifnot(stats::cor(mono2$table$pseudotime, stage)>0.9, nrow(monocle_cells(mono2, limit=5L))==5L)
+cell_metadata <- data.frame(label = rev(stage), row.names = rev(cell))
+mono2 <- fit_monocle2(counts, ids[1:12], cell[1], centers = 8, cell_metadata = cell_metadata)
+stopifnot(stats::cor(mono2$table$pseudotime, stage)>0.9, nrow(monocle_cells(mono2, limit=5L))==5L,
+          identical(Biobase::pData(mono2$model)$label, stage),
+          nrow(monocle_pseudotime_cells(mono2, limit = NULL)) == n)
+mono2_query <- trajectory_overview(mono2, limit = NULL)
+stopifnot(mono2_query$root == mono2$root_state,
+          mono2_query$topology_edges == igraph::ecount(monocle::minSpanningTree(mono2$model)))
 render(plot_monocle_trajectory(mono2), "monocle2")
 cat("PASS native Monocle2\n")
 
@@ -37,19 +59,44 @@ stopifnot(length(unique(modules$table$module))==2L, nrow(dynamic_module_genes(mo
 render(plot_dynamic_modules(modules), "dynamic-modules")
 cat("PASS tradeSeq trajectory reuse and dynamic modules\n")
 
-metadata <- data.frame(stage=stage, sample=rep(paste0("Sample",1:4),24), row.names=cell)
+sampling_times <- c(0, 3, 5, 7)
+station <- rep(seq_along(sampling_times), each = n / length(sampling_times))
+metadata <- data.frame(stage = sampling_times[station], sample = rep(paste0("Sample", 1:4), 24),
+                       row.names = cell)
 norm <- log1p(Matrix::t(Matrix::t(counts)/Matrix::colSums(counts))*1e4)
 tde <- fit_tdeseq(counts, norm, metadata, ids[1:12], sample="sample", stage="stage", fit_model="lmm")
 stopifnot(nrow(tdeseq_results(tde))>2L)
+ordinal <- metadata
+ordinal$stage <- station - 1L
+ordinal_fit <- fit_tdeseq(counts, norm, ordinal, ids[1:12], sample = "sample", stage = "stage")
+stats_cols <- setdiff(names(tde$table), "ChangePoint")
+stopifnot(identical(tde$time_scale, "ordinal_stage"),
+          identical(tde$stage_grid$stage, sampling_times),
+          identical(tde$stage_grid$stage_index, 0:3),
+          isTRUE(all.equal(tde$table[stats_cols], ordinal_fit$table[stats_cols])),
+          all(na.omit(tde$table$ChangePoint) %in% sampling_times))
 fitted <- TDEseq::GetTDEseqAssayData(tde$model, slot="fit")
 stopifnot(nrow(fitted)>0L)
 render(plot_tdeseq_pattern(tde, head(rownames(fitted),2)), "tdeseq")
 fit_genes <- rownames(fitted)
-stopifnot(nrow(tdeseq_curves(tde, fit_genes[1], limit = NULL)) == ncol(fitted))
+curve <- tdeseq_curves(tde, fit_genes[1], limit = NULL)
+stopifnot(identical(colnames(fitted), as.character(0:3)),
+          identical(curve$stage, sampling_times),
+          identical(curve$fitted, as.numeric(fitted[fit_genes[1], ])),
+          identical(sort(unique(ggplot2::ggplot_build(plot_tdeseq_pattern(tde, fit_genes[1]))$data[[1]]$x)),
+                    sampling_times))
 tde_modules <- fit_dynamic_modules(tde, fit_genes, modules = 2L)
-stopifnot(tde_modules$axis == "Stage", length(unique(tde_modules$table$module)) == 2L)
+ward <- cluster_dynamic_curves(tde, fit_genes, modules = 2L)
+stopifnot(tde_modules$axis == "Stage", length(unique(tde_modules$table$module)) == 2L,
+          identical(tde_modules$tree$method, "average"), identical(ward$tree$method, "ward.D2"),
+          identical(unique(tde_modules$curves$time), sampling_times),
+          identical(ward$time, sampling_times), nrow(dynamic_module_genes(ward, limit = NULL)) == length(fit_genes))
 render(plot_dynamic_modules(tde_modules), "tdeseq_modules")
-cat("PASS native TDEseq\n")
+render(plot_dynamic_modules(ward), "tdeseq_modules_ward")
+overview <- dynamic_gene_overview(tde, fit_genes[1])
+stopifnot(overview$profiles$peak_time == sampling_times[which.max(fitted[fit_genes[1], ])],
+          isTRUE(all.equal(overview$profiles$amplitude, diff(range(fitted[fit_genes[1], ])))))
+cat("PASS native TDEseq ordinal fit, unequal sampling times and both clustering methods\n")
 
 set.seed(17)
 units <- paste0("D",1:46)
@@ -63,6 +110,12 @@ cat("PASS native WGCNA\n")
 sc_obj <- SeuratObject::CreateSeuratObject(counts)
 hd <- fit_hdwgcna(sc_obj, ids, power=6, unit_matrix=expr, min_module_size=10)
 stopifnot(nrow(hd$table)==60L, length(unique(hd$table$module[hd$table$module!="grey"]))>=2L)
+module <- setdiff(unique(hd$table$module), "grey")[1]
+me <- wgcna_eigengenes(hd, module, limit = NULL)
+hub <- wgcna_hubs(hd, module, limit = NULL)
+tested_data <- hdWGCNA::GetDatExpr(hd$model, wgcna_name = hd$experiment)
+stopifnot(identical(me$profile, hd$units),
+          isTRUE(all.equal(hub$kME, unname(as.numeric(cor(tested_data[, hub$gene, drop = FALSE], me[[2]]))))))
 render(plot_wgcna_modules(hd), "hdwgcna")
 cat("PASS native hdWGCNA with sample-level expression\n")
 

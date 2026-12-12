@@ -4,6 +4,18 @@
 
 默认 `ir` kernelspec 可用 `Rscript --vanilla -e 'IRkernel::installspec(sys_prefix=TRUE)'` 注册到当前环境。CLI 使用它的名称记录 Notebook 重放设置，实际计算使用当前 Conda 前缀下的固定 IRkernel 启动命令。Bubblewrap 从 PATH 查找，也可通过 `BDA_BWRAP` 指定；本机已有的 `.runtime/bin/bwrap` 可作为后备。数据应在 Conda 前缀之外。
 
+## 离线基因注释
+
+R 4.5.3、Bioconductor 3.22 和 AnnotationDbi 1.72.0 已验证可加载人和小鼠 OrgDb 3.22.0。使用对应 Bioconductor 版本的源码包，将这两个注释包单独安装到 Conda 前缀的 `lib/R/site-library`。它在现有 `lib/R/library` 之前搜索，旧注释包可保留在原位置。离线内核从只读 Conda 前缀读取 SQLite 和其他知识资源。 [人类 OrgDb](https://bioconductor.posit.co/packages/3.22/data/annotation/html/org.Hs.eg.db.html) · [小鼠 OrgDb](https://bioconductor.posit.co/packages/3.22/data/annotation/html/org.Mm.eg.db.html)
+
+```bash
+R CMD INSTALL --library="$CONDA_PREFIX/lib/R/site-library" \
+  org.Hs.eg.db_3.22.0.tar.gz org.Mm.eg.db_3.22.0.tar.gz
+Rscript --vanilla -e 'for (p in c("org.Hs.eg.db", "org.Mm.eg.db")) { loadNamespace(p); print(packageVersion(p)) }'
+```
+
+本次使用的人和小鼠源码包 SHA-256 分别为 `d1bddc418d000325874b86937f195399e58c68c029cc3c2ee1577adbef0d2a2e` 和 `63eb3ea5b0da0a1650007eaf6c27aa7de4738e7b3ff03c94851fbbb9da52919a`。重放分析时可将 `map_gene_ids()` 返回的映射对象随结果归档，供后续分析沿用同一版本和对应关系。 [资源与映射接口](../skills/transcriptional-function/functional-enrichment/references/interfaces.md)
+
 ## 自主运行
 
 从仓库根目录执行。模型服务读取进程环境或本地 `.env` 中的 `ANTHROPIC_MODEL`、`ANTHROPIC_BASE_URL` 和 `ANTHROPIC_API_KEY`（或 `ANTHROPIC_AUTH_TOKEN`）。`--use-configured-model` 显式授权向已配置的服务发送研究数据及结果。授权后，模型可读取研究设计，并通过工具按需访问科研数据、执行输出及归档结果。调用者负责确认所用数据可以发送给已配置的服务。

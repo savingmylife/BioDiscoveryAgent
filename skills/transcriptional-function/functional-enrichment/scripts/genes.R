@@ -2,10 +2,17 @@
 gene_annotation <- function(species = c("human", "mouse"), sqlite = NULL) {
   species <- match.arg(species)
   sc_require("AnnotationDbi")
+  version <- NULL
   if (is.null(sqlite)) {
     package <- switch(species, human = "org.Hs.eg.db", mouse = "org.Mm.eg.db")
     location <- find.package(package, quiet = TRUE)
     if (!length(location)) sc_input(paste("Annotation package is unavailable:", package))
+    version <- utils::packageDescription(package, lib.loc = dirname(location[1]), fields = "Version")
+    if (is.na(version) || utils::compareVersion(version, "3.22.0") < 0L) {
+      sc_input(paste("Install", package, "from the matching current Bioconductor release.",
+                     "The default annotation requires OrgDb 3.22.0 or newer.",
+                     "Use sqlite only to select an intentional custom reference."))
+    }
     sqlite <- file.path(location[1], "extdata", paste0(sub("[.]db$", "", package), ".sqlite"))
   }
   if (!file.exists(sqlite) || file.access(sqlite, 4) != 0L) {
@@ -14,8 +21,10 @@ gene_annotation <- function(species = c("human", "mouse"), sqlite = NULL) {
   db <- suppressPackageStartupMessages(AnnotationDbi::loadDb(sqlite))
   expected <- switch(species, human = "Homo sapiens", mouse = "Mus musculus")
   if (!inherits(db, "OrgDb") || !identical(AnnotationDbi::species(db), expected)) {
+    if (inherits(db, "AnnotationDb")) DBI::dbDisconnect(AnnotationDbi::dbconn(db))
     sc_input("Annotation database organism does not match species.")
   }
+  attr(db, "orgdb_version") <- version
   db
 }
 
@@ -23,6 +32,7 @@ map_gene_ids <- function(ids, from, to, species = c("human", "mouse"), sqlite = 
   species <- match.arg(species)
   if (!is.character(ids) || !length(ids)) sc_input("Supply a nonempty character vector of gene IDs.")
   db <- gene_annotation(species, sqlite)
+  on.exit(DBI::dbDisconnect(AnnotationDbi::dbconn(db)), add = TRUE)
   if (!from %in% AnnotationDbi::keytypes(db) || !to %in% AnnotationDbi::columns(db)) {
     sc_input("Unsupported input or output identifier type for the selected database.")
   }
@@ -36,10 +46,15 @@ map_gene_ids <- function(ids, from, to, species = c("human", "mouse"), sqlite = 
   n <- lengths(target)
   table <- data.frame(input_id = ids, key = keys, target_id = vapply(target, function(x) {
     if (length(x) == 1L) x else NA_character_
-  }, character(1)), status = ifelse(n == 0L, "unmapped", ifelse(n == 1L, "unique", "ambiguous")))
+  }, character(1)), status = ifelse(n == 0L, "unmapped", ifelse(n == 1L, "unique", "ambiguous")),
+  row.names = NULL)
   table$matches <- unname(target)
+  metadata <- AnnotationDbi::metadata(db)
+  if (!is.null(attr(db, "orgdb_version"))) {
+    metadata <- rbind(metadata, data.frame(name = "ORGDBVERSION", value = attr(db, "orgdb_version")))
+  }
   list(table = table, species = species, from = from, to = to,
-       database = basename(AnnotationDbi::dbfile(db)), metadata = AnnotationDbi::metadata(db))
+       database = basename(AnnotationDbi::dbfile(db)), metadata = metadata)
 }
 
 gene_mapping_overview <- function(mapping) {
@@ -50,9 +65,87 @@ mapped_gene_ids <- function(mapping, ids = mapping$table$input_id) {
   stats::setNames(mapping$table$target_id[match(ids, mapping$table$input_id)], ids)
 }
 
-local_gmt_collections <- function(files, species, id_type, directory = file.path(
+gene_mapping_rows <- function(mapping, ids = mapping$table$input_id) {
+  if (!is.character(ids)) sc_input("Supply character gene IDs.")
+  idx <- match(ids, mapping$table$input_id)
+  rows <- mapping$table[idx, , drop = FALSE]
+  rownames(rows) <- NULL
+  rows$input_id <- ids
+  rows$status[is.na(idx)] <- "not_in_mapping"
+  unique_match <- rows$status == "unique"
+  distinct <- unique(rows[unique_match, c("input_id", "key", "target_id")])
+  source_keys <- table(unique(distinct[c("key", "target_id")])$target_id)
+  features <- table(distinct$target_id)
+  rows$many_to_one <- rows$duplicate_target <- rep(FALSE, nrow(rows))
+  rows$many_to_one[unique_match] <- source_keys[rows$target_id[unique_match]] > 1L
+  rows$duplicate_target[unique_match] <- features[rows$target_id[unique_match]] > 1L
+  rows
+}
+
+gene_mapping_coverage <- function(rows) {
+  mapped <- rows$status == "unique"
+  list(input = nrow(rows), mapped = sum(mapped),
+       mapped_fraction = if (nrow(rows)) mean(mapped) else NA_real_,
+       unmapped = sum(rows$status == "unmapped"), one_to_many = sum(rows$status == "ambiguous"),
+       not_in_mapping = sum(rows$status == "not_in_mapping"),
+       many_to_one = sum(rows$many_to_one), duplicate_target = sum(rows$duplicate_target))
+}
+
+annotate_gene_table <- function(data, mapping, id_col = "gene") {
+  if (!is.data.frame(data) || !sc_scalar(id_col) || !id_col %in% names(data) ||
+      "mapped_id" %in% names(data)) {
+    sc_input("Supply a gene data frame and ID column, with mapped_id available for annotation.")
+  }
+  rows <- gene_mapping_rows(mapping, data[[id_col]])
+  data$mapped_id <- rows$target_id
+  list(table = data, mapping = rows, summary = gene_mapping_coverage(rows))
+}
+
+map_gene_matrix <- function(expression, mapping, scale, duplicates = c("error", "drop", "sum")) {
+  scale <- match.arg(scale, c("counts", "normalized", "log_normalized"))
+  duplicates <- match.arg(duplicates)
+  sc_check_matrix_ids(expression)
+  sc_numeric_matrix(expression, counts = scale == "counts", nonnegative = scale == "counts")
+  if (duplicates == "sum" && scale != "counts") {
+    sc_input("Duplicate-feature summation requires raw integer counts.")
+  }
+  rows <- gene_mapping_rows(mapping, rownames(expression))
+  if (duplicates == "error" && any(rows$duplicate_target)) {
+    sc_input("Shared target IDs require an explicit drop policy or raw-count summation. Inspect gene_mapping_rows().")
+  }
+  keep <- rows$status == "unique" & !(duplicates == "drop" & rows$duplicate_target)
+  kept <- rows[keep, , drop = FALSE]
+  if (duplicates == "sum" && anyDuplicated(kept$key)) {
+    sc_input("Several input rows represent the same source gene. Resolve version aliases before summing counts.")
+  }
+  out <- expression[keep, , drop = FALSE]
+  target_ids <- unique(kept$target_id)
+  if (duplicates == "sum" && any(kept$duplicate_target)) {
+    membership <- Matrix::sparseMatrix(i = match(kept$target_id, target_ids), j = seq_len(nrow(kept)),
+                                        x = 1, dims = c(length(target_ids), nrow(kept)))
+    out <- membership %*% out
+  }
+  dimnames(out) <- list(target_ids, colnames(expression))
+  rows$action <- ifelse(keep, ifelse(rows$duplicate_target, "summed", "retained"),
+                        ifelse(rows$duplicate_target, "excluded_duplicate", rows$status))
+  summary <- gene_mapping_coverage(rows)
+  summary$excluded <- sum(!keep)
+  summary$output_features <- nrow(out)
+  summary$collapsed <- sum(keep) - nrow(out)
+  list(expression = out, mapping = rows, summary = summary, scale = scale, duplicates = duplicates)
+}
+
+local_gmt_collections <- function(files = NULL, species = "human", id_type = "SYMBOL", directory = file.path(
                                     Sys.getenv("BDA_CONDA_PREFIX", unset = file.path(R.home(), "..", "..")),
                                     "share", "biodiscovery", "gene-sets")) {
+  bundled <- is.null(files) && missing(directory)
+  if (is.null(files)) {
+    if (!identical(species, "human") || !identical(id_type, "SYMBOL")) {
+      sc_input("Bundled MSigDB collections use human gene symbols. Supply a matching GMT for other identifiers.")
+    }
+    files <- stats::setNames(file.path("msigdb-2025.1.Hs", paste0("msigdb-", c("go", "kegg", "reactome"), ".gmt")),
+                             c("GO", "KEGG", "Reactome"))
+  }
   if (!is.character(files) || !length(files) || is.null(names(files)) || anyDuplicated(names(files)) ||
       !all(names(files) %in% c("GO", "KEGG", "Reactome"))) {
     sc_input("Supply named GO, KEGG or Reactome GMT paths relative to directory.")
@@ -61,6 +154,7 @@ local_gmt_collections <- function(files, species, id_type, directory = file.path
   missing <- !file.exists(paths) | file.access(paths, 4) != 0L
   if (any(missing)) sc_input(paste("GMT unavailable in this R session:", paste(paths[missing], collapse = ", ")))
   stats::setNames(lapply(paths, function(path) {
-    list(species = species, id_type = id_type, terms = normalizePath(path, mustWork = TRUE))
+    list(species = species, id_type = id_type, terms = normalizePath(path, mustWork = TRUE),
+         release = if (bundled) "MSigDB 2025.1.Hs" else NULL)
   }), names(files))
 }

@@ -1,9 +1,15 @@
 ---
 name: single-cell-preprocessing
-description: "Filter and normalize a Seurat single-cell RNA object, with optional per-capture ambient RNA filtering, doublet classification and cell-cycle scoring. Use for raw RNA counts and QC."
+description: "QC raw human or mouse single-cell RNA counts in Seurat, then log-normalize or run SCTransform. Inspect counts, detected genes and mitochondrial fraction. Optional decontX and scDblFinder require their R packages and capture labels. Cell-cycle scoring uses supplied gene sets."
 ---
 
 # Single-cell preprocessing
+
+## Interface at a glance
+
+`run_seurat_workflow()` returns `status`, `object` (a Seurat object when retained cells remain), and `qc` (a data frame for all input cells). Use `preprocessing_cells()` for QC rows, then `qc$object` for downstream Seurat calls after checking status.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Use raw counts with named cells and features. Inspect count depths, features, mitochondrial fraction and the capture column before choosing QC thresholds. Standard normalization and SCT are independent choices. Capture-level cleanup is opt-in. If features are Ensembl IDs, supply an ID-to-symbol vector through `feature_symbols` before applying mitochondrial filtering.
 
@@ -19,7 +25,9 @@ source(file.path(skill_root, "single-cell-preprocessing/scripts/preprocess.R"))
 qc <- run_seurat_workflow(obj, ncount_rna_min = 0, nfeature_rna_min = 0,
                           percent_mt_max = NULL, nfeatures = 80)
 preprocessing_overview(qc)
-preprocessing_cells(qc, retained = TRUE, sort = "counts")
+retained <- preprocessing_cells(qc, retained = TRUE, sort = "counts")
+retained[, c("cell_id", "total", "features", "retained")]
+if (qc$status == "ok") normalized_object <- qc$object
 save_sc_plot(plot_preprocessing_qc(qc), "preprocessing_qc")
 ```
 

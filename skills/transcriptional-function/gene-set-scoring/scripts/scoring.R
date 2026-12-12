@@ -30,3 +30,39 @@ plot_gene_set_scores <- function(result, set, groups=NULL, family=sc_font()) {
   ggplot2::ggplot(tab,ggplot2::aes(group,AUC)) + ggplot2::geom_boxplot() +
     ggplot2::labs(title=set,x=NULL) + theme_sc_minimal(family=family)
 }
+
+summarize_gene_set_scores <- function(result, set, metadata = NULL, group_col = NULL, unit_col = NULL,
+                                      reference = NULL, target = NULL, limit = 20L, filters = NULL) {
+  ids <- colnames(result$scores)
+  if (!sc_scalar(set) || !set %in% rownames(result$scores)) sc_input("Choose a scored gene set.")
+  if (!is.null(filters)) {
+    md <- sc_query_metadata(ids, metadata, names(filters))
+    ids <- ids[sc_select_cells(md, filters)]
+  }
+  if (!length(ids)) sc_input("No scored observations match the filters.")
+  values <- as.numeric(result$scores[set, ids])
+  out <- sc_profile_summary(values, ids, metadata, group_col, unit_col, reference, target)
+  coverage <- result$coverage[result$coverage$set == set, , drop = FALSE]
+  coverage$fraction <- coverage$mapped / coverage$requested
+  out$unit_rows <- NROW(out$units)
+  if (!is.null(out$units)) out$units <- sc_top(out$units, limit = limit)
+  out$group_rows <- nrow(out$summary)
+  out$summary <- sc_top(out$summary, limit = limit)
+  out$coverage <- coverage
+  out$method <- if (is.null(result$method)) "AUCell" else result$method
+  out$scale <- switch(out$method,
+    AUCell = "Recovery AUC within the ranked feature window",
+    UCell = "Within-profile rank enrichment",
+    GSVA = "GSVA enrichment on the supplied profile collection",
+    ssGSEA = "Native single-profile rank enrichment",
+    AddModuleScore = "Mean signature expression minus matched control expression",
+    singscore = "Centered within-profile rank score")
+  out$set <- set
+  out
+}
+
+plot_gene_set_summary <- function(result, family = sc_font()) {
+  ggplot2::ggplot(result$summary, ggplot2::aes(group, median)) +
+    ggplot2::geom_linerange(ggplot2::aes(ymin = q25, ymax = q75)) + ggplot2::geom_point() +
+    ggplot2::labs(x = NULL, y = paste(result$set, result$method, "score")) + theme_sc_minimal(family = family)
+}

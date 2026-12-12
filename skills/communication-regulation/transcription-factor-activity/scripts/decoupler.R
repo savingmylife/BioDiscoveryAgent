@@ -1,4 +1,5 @@
 collectri_network <- function(file = NULL) {
+  bundled <- is.null(file)
   if (is.null(file)) {
     prefix <- Sys.getenv("BDA_CONDA_PREFIX", unset = file.path(R.home(), "..", ".."))
     file <- file.path(prefix, "share", "biodiscovery", "collectri", "CollecTRI_regulons.csv")
@@ -8,7 +9,11 @@ collectri_network <- function(file = NULL) {
   if (!all(c("source","target","weight") %in% names(tab)) || !is.numeric(tab$weight) ||
       any(!is.finite(tab$weight))) sc_input("Invalid CollecTRI regulon columns or weights.")
   tab$mor <- tab$weight
-  attr(tab, "release") <- "CollecTRI, Zenodo 8192729 (human)"
+  if (bundled) {
+    attr(tab, "release") <- "CollecTRI, Zenodo 8192729 (human)"
+    attr(tab, "species") <- "human"
+    attr(tab, "id_type") <- "SYMBOL"
+  }
   tab
 }
 
@@ -26,6 +31,7 @@ run_decoupler_tf <- function(expression, network = collectri_network(),
     sc_input("Provide a network with unique, finite weighted regulator-target pairs.")
   }
   release <- attr(network,"release")
+  prior_targets <- table(network$source[network$mor != 0])
   sub <- network[network$target %in% rownames(expression) & network$mor != 0, , drop = FALSE]
   coverage <- table(sub$source)
   sub <- sub[sub$source %in% names(coverage)[coverage >= min_targets], , drop = FALSE]
@@ -38,7 +44,7 @@ run_decoupler_tf <- function(expression, network = collectri_network(),
                         wsum = list(.mor = "mor", times = permutations, seed = seed))
   } else params$.mor <- "mor"
   native <- sc_with_seed(seed, do.call(engine, params))
-  list(status = "ok", table = as.data.frame(native), coverage = coverage, network = sub,
+  list(status = "ok", table = as.data.frame(native), coverage = coverage, prior_targets = prior_targets, network = sub,
        method = method, release = release, seed = seed)
 }
 

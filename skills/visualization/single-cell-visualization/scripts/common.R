@@ -247,3 +247,54 @@ sc_with_seed <- function(seed, code) {
   set.seed(seed)
   force(code)
 }
+
+sc_query_metadata <- function(ids, metadata = NULL, fields = character()) {
+  if (is.null(metadata) && !length(fields)) return(data.frame(row.names = ids))
+  if (!is.data.frame(metadata) || !sc_strings(fields) || !all(fields %in% names(metadata)) ||
+      !all(ids %in% rownames(metadata))) sc_input("Supply ID-indexed metadata with the requested fields.")
+  metadata[ids, fields, drop = FALSE]
+}
+
+sc_distribution <- function(x) {
+  values <- x[is.finite(x)]
+  q <- if (length(values)) stats::quantile(values, c(0, .25, .5, .75, 1), names = FALSE) else rep(NA_real_, 5)
+  data.frame(n = length(x), observed = length(values), mean = if (length(values)) mean(values) else NA_real_,
+             min = q[1], q25 = q[2], median = q[3], q75 = q[4], max = q[5])
+}
+
+sc_profile_summary <- function(values, ids, metadata, group_col, unit_col = NULL, reference = NULL, target = NULL) {
+  if ((!is.null(group_col) && !sc_scalar(group_col)) || (!is.null(unit_col) && !sc_scalar(unit_col))) {
+    sc_input("Specify one grouping field and one biological-unit field.")
+  }
+  fields <- unique(c(group_col, unit_col))
+  md <- sc_query_metadata(ids, metadata, fields)
+  if (is.null(group_col)) md$group <- "all"
+  labels <- sc_labels(if (is.null(group_col)) md$group else md[[group_col]], "group")
+  observations <- data.frame(id = ids, group = labels, value = values)
+  unit <- NULL
+  if (!is.null(unit_col)) {
+    observations$unit <- sc_labels(md[[unit_col]], "biological unit")
+    parts <- split(seq_along(ids), interaction(observations$group, observations$unit, drop = TRUE))
+    unit <- do.call(rbind, lapply(parts, function(i) {
+      d <- sc_distribution(values[i])
+      data.frame(group = labels[i[1]], unit = observations$unit[i[1]], value = d$mean,
+                 observations = d$n, observed = d$observed)
+    }))
+  }
+  data <- if (is.null(unit)) observations else unit
+  summary <- do.call(rbind, lapply(split(data$value, data$group), sc_distribution))
+  summary$group <- rownames(summary)
+  rownames(summary) <- NULL
+  contrast <- NULL
+  if (!is.null(reference) || !is.null(target)) {
+    if (is.null(unit) || !sc_scalar(reference) || !sc_scalar(target) ||
+        reference == target || !all(c(reference, target) %in% summary$group)) {
+      sc_input("For contrasts supply a biological-unit column and two observed groups.")
+    }
+    a <- summary[match(reference, summary$group), ]
+    b <- summary[match(target, summary$group), ]
+    contrast <- data.frame(reference = reference, target = target, reference_n = a$observed,
+                           target_n = b$observed, difference = b$mean - a$mean)
+  }
+  list(summary = summary, units = unit, contrast = contrast)
+}

@@ -1,14 +1,12 @@
-fit_tdeseq <- function(counts, normalized, metadata, genes, sample, stage, covariates = character(),
-                       fit_model = c("lmm", "lm"), min_cells = 3L, seed = 1L) {
+fit_tdeseq <- function(counts, normalized = NULL, metadata, genes, sample, stage, covariates = character(),
+                       fit_model = c("lmm", "lm"), min_cells = 3L, seed = 1L,
+                       pct = 0.1, min_lfc = 0, fdr = 0.05) {
   sc_check_matrix_ids(counts)
-  sc_check_matrix_ids(normalized)
   sc_numeric_matrix(counts, counts = TRUE)
-  sc_numeric_matrix(normalized, nonnegative = FALSE)
   fit_model <- match.arg(fit_model)
   fields <- c(sample, stage, covariates)
   ids <- colnames(counts)
   if (!is.data.frame(metadata) || !setequal(ids, rownames(metadata)) ||
-      !setequal(rownames(counts), rownames(normalized)) || !setequal(ids, colnames(normalized)) ||
       !all(fields %in% names(metadata)) || anyDuplicated(fields) || anyNA(metadata[fields]) ||
       !is.numeric(metadata[[stage]]) || any(!is.finite(metadata[[stage]])) ||
       length(unique(metadata[[stage]])) < 3L || any(table(metadata[[stage]]) < min_cells) ||
@@ -19,39 +17,61 @@ fit_tdeseq <- function(counts, normalized, metadata, genes, sample, stage, covar
   if (fit_model == "lmm" && length(unique(metadata[[sample]])) < 3L) {
     sc_input("The mixed-effects fit requires at least three biological samples.")
   }
-  normalized <- normalized[rownames(counts), ids, drop = FALSE]
+  if (any(Matrix::colSums(counts) <= 0)) sc_input("Exclude zero-library cells before fitting.")
   sc_require("TDEseq")
+  if (is.null(normalized)) normalized <- TDEseq::NormDataTDEseq(data = counts, verbose = FALSE)
+  sc_check_matrix_ids(normalized)
+  sc_numeric_matrix(normalized, nonnegative = FALSE)
+  if (!setequal(rownames(counts), rownames(normalized)) || !setequal(ids, colnames(normalized))) {
+    sc_input("Align normalized expression to counts by IDs.")
+  }
+  normalized <- normalized[rownames(counts), ids, drop = FALSE]
+  stages <- sort(unique(metadata[[stage]]))
+  stage_grid <- data.frame(stage_index = seq_along(stages) - 1L, stage = stages)
+  # The native cell-based model uses consecutive ranks for its spline basis.
+  # Pass the original labels so native ChangePoint is reported on the supplied grid.
   obj <- TDEseq::CreateTDEseqObject(counts = counts, data = normalized, meta.data = metadata)
   obj <- sc_with_seed(seed, TDEseq::tdeseq(obj, features = genes, num.core = 1L, verbose = FALSE,
     tde.param = list(sample.var = sample, stage.var = stage, cov.var = if (length(covariates)) covariates,
-                     fit.model = fit_model, pct = 0.1, tde.thr = 0.05, lfc = 0, max.gcells = Inf,
+                     fit.model = fit_model, pct = pct, tde.thr = fdr, lfc = min_lfc, max.gcells = Inf,
                      min.tcells = min_cells, mod = "FastLMM")))
   native <- as.data.frame(TDEseq::GetTDEseqAssayData(obj, slot = "tde"))
+  fitted <- TDEseq::GetTDEseqAssayData(obj, slot = "fit")
+  if (length(fitted) && !identical(colnames(fitted), as.character(stage_grid$stage_index))) {
+    sc_input("TDEseq returned an unexpected fitted stage index; cannot align it to sampling times.")
+  }
+  if (length(fitted)) colnames(fitted) <- as.character(stage_grid$stage)
   list(table = native, model = obj, fit_model = fit_model, stage = stage, sample = sample,
-       seed = seed, method = "TDEseq")
+       seed = seed, method = "TDEseq", fitted = fitted, stage_grid = stage_grid,
+       time_scale = "ordinal_stage")
 }
 
-tdeseq_results <- function(result, genes = NULL, limit = 20L) {
+tdeseq_results <- function(result, genes = NULL, limit = 20L, pattern = NULL, max_fdr = NULL) {
   tab <- result$table
   if (!is.null(genes)) {
     field <- intersect(c("gene", "feature", "features", "Gene"), names(tab))
     key <- if (length(field)) tab[[field[1]]] else rownames(tab)
     tab <- tab[key %in% genes, , drop = FALSE]
   }
+  if (!is.null(pattern)) tab <- tab[tab$pattern %in% pattern, , drop = FALSE]
+  if (!is.null(max_fdr)) tab <- tab[which(tab$padj <= max_fdr), , drop = FALSE]
   sc_top(tab, limit = limit)
 }
 
 plot_tdeseq_pattern <- function(result, genes, family = sc_font()) {
-  TDEseq::PatternLine(result$model, feature.show = genes) +
-    ggplot2::theme(text = ggplot2::element_text(family = family))
+  points <- tdeseq_curves(result, genes, limit = NULL)
+  ggplot2::ggplot(points, ggplot2::aes(stage, fitted, colour = gene, group = gene)) +
+    ggplot2::geom_line() + ggplot2::geom_point() +
+    ggplot2::labs(x = "Sampling stage", y = "Fitted log expression") +
+    theme_sc_minimal(family = family)
 }
 
 tdeseq_curves <- function(result, genes, limit = 20L) {
-  fitted <- TDEseq::GetTDEseqAssayData(result$model, slot = "fit")
+  fitted <- result$fitted
   if (!sc_strings(genes) || !length(genes) || !all(genes %in% rownames(fitted))) {
     sc_input("Choose genes with native TDEseq fitted values.")
   }
-  time <- as.numeric(colnames(fitted))
+  time <- result$stage_grid$stage
   rows <- do.call(rbind, lapply(genes, function(gene) {
     data.frame(gene = gene, stage = time, fitted = as.numeric(fitted[gene, ]))
   }))
@@ -89,8 +109,12 @@ fit_dynamic_modules <- function(result, genes, modules = 3L, points = 60L) {
        axis = if (identical(result$method, "TDEseq")) "Stage" else "Pseudotime")
 }
 
-dynamic_module_genes <- function(result, modules = NULL, limit = 20L) {
+dynamic_module_genes <- function(result, modules = NULL, limit = 20L, module = NULL) {
   tab <- result$table
+  if (!is.null(module)) {
+    if (!is.null(modules)) sc_input("Supply only one of modules and module.")
+    modules <- module
+  }
   if (!is.null(modules)) tab <- tab[tab$module %in% modules, , drop = FALSE]
   sc_top(tab, order(tab$module, tab$gene), limit)
 }

@@ -112,3 +112,43 @@ plot_rctd_coordinates <- function(result, cell_type, family = sc_font()) {
     ggplot2::scale_colour_viridis_c(na.value = "grey80") +
     ggplot2::labs(colour = cell_type) + theme_sc_minimal(family = family)
 }
+
+rctd_spatial_summary <- function(result, cell_type, metadata = NULL, region_col = NULL,
+                                 slice_col = NULL, limit = 20L) {
+  if (identical(result$status, "ok")) result <- list(slice = result)
+  if (!length(result) || !sc_strings(names(result))) sc_input("Supply a fitted RCTD result or named slice results.")
+  status <- data.frame(slice = names(result), status = vapply(result, function(x) x$status, character(1)))
+  fitted_slices <- status$slice[status$status == "ok"]
+  if (length(result) > 1L && !is.null(metadata) &&
+      (!is.list(metadata) || is.data.frame(metadata) || !all(fitted_slices %in% names(metadata)))) {
+    sc_input("Supply spot-indexed metadata separately for each named slice.")
+  }
+  rows <- lapply(fitted_slices, function(name) {
+    fit <- result[[name]]
+    weights <- rctd_weights(fit, cell_type, limit = NULL)
+    fields <- unique(c(region_col, slice_col))
+    md <- if (is.null(metadata)) fit$object[[]] else if (is.data.frame(metadata)) metadata else metadata[[name]]
+    labels <- sc_query_metadata(weights$spot, md, fields)
+    groups <- sc_groups(labels, fields)
+    do.call(rbind, lapply(groups, function(i) {
+      metrics <- cbind(slice = name, cell_type = cell_type, sc_distribution(weights$weight[i]))
+      out <- cbind(metrics, labels[i[1], , drop = FALSE], row.names = NULL)
+      names(out) <- make.unique(names(out), sep = "_metadata")
+      out
+    }))
+  })
+  tab <- if (length(rows)) do.call(rbind, rows) else data.frame()
+  list(table = sc_top(tab, limit = limit), rows = nrow(tab), status = status)
+}
+
+plot_rctd_spatial_summary <- function(summary, group_col = "slice", family = sc_font()) {
+  if (!nrow(summary$table) || !sc_scalar(group_col) || !group_col %in% names(summary$table)) {
+    sc_input("Choose a grouping field from the spatial summary.")
+  }
+  tab <- summary$table
+  tab$plot_group <- tab[[group_col]]
+  ggplot2::ggplot(tab, ggplot2::aes(plot_group, median)) +
+    ggplot2::geom_linerange(ggplot2::aes(ymin = q25, ymax = q75)) + ggplot2::geom_point() +
+    ggplot2::facet_wrap(~slice) + ggplot2::labs(x = group_col, y = "Fitted weight") +
+    theme_sc_minimal(family = family)
+}

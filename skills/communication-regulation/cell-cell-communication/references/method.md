@@ -5,3 +5,9 @@ For Ensembl assays, map to unambiguous species-matched symbols on a separate obj
 Pass a character vector of pathway names as `signaling` to limit bubble plots to a readable subset of a computed result.
 
 With `sample_col`, CellChat receives the supplied sample IDs within each group. Without it, the group is treated as a single pooled sample. Passing sample IDs does not turn the descriptive group comparison into an independent-sample test.
+
+## Archived COVID-19 failure
+
+In run `covid19-v03-skill-library-01`, `executions/039.R` called `computeCommunProb()` after `identifyOverExpressedGenes()`. That script kept the first annotation row per Ensembl ID and the highest-mean expression row per shared symbol. It omitted donor sample labels. An isolated replay of its normal-group call reproduced the out-of-bounds error and found zero rows in `chat@LR$LRsig` immediately before probability estimation. CellChat 2.1.2 reads that slot by default. Its native helper iterates over `1:nLR`, which produces indices for an empty interaction set and can enter complex calculation with invalid rows. The error location alone does not establish a missing subunit in a valid inferred receptor.
+
+`run_cellchat_comparison()` calls `identifyOverExpressedInteractions()` after gene selection and checks that the interaction set is nonempty before computing probabilities. Native selection checks complex subunits through the CellChatDB complex table. The wrapper also supplies sample identifiers when available and excludes ambiguous or duplicate symbols before fitting. In an isolated check of 100 cells per type across three cell types per condition, the official wrapper returned five pathways in each group and 29 normal versus 48 COVID-19 ligand–receptor edge rows. These counts describe the verification subset.

@@ -48,6 +48,34 @@ snapshot, with paths such as /skills/cell-composition/scripts/composition.R.
 
 - [single-cell-visualization](visualization/single-cell-visualization/SKILL.md)
 
+## Query and visualization coverage
+
+| Skill | Result to inspect before choosing the next analysis |
+| --- | --- |
+| dataset-profiling | Assay and layer dimensions, missingness, sample coverage and experimental units |
+| metadata-query | Observed combinations, selected denominators and numeric metadata summaries |
+| expression-query | Mean and positive fraction on the chosen expression layer |
+| single-cell-preprocessing | Cell retention, QC metrics and optional contamination or doublet calls |
+| data-conversion | Feature and cell dimensions and the exported artifact manifest |
+| single-cell-reclustering | Cluster sizes, group representation and embedding coordinates |
+| cell-composition | Pooled and sample-level proportions, omitted cells and group changes |
+| differential-abundance | Native effects and tests, plus Milo membership, sample coverage and embedding centroids |
+| differential-expression | Stratum status, detection fractions, effect direction and adjusted p-values |
+| single-cell-pseudobulk | Biological replication, aligned aggregate metadata, normalized profiles and tested contrasts |
+| functional-enrichment | Identifier coverage, tested background, enriched terms and leading query hits per term |
+| gene-set-enrichment | Signed NES, adjusted p-values, running enrichment and leading-edge genes |
+| gene-set-scoring | Signature coverage and score distributions within groups or biological units |
+| gene-correlation | Pair coverage, direction, covariate-adjusted coefficients and diagnostics |
+| pseudotime-analysis | Native roots and topology, terminal nodes, lineage coverage and stratified distributions |
+| dynamic-expression | Native tests and fitting outcomes, lineage-specific amplitudes and peaks, module trends and representatives |
+| cell-cell-communication | Sender/receiver flow, pathway changes and candidate ligand–receptor contributions |
+| ligand-target-analysis | Candidate activity, predicted target prior weights and exploratory overlap with CellChat |
+| transcription-factor-activity | Activity by biological unit, group contrasts, signed target coverage and native score statistic |
+| gene-coexpression-network | Soft-power diagnostics, eigengenes, kME, connectivity, candidate hubs and trait associations |
+| spatial-deconvolution | Fitted spot coverage and abundance distributions by region or slice |
+| spatial-neighborhood | Neighborhood category composition, native enrichment tests and continuous colocation by block |
+| single-cell-visualization | Reusable embedding and dot-plot tables with observed group counts |
+
 ## Offline tests
 
 Run the new Skill regression from the repository root. Set the optional
@@ -55,6 +83,7 @@ BDA_TEST_OUTPUT environment variable to a fresh directory to retain CSV, PDF
 and PNG fixtures. BDA_SKILL_ROOT can point to an archived Skill snapshot.
 
     Rscript --vanilla tests/skill_library_v3.R
+    Rscript --vanilla tests/skill_query.R
     python -m unittest discover -s tests -p "test_skill_layout.py"
 
 ## Native method environments

@@ -1,9 +1,15 @@
 ---
 name: functional-enrichment
-description: "Run local-GMT GO, KEGG and Reactome overrepresentation with clusterProfiler, explicit tested background, matching species and identifier type, and reusable result tables."
+description: "Identify overrepresented GO, KEGG or Reactome terms in a gene list using clusterProfiler and local GMT files or TERM2GENE tables. Match species and ID type to the tested gene background. Human and mouse ID mapping requires readable OrgDb SQLite annotations."
 ---
 
 # Functional enrichment
+
+## Interface at a glance
+
+`enrichment_overview(ora)` summarizes all collections. Pass a single collection such as `ora$results$GO` to `enrichment_terms()` and use the returned data frame directly. Gene mapping returns `map$table` for per-ID records. `mapped_gene_ids()` returns a named character vector, with `NA` for ambiguous or unmapped inputs.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Supply selected genes, the eligible tested universe, species and exact ID type. Each named collection contains a local GMT or term-to-gene table plus matching species and identifier metadata.
 
@@ -21,16 +27,17 @@ source(file.path(skill_root, "functional-enrichment/scripts/genes.R"))
 hits <- pseudobulk_genes(fit, max_fdr = 0.05, limit = NULL)$gene
 map <- map_gene_ids(fit$tested_genes, "ENSEMBL", "SYMBOL", species = "human")
 gene_mapping_overview(map)
+head(map$table[, c("input_id", "target_id", "status")])
+# Database provenance is a two-column data frame with name and value.
+head(map$metadata[, c("name", "value")])
 background <- unique(stats::na.omit(unname(mapped_gene_ids(map))))
 query <- unique(stats::na.omit(unname(mapped_gene_ids(map, hits))))
-collections <- local_gmt_collections(c(GO = "msigdb-2025.1.Hs/msigdb-go.gmt",
-                                       KEGG = "msigdb-2025.1.Hs/msigdb-kegg.gmt",
-                                       Reactome = "msigdb-2025.1.Hs/msigdb-reactome.gmt"),
-                                     "human", "SYMBOL")
+collections <- local_gmt_collections() # Human MSigDB 2025.1, SYMBOL
 if (length(query)) {
   ora <- run_batch_enrichment(query, background, collections, "human", "SYMBOL")
   enrichment_overview(ora)
-  enrichment_terms(ora$results$GO)
+  go_terms <- enrichment_terms(ora$results$GO)
+  if (nrow(go_terms)) print(go_terms[, c("ID", "Description", "p.adjust", "Count")])
   if (ora$results$GO$status == "ok") save_sc_plot(plot_enrichment_terms(ora$results$GO), "go")
 }
 ```
@@ -51,3 +58,38 @@ datasets can supply a readable directory or TERM2GENE data frames. Use the
 same species and identifier type for query, tested background and collections.
 The run retains each model and result table. The overview reports mapping
 coverage and statuses, with missing coverage recorded as `NA` when unavailable.
+
+## Reuse a differential expression result
+
+The full table of a single completed contrast supplies both hits and the actual tested background. For Seurat RNA Wilcoxon, use the finite raw p-value rows from a two-sided result without outcome-dependent reporting filters. Select significant hits from those same rows.
+
+```r
+tab <- de_genes(de, selected_stratum, limit = NULL)$table
+stopifnot(is.data.frame(tab), "p_val" %in% names(tab))
+tested <- tab[is.finite(tab$p_val), , drop = FALSE]
+background <- tested$gene
+hits <- tested$gene[which(tested$p_val_adj <= 0.05)]
+if (length(hits)) {
+  ora <- run_batch_enrichment(hits, background, collections, species, id_type)
+  enrichment_overview(ora)
+}
+```
+
+For edgeR, use `fit$tested_genes` as the tested universe and significant genes from `pseudobulk_genes(fit, max_fdr = ..., limit = NULL)`. Match species and ID type across hits, background and gene sets. If mapping identifiers, apply one map to the whole tested universe, apply the same unique-mapping policy to hits, and record losses. A display page, significant-only output, or all assay features does not establish the actual tested universe.
+
+## Reuse one annotation mapping
+
+Create the mapping once from the shared feature universe. Store the mapping list in the R session or with `saveRDS()` for later use. Keep the source assay and DE statistics on their existing IDs.
+
+```r
+mapping <- map_gene_ids(rownames(raw_counts), "ENSEMBL", "SYMBOL", species = "human")
+gene_mapping_coverage(gene_mapping_rows(mapping))
+labeled <- annotate_gene_table(de_table, mapping)
+symbol_counts <- map_gene_matrix(pb$counts, mapping, scale = "counts", duplicates = "sum")
+symbol_expression <- map_gene_matrix(normalized_cells, mapping,
+                                     scale = "log_normalized", duplicates = "drop")
+symbol_counts$summary
+symbol_expression$summary
+```
+
+The expression outputs keep the input sample or cell columns in order. `"drop"` excludes all rows of a shared target within that input. `"sum"` pools raw counts of distinct source genes and rejects multiple versions of the same source gene. If count pooling is appropriate for a normalized analysis, pool on the raw scale and normalize again. Use `mapped_gene_ids()` for lists and inspect the parallel mapping before choosing a rule for duplicate output IDs. [Mapping policies and resource versions](references/interfaces.md).

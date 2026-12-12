@@ -1,9 +1,15 @@
 ---
 name: single-cell-reclustering
-description: "Reprocess a selected Seurat cell population and construct PCA, neighbors, clusters and UMAP, with optional Harmony. Use for subcluster analysis or embedding a prepared object."
+description: "Find finer populations within a selected Seurat subset by log normalization or SCTransform, then PCA, neighbor clustering and UMAP. Also build an embedding from an already scaled assay. Optional Harmony correction requires the harmony R package and a defined batch field."
 ---
 
 # Single-cell reclustering
+
+## Interface at a glance
+
+Both reclustering functions return a Seurat object. Use `recluster_overview()` for a count data frame with `cluster`, `Freq`, and optional `group`. Use `SeuratObject::Idents()` for the named cluster assignments and `reduction_plot_data()` for coordinates.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Use an explicit annotation column and observed cell-type labels. Alternatively, call `cluster_sc_object` on a Seurat object with scaled variable features from preprocessing. Pick PCA dimensions and neighborhood sizes below the subset size.
 
@@ -19,7 +25,8 @@ source(file.path(skill_root, "single-cell-reclustering/scripts/recluster.R"))
 population <- unique(as.character(stats::na.omit(obj$celltype)))[1]
 clustered <- recluster_seurat_subset(obj, population, "celltype", nfeatures = 80,
                                       n_pcs = 8, dims = 1:6, k = 8, umap_neighbors = 10)
-recluster_overview(clustered, "condition")
+counts_by_cluster <- recluster_overview(clustered, "condition")
+counts_by_cluster[, c("cluster", "group", "Freq")]
 save_sc_plot(plot_recluster_counts(clustered), "cluster_counts")
 source(file.path(skill_root, "single-cell-visualization/scripts/visualization.R"))
 embedding <- reduction_plot_data(clustered, group_col = "seurat_clusters")

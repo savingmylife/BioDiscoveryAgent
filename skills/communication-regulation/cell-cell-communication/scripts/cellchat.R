@@ -185,3 +185,49 @@ plot_cellchat_bubble <- function(result, reference, target, sources = NULL, targ
                              signaling = signaling, comparison = comparison) +
     ggplot2::theme(text = ggplot2::element_text(family = sc_font()))
 }
+
+cellchat_signal_overview <- function(result, group, cell_type = NULL, pathways = NULL, limit = 15L) {
+  paths <- cellchat_edges(result, group, pathways = pathways)
+  if (!nrow(paths$table)) return(list(status = paths$status, group = group, matched = 0L))
+  d <- paths$table
+  connected <- unique(c(as.character(d$source), as.character(d$target)))
+  labels <- sort(unique(c(connected, cell_type)))
+  if (!is.null(cell_type) && !all(cell_type %in% names(result$groups[[group]]$cell_counts))) {
+    sc_input("Choose observed cell types.")
+  }
+  flow <- function(field) {
+    scores <- tapply(d$prob, d[[field]], sum)
+    total <- unname(scores[labels])
+    replace(total, is.na(total), 0)
+  }
+  send <- flow("source")
+  receive <- flow("target")
+  nodes <- data.frame(cell_type = labels, outgoing = send, incoming = receive)
+  selected <- if (is.null(cell_type)) rep(TRUE, length(labels)) else labels %in% cell_type
+  touching <- if (is.null(cell_type)) d else d[d$source %in% cell_type | d$target %in% cell_type, , drop = FALSE]
+  pairs <- if (nrow(touching)) stats::aggregate(prob ~ source + target, touching, sum) else
+    data.frame(source = character(), target = character(), prob = numeric())
+  path_totals <- if (nrow(touching)) stats::aggregate(prob ~ pathway_name, touching, sum) else
+    data.frame(pathway_name = character(), prob = numeric())
+  ranked <- function(tab) sc_top(tab, order(-tab$prob), limit)
+  list(status = paths$status, group = group, matched = paths$matched, connected_types = length(connected),
+       total_probability = sum(d$prob), nodes = sc_top(nodes[which(selected), ],
+         order(-(send + receive)[selected]), limit), pairs = ranked(pairs), pathways = ranked(path_totals),
+       outgoing = if (!is.null(cell_type)) ranked(d[d$source %in% cell_type, ]),
+       incoming = if (!is.null(cell_type)) ranked(d[d$target %in% cell_type, ]))
+}
+
+cellchat_ligand_contributions <- function(result, group, pathway, sources = NULL, targets = NULL, limit = 20L) {
+  edges <- cellchat_edges(result, group, "ligand_receptor", sources, targets, pathway)
+  if (!nrow(edges$table)) return(list(status = edges$status, table = edges$table))
+  tab <- stats::aggregate(prob ~ ligand + receptor + interaction_name, edges$table, sum)
+  tab$fraction <- tab$prob / sum(tab$prob)
+  list(status = edges$status, matched = nrow(tab), table = sc_top(tab, order(-tab$prob), limit))
+}
+
+plot_cellchat_signal_matrix <- function(overview, family = sc_font()) {
+  if (!NROW(overview$pairs)) sc_input("No computed sender–receiver pairs to plot.")
+  ggplot2::ggplot(overview$pairs, ggplot2::aes(source, target, fill = prob)) +
+    ggplot2::geom_tile() + ggplot2::labs(x = "Sender", y = "Receiver", fill = "Summed pathway score") +
+    theme_sc_minimal(family = family)
+}

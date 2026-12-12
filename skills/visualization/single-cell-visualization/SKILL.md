@@ -1,9 +1,15 @@
 ---
 name: single-cell-visualization
-description: "Build and redraw publication-style Seurat embeddings and expression dot plots. Provides shared Seurat layer checks, palette, Arial-aware graphics and PDF/PNG export."
+description: "Redraw existing Seurat embeddings and grouped expression dot plots from reusable plot data. Dot plots use a normalized assay layer and show expression level and detection fraction. Export PDF and PNG with Arial when available."
 ---
 
 # Single-cell visualization
+
+## Interface at a glance
+
+`reduction_plot_data()` and `dotplot_data()` each return a list containing a data frame at `$table`. The plots take the whole list. `embedding_overview()` returns a data frame with `group` and `Freq`.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Use an existing Seurat reduction and annotation, or a normalized assay plus exact features. Save the derived plot data independently of the figure. Use the shared helper script for all Skill graphics.
 
@@ -19,6 +25,8 @@ source(file.path(skill_root, "single-cell-visualization/scripts/visualization.R"
 embedding <- reduction_plot_data(obj, reduction = "umap", group_col = "celltype")
 selected_features <- head(rownames(sc_matrix(obj, "RNA", "data")), 5)
 dots <- dotplot_data(obj, features = selected_features, group_col = "celltype")
+embedding_overview(embedding)
+head(dots$table[, c("features.plot", "id", "pct.exp", "avg.exp.scaled")])
 save_sc_plot(plot_dimensional_reduction(embedding, style = "seurat"), "umap")
 save_sc_plot(plot_dotplot(dots), "dotplot")
 ```

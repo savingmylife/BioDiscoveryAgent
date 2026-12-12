@@ -1,0 +1,9 @@
+# differential-expression interfaces
+
+`run_pairwise_de_by_celltype(seurat_obj, group_col, target, reference = NULL, ...)` takes a Seurat object with feature × cell data and metadata group labels. Optional controls are `cell_type_col`, `assay`, `mode` (`"cell_level"` or `"cluster_markers"`), `min_cells`, `test_method`, `min_pct`, `logfc_threshold`, `padj_threshold`, `only_pos`, `test_args`. Cell-level contrasts require a reference. In cluster-marker mode with no reference, the target is compared with other cells and the group column holds cluster labels. The counts layer is used for negbinom, poisson and DESeq2. Other methods use the data layer.
+
+The return list has `mode`, `target`, `reference`, `assay`, `layer`, `results`. Each named stratum contains `status`, named target/reference `cell_counts`, and computed `table` and `significant` data frames when available. Without a cell-type column the stratum is `all_cells`. `ok` means a row passes the adjusted threshold. `no_significant_results` retains computed rows, which can be empty after FindMarkers filters. `invalid_input` can mean too few cells to test. `failed` carries a message from the engine. Global input checks raise errors.
+
+- `de_overview(result)` returns a data frame with `stratum`, `status`, `target_cells`, `reference_cells`, `reported`, `significant`. Unavailable counts of result rows are `NA`.
+- `de_genes(result, stratum, genes = NULL, significant = FALSE, limit = 20L)` returns a list with `status` and `table`. The table has character `gene` and native Seurat columns, commonly numeric `p_val`, `avg_log2FC`, `pct.1`, `pct.2`, `p_val_adj`. Percent columns are fractions. The precise fold-change column depends on the backend. `NULL` means no computed table.
+- `plot_de_effects(result, stratum)` uses the full result and returns a ggplot. Cell-level statistics use cells as observations.

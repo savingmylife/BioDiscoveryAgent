@@ -1,9 +1,23 @@
-fit_monocle2 <- function(counts, ordering_genes, root_cell, seed = 1L, centers = NULL) {
+monocle_inputs <- function(counts, cell_metadata, root_cells) {
   sc_check_matrix_ids(counts)
   sc_numeric_matrix(counts, counts = TRUE)
+  ids <- colnames(counts)
+  if (!sc_strings(root_cells) || !length(root_cells) || !all(root_cells %in% ids) ||
+      any(Matrix::colSums(counts) == 0)) {
+    sc_input("Supply observed root cells and positive cell libraries.")
+  }
+  if (is.null(cell_metadata)) return(data.frame(row.names = ids))
+  if (!is.data.frame(cell_metadata) || !setequal(rownames(cell_metadata), ids)) {
+    sc_input("Align cell metadata row names to the count matrix column IDs.")
+  }
+  cell_metadata[ids, , drop = FALSE]
+}
+
+fit_monocle2 <- function(counts, ordering_genes, root_cell, seed = 1L, centers = NULL,
+                         cell_metadata = NULL) {
+  metadata <- monocle_inputs(counts, cell_metadata, root_cell)
   if (!sc_strings(ordering_genes) || length(ordering_genes) < 3L ||
-      !all(ordering_genes %in% rownames(counts)) || length(root_cell) != 1L ||
-      !root_cell %in% colnames(counts) || any(Matrix::colSums(counts) == 0)) {
+      !all(ordering_genes %in% rownames(counts)) || length(root_cell) != 1L) {
     sc_input("Supply raw counts, at least three ordering genes and one observed root cell.")
   }
   sc_require("monocle", "DDRTree", "Biobase", "VGAM")
@@ -12,7 +26,7 @@ fit_monocle2 <- function(counts, ordering_genes, root_cell, seed = 1L, centers =
     on.exit(detach("package:DDRTree"), add = TRUE)
   }
   cds <- monocle::newCellDataSet(counts,
-    phenoData = Biobase::AnnotatedDataFrame(data.frame(row.names = colnames(counts))),
+    phenoData = Biobase::AnnotatedDataFrame(metadata),
     featureData = Biobase::AnnotatedDataFrame(data.frame(gene_short_name = rownames(counts), row.names = rownames(counts))),
     expressionFamily = VGAM::negbinomial.size())
   cds <- monocle::setOrderingFilter(BiocGenerics::estimateSizeFactors(cds), ordering_genes)
@@ -36,17 +50,17 @@ fit_monocle2 <- function(counts, ordering_genes, root_cell, seed = 1L, centers =
 }
 
 fit_monocle3 <- function(counts, root_cells, num_dim = 20L, neighbors = 15L, seed = 1L,
-                         use_partition = TRUE, close_loop = TRUE) {
-  sc_check_matrix_ids(counts)
-  sc_numeric_matrix(counts, counts = TRUE)
-  if (!sc_strings(root_cells) || !length(root_cells) || !all(root_cells %in% colnames(counts)) ||
-      any(Matrix::colSums(counts) == 0) || num_dim < 2L || num_dim >= min(dim(counts)) ||
+                         use_partition = TRUE, close_loop = TRUE, cell_metadata = NULL) {
+  metadata <- monocle_inputs(counts, cell_metadata, root_cells)
+  if (length(num_dim) != 1L || !is.finite(num_dim) || num_dim != floor(num_dim) ||
+      length(neighbors) != 1L || !is.finite(neighbors) || neighbors != floor(neighbors) ||
+      num_dim < 2L || num_dim >= min(dim(counts)) ||
       neighbors < 2L || neighbors >= ncol(counts)) {
     sc_input("Supply observed root cells, positive cell libraries and valid Monocle3 dimensions.")
   }
   sc_require("monocle3")
   cds <- monocle3::new_cell_data_set(counts,
-    cell_metadata = data.frame(row.names = colnames(counts)),
+    cell_metadata = metadata,
     gene_metadata = data.frame(gene_short_name = rownames(counts), row.names = rownames(counts)))
   cds <- sc_with_seed(seed, {
     preprocessed <- monocle3::preprocess_cds(cds, num_dim = num_dim)

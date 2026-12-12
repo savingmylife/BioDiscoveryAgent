@@ -1,6 +1,7 @@
 nichenet_priors <- function(species = c("human", "mouse"), weighted = FALSE, directory = NULL) {
   species <- match.arg(species)
-  if (is.null(directory)) {
+  bundled <- is.null(directory)
+  if (bundled) {
     prefix <- Sys.getenv("BDA_CONDA_PREFIX", unset = file.path(R.home(), "..", ".."))
     directory <- file.path(prefix, "share", "biodiscovery", "nichenet-v2")
   }
@@ -16,7 +17,8 @@ nichenet_priors <- function(species = c("human", "mouse"), weighted = FALSE, dir
   if (!is.data.frame(resources$lr) || !all(c("from", "to") %in% names(resources$lr))) {
     sc_input("NicheNet v2 ligand-receptor resource has an invalid schema.")
   }
-  c(resources, list(species = species, release = "Zenodo 7074291", files = paths))
+  c(resources, list(species = species, id_type = "SYMBOL",
+                    release = if (bundled) "Zenodo 7074291" else NULL, files = paths))
 }
 
 run_nichenet <- function(receiver_hits, receiver_background, receiver_expressed, sender_expressed,
@@ -140,4 +142,23 @@ plot_multinichenet_priorities <- function(result, limit = 20L, family = sc_font(
   ggplot2::ggplot(tab, ggplot2::aes(stats::reorder(interaction, prioritization_score), prioritization_score)) +
     ggplot2::geom_col() + ggplot2::coord_flip() + ggplot2::labs(x = NULL, y = "MultiNicheNet priority score") +
     theme_sc_minimal(family = family)
+}
+
+nichenet_signal_overlap <- function(result, edges, targets = NULL, limit = 20L, targets_per_ligand = 5L) {
+  if (!is.data.frame(edges) || !all(c("source", "target", "ligand", "receptor", "prob") %in% names(edges))) {
+    sc_input("Supply a CellChat ligand–receptor edge table for the selected context.")
+  }
+  if (!nrow(edges) || !NROW(result$activities) || !NROW(result$links)) return(data.frame())
+  eligible <- intersect(edges$ligand, result$activities$test_ligand)
+  links <- nichenet_links(result, ligands = eligible, targets = targets, limit = NULL)
+  if (!nrow(links)) return(data.frame())
+  rows <- lapply(split(links, links$ligand), function(d) {
+    d <- sc_top(d, order(-d$weight), targets_per_ligand)
+    data.frame(ligand = d$ligand[1], predicted_targets = I(list(as.character(d$target))),
+               target_weights = I(list(d$weight)))
+  })
+  scores <- result$activities[c("test_ligand", "aupr_corrected")]
+  joined <- merge(edges, scores, by.x = "ligand", by.y = "test_ligand")
+  joined <- merge(joined, do.call(rbind, rows), by = "ligand")
+  sc_top(joined, order(-joined$aupr_corrected, -joined$prob), limit)
 }

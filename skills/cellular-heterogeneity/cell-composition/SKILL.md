@@ -1,9 +1,15 @@
 ---
 name: cell-composition
-description: "Compute cell-type counts and proportions by group or by sample within group, and draw composition bars or alluvial flows from the saved table."
+description: "Describe how annotated cell types are distributed across groups or biological samples in Seurat. Compute cell counts and within-group or within-sample fractions, compare group proportions, and redraw bar or alluvial plots from saved tables. Alluvial plots require ggalluvial."
 ---
 
 # Cell composition
+
+## Interface at a glance
+
+`cell_composition()` returns a list. Use `composition_rows()` for the data frame with `group`, `sample`, `cell_type`, `n`, `total`, `relative_freq`. Set `sample_col` for biological-sample fractions and differential-abundance input. `composition_change()` expects a group-level result and uses `reference` and `target` as fraction column names.
+
+[Inputs, return fields and result states](references/interfaces.md).
 
 Supply metadata columns naming the grouping and the cell-type annotation. Supply a sample column to retain sample-level denominators. Optional `group_order` and `cell_type_order` are explicit display orders.
 
@@ -19,7 +25,8 @@ source(file.path(skill_root, "cell-composition/scripts/composition.R"))
 by_group <- cell_composition(obj, "condition", "celltype")
 by_sample <- cell_composition(obj, "condition", "celltype", sample_col = "unit")
 composition_overview(by_sample)
-composition_rows(by_sample, sort = "frequency", limit = 8)
+rows <- composition_rows(by_sample, sort = "frequency", limit = 8)
+rows[, c("group", "sample", "cell_type", "n", "relative_freq")]
 groups <- unique(as.character(by_group$table$group))
 if (length(groups) >= 2) composition_change(by_group, reference = groups[1], target = groups[2])
 save_sc_plot(plot_sample_composition(by_sample), "composition_by_sample")
