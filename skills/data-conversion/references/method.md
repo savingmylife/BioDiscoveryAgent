@@ -1,0 +1,3 @@
+# Seurat data conversion method notes
+
+Matrix Market is features × cells on disk. Scanpy's 10x Matrix Market reader presents cells × features. The feature file has ID, name and feature type; explicitly pass aligned symbols or a named mapping when needed. The layer may represent a subset, so metadata and reduction rows are aligned to the exported barcodes. Reductions are separate CSVs; they are not imported by the Matrix Market reader. Gzip needs R.utils. This is a matrix and metadata bundle, not lossless Seurat serialization or H5AD writing. Preserve original files and select consistent features and identifiers for other tools.

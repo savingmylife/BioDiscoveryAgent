@@ -2,6 +2,7 @@
 import argparse
 import json
 import platform
+import re
 import sys
 from dataclasses import asdict
 from importlib.metadata import version
@@ -16,15 +17,16 @@ from .core.model import ConfiguredModel, append_model_trace, model_limits, redac
 from .core.isolation import Limits
 from .core.notebook import ResearchNotebook
 from .core.report import evidence_labels, synthesis_context
-from .core.runtime import ApprovalRequired, RRuntime, StartupError, digest, execution_status, write_json
+from .core.runtime import (ApprovalRequired, RRuntime, StartupError, check_dataset, dataset_stamp, digest,
+                           execution_status, write_json)
 from .core.skills import Skills
 from .core.context import context_limits
 from .core.workflow import IntegrityError, compile_graph, verify
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
-              mode="trusted", limits=None, approve=None, background="", constraints="",
-              finalization_budget=None, summarize_on_budget_exhaustion=False):
+              mode=None, limits=None, approve=None, background="", constraints="",
+              finalization_budget=None):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
@@ -37,20 +39,21 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     if (type(finalization_budget) is not int or not 0 <= finalization_budget < budget
             or finalization_budget and not can_summarize):
         raise ValueError("Finalization requires a summarizer and a reserve smaller than the total budget")
-    if summarize_on_budget_exhaustion and not finalization_budget:
-        raise ValueError("Budget synthesis requires at least one reserved request")
     if json.loads(json.dumps(design, allow_nan=False)) != design:
         raise ValueError("Design must contain JSON objects, arrays and scalar values")
     for key in ("unit_field", "group_field", "batch_field", "reference", "target"):
         if key in design and (not isinstance(design[key], str) or not design[key].strip()):
             raise ValueError(f"Invalid design field {key}")
+    if mode is None:
+        mode = "isolated" if fmt == "rds" else "trusted"
     if mode not in {"isolated", "reviewed", "trusted"} or (mode != "trusted" and fmt != "rds"):
         raise ValueError("General R execution requires a Seurat RDS and a valid execution mode")
     if not all(isinstance(value, str) for value in (background, constraints)):
         raise ValueError("Background and constraints must be strings")
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
-    manifest = dict(workflow="biodiscovery-v0", run_id=uuid4().hex, dataset=str(dataset),
+    stamp = dataset_stamp(dataset)
+    manifest = dict(workflow="biodiscovery-v0", run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, skills_enabled=skills is not None,
@@ -58,6 +61,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                     python=platform.python_version(), packages={p: version(p) for p in (
                         "langgraph", "langgraph-checkpoint-sqlite", "nbclient", "jupyter-client",
                         "nbformat", "anndata", "anthropic")})
+    check_dataset(manifest)
     output.mkdir(mode=0o700, parents=True, exist_ok=False)
     notebook = ResearchNotebook(output, kernel)
     notebook.start(manifest)
@@ -68,6 +72,10 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     cleanup_error = None
     phase = "Set up the run"
     try:
+        if mode == "isolated" and skills is not None:
+            scripts = skills.snapshot_scripts(output / "skills")
+            if scripts:
+                manifest["skill_scripts_sha256"] = scripts
         write_json(output / "workflow.json", manifest)
         write_json(output / "design.json", design)
         for name in ("executions", "artifacts", "prompts"):
@@ -109,6 +117,11 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
 
     try:
         evidence = {}
+        try:
+            check_dataset(manifest)
+        except (OSError, ValueError):
+            state.update(status="FAILED", reason="Original study data changed or is unavailable",
+                         stop_phase="data_integrity", error_type="DatasetIntegrityError")
         for key in state.get("evidence", []):
             try:
                 evidence[key] = verify(memory, output, key)
@@ -128,14 +141,16 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
                       evidence=evidence,
                       executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
                       cleanup_error=cleanup_error, reference_ids=state.get("reference_ids", {}),
-                      **{key: state[key] for key in ("stop_phase", "error_type") if key in state})
+                      **{key: state[key] for key in ("stop_phase", "error_type", "context_budget") if key in state})
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
         if report["conclusion"] and report["conclusion"]["status"] != report["status"]:
             report["conclusion"] = None
         if finalization_budget and report["status"] == "BUDGET_EXHAUSTED":
             notebook.book.metadata["phase"] = "finalization"
             notebook.save()
-            summary, responses = summarize_study(model, output, report, manifest, usage["calls"])
+            summary, responses = summarize_study(model, output, report, manifest, usage["calls"],
+                                                 exchanges=state.get("exchanges", ()),
+                                                 history=state.get("history", ()))
             report["summary"] = summary
             usage.update(calls=usage["calls"] + len(responses),
                          responses=[*usage["responses"], *responses], finalization_calls=len(responses))
@@ -148,7 +163,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
             memory.db.close()
 
 
-def summarize_study(model, output, report, manifest, calls):
+def summarize_study(model, output, report, manifest, calls, *, exchanges=(), history=()):
     settings = manifest["model_limits"]
     output_tokens = settings["summary_output_tokens"]
     available = min(manifest["finalization_budget"], manifest["budget"] - calls,
@@ -156,7 +171,7 @@ def summarize_study(model, output, report, manifest, calls):
     responses = []
     failure = dict(status="skipped", error_type="BudgetExhausted")
     for turn in range(calls + 1, calls + available + 1):
-        context = synthesis_context(report, manifest, output_tokens)
+        context = synthesis_context(report, manifest, output_tokens, exchanges=exchanges, history=history)
         if context is None:
             return dict(status="skipped", error_type="ContextBudgetExceeded"), responses
 
@@ -165,6 +180,7 @@ def summarize_study(model, output, report, manifest, calls):
                                             retry=turn > calls + 1))
 
         try:
+            check_dataset(manifest)
             text, usage = model.summarize(context, audit=audit, output_tokens=output_tokens)
         except (Exception, KeyboardInterrupt) as error:
             failure = dict(status="unavailable", error_type=type(error).__name__)
@@ -176,8 +192,12 @@ def summarize_study(model, output, report, manifest, calls):
         else:
             responses.append(usage)
             labels = {label: key for key, label in evidence_labels(report).items()}
+            provided = {item["id"] for item in context["evidence"]}
+            cited = list(dict.fromkeys(re.findall(r"(?<!\w)E[0-9]{2,9}(?!\w)", text)))
             return dict(status="completed", text=redact_credentials(text),
-                        evidence=[labels[item["id"]] for item in context["evidence"]]), responses
+                        provided_evidence=[labels[item["id"]] for item in context["evidence"]],
+                        cited_evidence=[labels[label] for label in cited if label in provided],
+                        unsupported_evidence_references=[label for label in cited if label not in provided]), responses
     return failure, responses
 
 
@@ -204,8 +224,6 @@ def main(argv=None):
     p.add_argument("--budget", type=int, default=24)
     p.add_argument("--finalization-budget", type=int,
                    help="Calls reserved for synthesis within --budget (default: 1 if budget permits)")
-    p.add_argument("--summarize-on-budget-exhaustion", action="store_true",
-                   help=argparse.SUPPRESS)
     p.add_argument("--mode", choices=("isolated", "reviewed", "trusted"),
                    help="Default: isolated for RDS, trusted metadata for H5AD")
     p.add_argument("--no-skills", action="store_true", help="Run without indexing Skills or offering Skill tools")
@@ -226,15 +244,12 @@ def main(argv=None):
             raise ValueError("Provide a research goal with --research-goal or the research JSON")
         design = json.loads(args.design.read_text()) if args.design else config.get("design", {})
         limits = Limits(**{k: getattr(args, k) for k in asdict(defaults)})
-        mode = args.mode or ("isolated" if args.dataset.suffix.lower() == ".rds" else "trusted")
-        print("Research data and results may be sent to the configured model service. "
-              "Confirm that the selected data may be sent to this service.", file=sys.stderr)
+        print("Research data and results may be sent to the configured model service.", file=sys.stderr)
         report = run_study(args.dataset, args.output, goal, design, ConfiguredModel(), budget=args.budget,
-                           kernel=args.kernel, mode=mode, limits=limits, approve=approve_cell,
+                           kernel=args.kernel, mode=args.mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
                            no_skills=args.no_skills,
-                           finalization_budget=args.finalization_budget,
-                           summarize_on_budget_exhaustion=args.summarize_on_budget_exhaustion)
+                           finalization_budget=args.finalization_budget)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     print(report["status"], args.output / "research.ipynb")

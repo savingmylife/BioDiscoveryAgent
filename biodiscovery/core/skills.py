@@ -3,7 +3,9 @@ from pathlib import Path
 import re
 import os
 import stat
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+from io import TextIOWrapper
 
 import yaml
 
@@ -47,11 +49,28 @@ class Skills:
                     files.append(file.relative_to(root).as_posix())
         return files
 
-    def resource(self, name, relative, offset=0, limit=6000):
+    def snapshot_scripts(self, destination):
+        """Archive the indexed R scripts under their Skill-relative paths."""
+        checksums = {}
+        for name in self.index:
+            for relative in self.resources(name):
+                if not relative.startswith("scripts/") or Path(relative).suffix.lower() != ".r":
+                    continue
+                archive_path = f"{name}/{relative}"
+                with self._open_resource(name, relative) as stream:
+                    content = stream.read()
+                target = destination / archive_path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("xb") as stream:
+                    stream.write(content)
+                checksums[archive_path] = sha256(content).hexdigest()
+        return checksums
+
+    @contextmanager
+    def _open_resource(self, name, relative):
         parts = relative.split("/")
-        if (offset < 0 or limit < 1 or
-                any(not p or p.startswith(".") or ":" in p or chr(0) in p for p in parts)):
-            raise ValueError("Invalid skill resource or character range")
+        if any(not p or p.startswith(".") or ":" in p or chr(0) in p for p in parts):
+            raise ValueError("Invalid skill resource path")
         path = self.paths[name]
         flags = os.O_RDONLY | os.O_NOFOLLOW
         with ExitStack() as stack:
@@ -61,15 +80,21 @@ class Skills:
                 fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
                 stack.callback(os.close, fd)
             fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
-            with os.fdopen(fd, encoding="utf-8") as stream:
+            with os.fdopen(fd, "rb") as stream:
                 st = os.fstat(fd)
                 if not stat.S_ISREG(st.st_mode):
-                    raise ValueError("Expected a regular text resource")
-                remaining = min(offset, st.st_size)
-                while remaining and (skipped := stream.read(min(remaining, 65536))):
-                    remaining -= len(skipped)
-                chunk = stream.read(limit + 1)
-                if chr(0) in chunk:
-                    raise ValueError("Expected a text resource")
-        return dict(path=relative, offset=offset, text=chunk[:limit],
-                    next_offset=offset+limit if len(chunk)>limit else None)
+                    raise ValueError("Expected a regular resource")
+                yield stream
+
+    def resource(self, name, relative, offset=0, limit=6000):
+        if offset < 0 or limit < 1:
+            raise ValueError("Invalid skill resource character range")
+        with self._open_resource(name, relative) as raw, TextIOWrapper(raw, encoding="utf-8", newline="") as stream:
+            remaining = min(offset, os.fstat(raw.fileno()).st_size)
+            while remaining and (skipped := stream.read(min(remaining, 65536))):
+                remaining -= len(skipped)
+            chunk = stream.read(limit + 1)
+            if chr(0) in chunk:
+                raise ValueError("Expected a text resource")
+        return dict(name=name, path=relative, offset=offset, offset_unit="characters", text=chunk[:limit],
+                    truncated=len(chunk) > limit, next_offset=offset + limit if len(chunk) > limit else None)

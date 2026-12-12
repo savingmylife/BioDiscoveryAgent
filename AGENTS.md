@@ -12,7 +12,7 @@ BioDiscoveryAgent 是由用户研究方向引导的单 Agent 科研系统。模�
 
 ## 环境使用
 
-使用已安装的 Conda 环境，从仓库根目录运行。Python 与 R 应使用同一前缀。已有项目本地环境可用 `source scripts/activate.sh` 激活。RDS CLI 默认使用 `isolated`，需要 Linux systemd 用户会话、cgroup v2 和 Bubblewrap。运行参数与环境变量见 [运行环境](docs/ENVIRONMENT.md)。
+使用已安装的 Conda 环境，从仓库根目录运行。Python 与 R 应使用同一前缀。使用 `conda activate` 激活现有环境。RDS CLI 默认使用 `isolated`，需要 Linux systemd 用户会话、cgroup v2 和 Bubblewrap。运行参数与环境变量见 [运行环境](docs/ENVIRONMENT.md)。
 
 ```bash
 python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --use-configured-model

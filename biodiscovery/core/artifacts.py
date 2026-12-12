@@ -121,16 +121,18 @@ def archive_file(directory, name, root, max_bytes, *, before_sha256=None, budget
 def view_file(root, item, offset, limit, columns, *, page_chars=24000, image_bytes=4 << 20):
     path = root / item["path"]
     ext = Path(item["name"]).suffix.lower()
-    if ext == ".png":
+    signatures = {".png": ("image/png", PNG_SIGNATURE),
+                  ".jpg": ("image/jpeg", JPEG_SIGNATURE), ".jpeg": ("image/jpeg", JPEG_SIGNATURE)}
+    if ext in signatures:
+        media_type, signature = signatures[ext]
         if item["bytes"] > image_bytes:
-            raise ValueError(f"PNG exceeds the {image_bytes >> 20} MiB image budget; render a smaller image")
+            raise ValueError("Image exceeds the configured image byte budget; render a smaller image")
         with path.open("rb") as stream:
             blob = stream.read(image_bytes + 1)
-        if len(blob) > image_bytes:
-            raise ValueError(f"PNG exceeds the {image_bytes >> 20} MiB image budget; render a smaller image")
-        if not blob.startswith(PNG_SIGNATURE):
-            raise ValueError("Invalid PNG")
-        return dict(name=item["name"], bytes=len(blob)), base64.b64encode(blob).decode()
+        if (len(blob) != item["bytes"] or not blob.startswith(signature)
+                or hashlib.sha256(blob).hexdigest() != item["sha256"]):
+            raise ValueError("Archived image changed or has an invalid signature")
+        return dict(name=item["name"], bytes=len(blob), media_type=media_type), base64.b64encode(blob).decode()
     if ext in (".csv", ".tsv"):
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f, delimiter="\t" if ext == ".tsv" else ",")
@@ -159,7 +161,7 @@ def view_file(root, item, offset, limit, columns, *, page_chars=24000, image_byt
         return dict(name=item["name"], columns=selected, offset=offset, rows=rows, more=more,
                     offset_unit="rows", next_offset=offset + len(rows) if more else None), None
     if ext in (".txt", ".json", ".md", ".log"):
-        with path.open(encoding="utf-8") as f:
+        with path.open(encoding="utf-8", newline="") as f:
             # Offsets count characters so a page can end in the middle of a long line.
             remaining = min(offset, item["bytes"])
             while remaining and (skipped := f.read(min(remaining, 65536))):

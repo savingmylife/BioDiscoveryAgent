@@ -49,7 +49,7 @@ DOCUMENTATION = schema(
 )
 READ = schema(
     "read_artifact",
-    "Read a CSV/TSV page, text/JSON excerpt or actual PNG from an earlier execution. Identify the file "
+    "Read a CSV/TSV page, text/JSON excerpt or actual PNG/JPEG from an earlier execution. Identify the file "
     "by name, artifact ID or short artifact reference using the name field. Use the parent evidence "
     "UUID or reference. Offset, limit and columns may be omitted to read the first bounded page.",
     dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
@@ -62,12 +62,13 @@ PAGE = {"type": "integer", "minimum": 0}
 SKILL_RESOURCE = schema(
     "read_skill_resource",
     "Read a text resource from a loaded skill, including scripts, references or SKILL.md, without "
-    "executing it. Offset counts characters.",
-    dict(name=TEXT, path=TEXT, offset=PAGE))
+    "executing it. Offset and optional limit count characters. Continue with next_offset.",
+    dict(name=TEXT, path=TEXT, offset=PAGE, limit={"type": "integer", "minimum": 1}),
+    optional=("offset", "limit"))
 OUTPUT = schema(
     "read_execution_output",
     "Page a recorded R execution by X reference or UUID. Offset counts characters and defaults to zero. "
-    "The result includes output_source and next_offset. Original notebook_json MIME blocks are local-only.",
+    "The result includes output_source and next_offset. Use format=notebook_json to page the recorded MIME blocks as JSON text.",
     dict(execution_id=TEXT, offset=PAGE), optional=("offset",))
 OUTPUT["input_schema"]["properties"]["limit"] = {"type": "integer", "minimum": 1}
 OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_json"]}
@@ -75,7 +76,7 @@ WRITE_MARKDOWN = schema(
     "write_markdown",
     "Append Markdown verbatim to this run's notebook. Optional evidence_ids link existing evidence in "
     "cell metadata. Use write_research_notes to save research notes.",
-    dict(markdown={**TEXT, "maxLength": 12000}, evidence_ids=REFS))
+    dict(markdown=TEXT, evidence_ids=REFS))
 WRITE_MARKDOWN["input_schema"]["required"] = ["markdown"]
 READ_NOTEBOOK = schema(
     "read_notebook",
@@ -101,13 +102,15 @@ NOTE_TYPES = ("question", "observation", "methodology", "hypothesis", "finding",
 MEMORY = schema(
     "read_memory",
     "By default list model-authored research notes. Filter by kind or query. Use N, X, or E references. "
-    "A record_id lists revisions; add version to select one revision. Set detail=true for bounded excerpts. "
+    "A record_id lists revisions; add version to select one revision. For a single note, specify record_id and "
+    "version with text_offset (zero for the start) and optional text_limit to page its full text. "
     "Use read_notebook for code and "
     "read_execution_output for R output. Offset counts matching records.",
     dict(record_id=TEXT, version={"type": "integer", "minimum": 1},
                      kind={"enum": ["analysis", "environment", "documentation", "evidence", *NOTE_TYPES]},
                      query={"type": "string", "maxLength": 300}, detail={"type": "boolean"}, offset=PAGE,
-                     limit={"type": "integer", "minimum": 1}))
+                     limit={"type": "integer", "minimum": 1}, text_offset=PAGE,
+                     text_limit={"type": "integer", "minimum": 1}))
 MEMORY["input_schema"]["required"] = []
 NOTES = dict(type="array", minItems=1, items=dict(
     type="object", additionalProperties=False, required=["kind", "text"],
@@ -190,9 +193,9 @@ def model_limits():
                   retries=int(os.getenv("BDA_MODEL_RETRIES", "2")),
                   context_tokens=int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "65536")))
     limits["summary_output_tokens"] = int(os.getenv("BDA_MODEL_SUMMARY_OUTPUT_TOKENS", str(limits["output_tokens"])))
+    limits["max_output_tokens"] = min(limits["max_output_tokens"], limits["context_tokens"] - 1)
     if (not 0 < min(limits["output_tokens"], limits["summary_output_tokens"])
             or max(limits["output_tokens"], limits["summary_output_tokens"]) > limits["max_output_tokens"]
-            or limits["max_output_tokens"] >= limits["context_tokens"]
             or limits["retries"] < 0):
         raise ValueError("Invalid model token limits or retry count")
     return limits
@@ -304,7 +307,8 @@ class ConfiguredModel:
                 audit("request_error", {"type": type(exc).__name__, "status": status})
             if thinking and status in {400, 422}:
                 raise ThinkingReplayRejected(
-                    f"Gateway rejected a request with native thinking history (HTTP {status})."
+                    f"Gateway rejected a request with native thinking history (HTTP {status}). "
+                    "The cause of the rejection is unverified."
                 ) from None
             raise
         if audit:

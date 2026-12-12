@@ -17,7 +17,6 @@ def estimate_request_tokens(system, tools, messages, *, images=0):
 
 R_EXECUTION_TOOLS = {"execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
 R_OUTPUT_TOOLS = {*R_EXECUTION_TOOLS, "read_execution_output"}
-RECENT_EXCHANGES = 4
 
 
 def reply_payload(reply):
@@ -30,27 +29,26 @@ def reply_payload(reply):
 def archived_sources(reply, body, offered):
     """Identify originals the model can reopen with the offered tools."""
     if not isinstance(body, dict):
-        return None, None
+        return None, []
     name = reply["call"]["name"]
     execution = None
     if (name in R_OUTPUT_TOOLS and "read_execution_output" in offered
             and body.get("execution_id") and body.get("cell_id")):
         execution = dict(tool="read_execution_output", execution_id=body["execution_id"],
                          offset=body.get("offset", 0))
-    image = None
+    images = []
     if body.get("evidence_id") and "read_artifact" in offered:
-        filename = body.get("attached_image", {}).get("name")
+        names = [item["name"] for item in body.get("attached_images", [])]
         if name == "read_artifact" and body.get("artifact_id"):
-            filename = reply["call"]["input"].get("name")
-        if filename:
-            image = dict(tool="read_artifact", evidence_id=body["evidence_id"], name=filename)
-    return execution, image
+            names = [reply["call"]["input"]["name"]]
+        images = [dict(tool="read_artifact", evidence_id=body["evidence_id"], name=filename) for filename in names]
+    return execution, images
 
 
 def needs_replay(reply, offered):
     body, attachments = reply_payload(reply)
-    execution, image = archived_sources(reply, body, offered)
-    if attachments and (image is None or len(attachments) != 1 or attachments[0]["type"] != "image"):
+    execution, images = archived_sources(reply, body, offered)
+    if attachments and (len(images) != len(attachments) or any(block["type"] != "image" for block in attachments)):
         return True
     if execution:
         return False
@@ -70,17 +68,18 @@ def needs_replay(reply, offered):
 
 
 def archive_preview(exchange, offered):
-    """Bound the newest archived result only when its whole batch cannot fit."""
+    """Bound archived results only when their whole batch cannot fit."""
     replies = []
     for reply in exchange["replies"]:
         body, attachments = reply_payload(reply)
-        execution, image = archived_sources(reply, body, offered)
-        if needs_replay(reply, offered) or not (execution or image):
+        execution, images = archived_sources(reply, body, offered)
+        if needs_replay(reply, offered) or not (execution or images):
             replies.append(reply)
             continue
         preview = dict(body)
-        if image and attachments:
-            preview["image_in_archive"] = image
+        if images and attachments:
+            preview["images_in_archive"] = images
+            preview.pop("attached_images", None)
             attachments = []
         if execution:
             facts = preview
@@ -97,6 +96,9 @@ def archive_preview(exchange, offered):
                 else:
                     preview["continuation"] = dict(execution, offset=240)
                 preview["output_preview"] = execution
+            if isinstance(facts.get("error"), str) and len(facts["error"]) > 240:
+                facts["error"] = facts["error"][:240]
+                preview["error_preview"] = execution
         text = json.dumps(preview, ensure_ascii=False)
         result = {**reply["result"], "content": (
             [dict(type="text", text=text), *attachments] if attachments else text)}
@@ -104,7 +106,8 @@ def archive_preview(exchange, offered):
     return {**exchange, "replies": replies}
 
 
-def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None):
+def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None,
+                    diagnostics=None):
     """Fit whole recent exchanges and keep a read-only index of archived evidence."""
     exchanges = state.get("exchanges", []) if configured else []
     if not configured and (last := state.get("last")):
@@ -133,17 +136,24 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
             wire_cache[key] = text, images
         return wire_cache[key]
 
-    def fits(view, selected):
+    def measure(view, selected):
         measured = [wire(exchange) for _, exchange in sorted(selected.items())]
         if not configured:
             previous = measured[0][0]["replies"] if measured else None
-            return len(json.dumps([view, tools, previous], ensure_ascii=False)) <= char_limit
+            return len(json.dumps([view, tools, previous], ensure_ascii=False)), None
         public = project(view, [])[0] if project else view
         messages = request_messages(public, [exchange for exchange, _ in measured])
-        if len(json.dumps([public, tools, messages[1:]], ensure_ascii=False, separators=(",", ":"))) > char_limit:
-            return False
-        return (estimate_request_tokens(system, tools, messages, images=sum(n for _, n in measured))
-                + output_tokens <= token_limit)
+        chars = len(json.dumps([public, tools, messages[1:]], ensure_ascii=False, separators=(",", ":")))
+        return chars, estimate_request_tokens(system, tools, messages, images=sum(n for _, n in measured))
+
+    def exceeded(chars, tokens):
+        return ([name for name, hit in (
+            ("characters", chars > char_limit),
+            ("tokens", tokens is not None and tokens + output_tokens > token_limit),
+        ) if hit])
+
+    def fits(view, selected):
+        return not exceeded(*measure(view, selected))
 
     def view_for(base, selected):
         if not configured:
@@ -199,8 +209,29 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                 counts[category] = counts.get(category, 0) + 1
         return base
 
+    complete = dict(enumerate(exchanges))
+    full = view_for(context, complete)
+    chars, tokens = measure(full, complete)
+    limits_hit = exceeded(chars, tokens)
+
+    def finish(view, selected, *, failure=None, previews=()):
+        if diagnostics is not None:
+            final_chars, final_tokens = measure(view, selected) if view is not None else (None, None)
+            diagnostics.update(char_limit=char_limit, token_limit=token_limit, reserved_output_tokens=output_tokens,
+                               full_chars=chars, full_estimated_input_tokens=tokens,
+                               sent_chars=final_chars, estimated_input_tokens=final_tokens,
+                               limits_hit=limits_hit, total_exchanges=len(exchanges), retained_exchanges=len(selected),
+                               omitted_exchanges=len(exchanges) - len(selected), previewed_exchanges=list(previews),
+                               omitted_records=view.get("omitted_records", {}) if view else {},
+                               omission_reason=failure or ("request_budget" if limits_hit else None))
+        return view, [exchange for _, exchange in sorted(selected.items())], len(exchanges) - len(selected)
+
+    if not limits_hit:
+        return finish(full, complete)
+
     selected = dict(required)
     base = None
+    previews = []
     if configured and exchanges:
         latest = len(exchanges) - 1
         selected[latest] = exchanges[latest]
@@ -208,21 +239,23 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         if base is None:
             selected[latest] = archive_preview(exchanges[latest], offered)
             base = fit_seed(selected)
+            if base is not None and selected[latest] != exchanges[latest]:
+                previews.append(latest + 1)
         if base is None and exchanges[latest]["replies"] and any(
             block["type"] in THINKING_BLOCK_TYPES for block in exchanges[latest]["blocks"]
         ):
             # Continuing a tool response requires its native exchange, including thinking.
-            return None, [], len(exchanges)
+            return finish(None, {}, failure="latest_native_tool_exchange_exceeds_budget")
     if base is None:
         selected = dict(required)
         base = fit_seed(selected)
     if base is None:
-        return None, [], len(exchanges)
+        return finish(None, {}, failure="required_context_exceeds_budget")
 
     # Give the last R exchange one opportunity to stay visible after later reads.
     recent_r = next((i for i in reversed(range(len(exchanges)))
                      if any(reply["call"]["name"] in R_EXECUTION_TOOLS for reply in exchanges[i]["replies"])), None)
-    order = list(reversed(range(max(0, len(exchanges) - RECENT_EXCHANGES), len(exchanges))))
+    order = list(reversed(range(len(exchanges))))
     if recent_r is not None:
         if recent_r in order:
             order.remove(recent_r)
@@ -233,10 +266,15 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         candidate = {**selected, i: exchanges[i]}
         if fits(view_for(base, candidate), candidate):
             selected = candidate
-        elif i != recent_r:
-            break
+        else:
+            candidate[i] = archive_preview(exchanges[i], offered)
+            if candidate[i] != exchanges[i] and fits(view_for(base, candidate), candidate):
+                selected = candidate
+                previews.append(i + 1)
+            elif i != recent_r:
+                break
 
-    return view_for(base, selected), [exchange for _, exchange in sorted(selected.items())], len(exchanges) - len(selected)
+    return finish(view_for(base, selected), selected, previews=previews)
 
 
 def memory_summary(record, run_id, excerpt_limit):
@@ -259,7 +297,7 @@ def memory_summary(record, run_id, excerpt_limit):
             entry["scope"] = body["scope"]
             source["evidence_id"] = key
         entry["operation"] = body["operation"]
-        entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))[:240]
+        entry["purpose"] = body.get("purpose", body.get("request", {}).get("purpose", ""))
         if intent := body.get("request", {}).get("intent"):
             entry["intent"] = intent
         if "facts" in body and record["status"] != "output_restricted":
@@ -267,6 +305,9 @@ def memory_summary(record, run_id, excerpt_limit):
             detail = facts["output"] if "output" in facts else json.dumps(facts, ensure_ascii=False)
             entry["excerpt"] = detail[:excerpt_limit]
             entry["truncated"] = len(detail) > excerpt_limit or bool(facts.get("truncated"))
+            if entry["truncated"] and source.get("execution_id"):
+                entry["continuation"] = dict(tool="read_execution_output", execution_id=source["execution_id"],
+                                            offset=len(entry["excerpt"]) if "output" in facts else 0)
             if "limitations" in facts:
                 entry["limitations"] = facts["limitations"]
         if body.get("partial_result"):
@@ -287,10 +328,9 @@ def memory_summary(record, run_id, excerpt_limit):
 
 def context_limits():
     defaults = dict(context_chars=196608, output_chars=24000, skill_chars=16000,
-                    context_notes=24, history_items=32, page_rows=250, memory_page_records=25)
+                    page_rows=250, memory_page_records=25)
     limits = {key: int(os.getenv(f"BDA_{key.upper()}", default)) for key, default in defaults.items()}
-    if (min(limits.values()) < 1 or limits["context_notes"] > 100
-            or limits["memory_page_records"] >= 100):
+    if min(limits.values()) < 1 or limits["memory_page_records"] >= 100:
         raise ValueError("Invalid context or page limit")
     return limits
 
@@ -301,27 +341,16 @@ class ResearchContext:
         self.run_id = manifest["run_id"]
         self.reserved = manifest.get("finalization_budget", 0)
         self.page_size = manifest["context_limits"]["output_chars"]
-        self.note_count = manifest["context_limits"]["context_notes"]
         self.short_reference, self.artifact_refs = short_reference, artifact_refs
         self.environment = ScientificEnvironment(runtime, skills)
-        design = manifest["design"]
-        # Keep arbitrary design notes, group labels and individual assignments local.
-        self.public_design = {
-            "declared_roles": [k for k in ("unit_field", "group_field", "batch_field") if k in design],
-            "contrast": "target minus reference" if all(k in design for k in ("reference", "target")) else None,
-            "independent_units": design.get("independent_units") if type(design.get("independent_units")) is bool else None,
-            "paired": design.get("paired") if type(design.get("paired")) is bool else None,
-            "additional_design_information_local": bool(set(design) - {
-                "unit_field", "group_field", "batch_field", "reference", "target", "independent_units", "paired"}),
-        }
 
     def recent_notes(self):
         filters = dict(kind="research_note", status="active")
-        important = [note for kind in ("counterevidence", "limitation")
-                     for note in self.memory.search_memory(tag=kind, limit=1, **filters)]
-        recent = self.memory.search_memory(limit=self.note_count, **filters)
-        notes = list({note["id"]: note for note in [*important, *recent]}.values())[:self.note_count]
-        return [memory_summary(note, self.run_id, min(600, self.page_size)) for note in notes]
+        notes, offset = [], 0
+        while page := self.memory.search_memory(limit=100, offset=offset, **filters):
+            notes.extend(memory_summary(note, self.run_id, len(note["content"]["text"])) for note in page)
+            offset += len(page)
+        return notes
 
     def public_facts(self, state, configured):
         runtime = self.runtime
@@ -330,10 +359,10 @@ class ResearchContext:
             record = self.memory.read_memory(key)["content"]
             facts = record["facts"]
             brief = dict(evidence_ref=self.short_reference(state["evidence"], key, "E"),
-                         operation=record["operation"], purpose=record["purpose"][:240],
+                         operation=record["operation"], purpose=record["purpose"],
                          limitations=facts.get("limitations", []))
             if record.get("partial_result"):
-                brief.update(partial_result=True, execution_status="code_error", error=facts["error"])
+                brief.update(partial_result=True, execution_status="code_error")
             if not configured:
                 if runtime.mode == "trusted" and record["operation"] in runtime.operations:
                     brief["facts"] = facts
@@ -355,7 +384,8 @@ class ResearchContext:
     def build(self, state, configured, offered, remaining_calls):
         manifest, runtime, skills = self.manifest, self.runtime, self.skills
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
-                       constraints=manifest.get("constraints",""), history=state.get("history", []), design=self.public_design, phase="research",
+                       constraints=manifest.get("constraints",""), history=state.get("history", []),
+                       design=manifest["design"], phase="research",
                        remaining_calls=remaining_calls,
                        research_notes=self.recent_notes(),
                        memory_access={

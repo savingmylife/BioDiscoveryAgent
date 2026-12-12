@@ -17,7 +17,7 @@ from jupyter_client.kernelspec import NoSuchKernel
 from nbclient import NotebookClient
 from nbclient.exceptions import CellExecutionError, CellTimeoutError, DeadKernelError
 from .isolation import Limits, isolated_command
-from .artifacts import PNG_SIGNATURE, FileReadBudget, archive_file, fingerprint_file, scan_files
+from .artifacts import JPEG_SIGNATURE, PNG_SIGNATURE, FileReadBudget, archive_file, fingerprint_file, scan_files
 from .notebook import ResearchNotebook
 
 
@@ -58,6 +58,17 @@ def digest(path):
         for block in iter(lambda: stream.read(1 << 20), b""):
             h.update(block)
     return h.hexdigest()
+
+
+def dataset_stamp(path):
+    info = path.stat()
+    return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+
+
+def check_dataset(manifest):
+    stamp = manifest.get("dataset_stamp")
+    if stamp is not None and dataset_stamp(Path(manifest["dataset"])) != stamp:
+        raise ValueError("Original study data changed during the run")
 
 
 def write_json(path, value):
@@ -126,7 +137,7 @@ class RRuntime:
             if self.client.output_size > self.client.output_limit and allow_code_error:
                 cell.metadata["status"] = "output_restricted"
             else:
-                cell.metadata.update(status="code_error", error=str(error.evalue)[:1500])
+                cell.metadata.update(status="code_error", error=str(error.evalue))
             if not allow_code_error:
                 raise
         except (Exception, KeyboardInterrupt) as error:
@@ -142,7 +153,7 @@ class RRuntime:
             self.notebook.save()
         return script, cell
 
-    def _start(self, dataset, design_path):
+    def _start(self, dataset, design_path, *, skill_snapshot=None):
         limits = self.limits
         self.client = BoundedClient(self.book, kernel_name=self.kernel, startup_timeout=30,
                                     timeout=limits.timeout, allow_errors=False, store_widget_state=False,
@@ -195,7 +206,7 @@ class RRuntime:
                 self.scope = "bda-" + uuid4().hex + ".scope"
                 try:
                     spec.argv = isolated_command(spec.argv, limits, ipc, self.exchange, dataset, design_path,
-                                                 manager.connection_file, self.scope)
+                                                 manager.connection_file, self.scope, skill_snapshot=skill_snapshot)
                 except (OSError, ValueError, RuntimeError) as exc:
                     raise StartupError(f"Isolated launch unavailable: {exc}") from exc
                 bus = {k: os.environ[k] for k in ("XDG_RUNTIME_DIR", "DBUS_SESSION_BUS_ADDRESS") if k in os.environ}
@@ -239,7 +250,8 @@ class RRuntime:
         manifest = json.loads(manifest_path.read_text())
         self.output_chars = manifest.get("context_limits", {}).get("output_chars", self.output_chars)
         dataset = Path(manifest["dataset"])
-        if digest(dataset) != manifest["sha256"]:
+        check_dataset(manifest)
+        if "dataset_stamp" not in manifest and digest(dataset) != manifest["sha256"]:
             raise ValueError("Input fingerprint changed")
         design_path = self.root / "design.json"
         if not design_path.exists():
@@ -248,7 +260,8 @@ class RRuntime:
             raise ValueError("Local design differs from the run configuration")
         if self.mode != "trusted" and manifest["format"] != "rds":
             raise ValueError("Use a Seurat RDS for general R execution")
-        self._start(dataset, design_path)
+        skill_snapshot = self.root / "skills" if manifest.get("skill_scripts_sha256") else None
+        self._start(dataset, design_path, skill_snapshot=skill_snapshot)
         seed = manifest.get("r_seed", 1)
         environment, recorded = self._cell(
             f'set.seed({seed}L)\nprint(sessionInfo())\nprint(.libPaths())\n'
@@ -294,6 +307,7 @@ class RRuntime:
             setup += "\n" + Path(__file__).with_name("object_inspection.R").read_text(encoding="utf-8")
             setup += "\n" + Path(__file__).with_name("pseudobulk.R").read_text(encoding="utf-8")
         loader, _ = self._cell(setup, "Load the study inputs", origin="initialization")
+        check_dataset(manifest)
         if self.exchange is not None:
             index = self.exchange / ".bda-r-library-index"
             try:
@@ -345,9 +359,10 @@ class RRuntime:
     def read_documentation(self, package, topic, *, execution_id):
         source = Path(__file__).with_name("local_documentation.R").read_text(encoding="utf-8")
         code = f"local({{\npkg <- {json.dumps(package)}\ntopic <- {json.dumps(topic)}\n{source}\n}})"
-        return self.execute(code, f"Read local R help for {package}::{topic}", [], execution_id=execution_id)
+        return self.execute(code, f"Read local R help for {package}::{topic}", [], execution_id=execution_id,
+                            origin="controller")
 
-    def execute(self, code, purpose, files, *, execution_id=None):
+    def execute(self, code, purpose, files, *, execution_id=None, origin="model"):
         if self.mode == "trusted":
             raise ApprovalRequired("Free execution requires isolation or individual approval")
         if self.mode == "reviewed" and (self.approve is None or not self.approve(code, purpose, files)):
@@ -367,7 +382,7 @@ class RRuntime:
                 except (OSError, ValueError) as exc:
                     if name in files:
                         issues.append(f"{name}: Could not inspect before execution ({type(exc).__name__})")
-            _, cell = self._cell(code, purpose, origin="model", execution_id=execution_id, allow_code_error=True)
+            _, cell = self._cell(code, purpose, origin=origin, execution_id=execution_id, allow_code_error=True)
             current = scan_files(directory)
             discovered = []
             if candidates is None or current is None:
@@ -439,17 +454,24 @@ class RRuntime:
                 observed_parts = len(parts)
                 if out.get("name") != "stderr" and value and str(value).strip():
                     visible_output = True
-            if before_error and "image/png" in out.get("data", {}):
-                blob = base64.b64decode("".join(out.data["image/png"].split()), validate=True)
-                if not blob.startswith(PNG_SIGNATURE):
+            if not before_error:
+                continue
+            for mime, suffix, signature in (("image/png", ".png", PNG_SIGNATURE),
+                                            ("image/jpeg", ".jpeg", JPEG_SIGNATURE)):
+                picture = out.get("data", {}).get(mime)
+                if not picture:
+                    continue
+                blob = base64.b64decode("".join(picture.split()), validate=True)
+                if not blob.startswith(signature):
                     continue
                 artifact_id = uuid4().hex
-                name = f"plot-{artifact_id}.png"
+                name = f"plot-{artifact_id}{suffix}"
                 path = self.root / "artifacts" / name
                 with path.open("xb") as dest:
                     dest.write(blob)
                 images.append(dict(artifact_id=artifact_id, name=name, path=str(path.relative_to(self.root)),
                                    sha256=digest(path), bytes=len(blob), inline=True))
+                break  # Multiple MIME forms of the same displayed image.
         text = "\n".join(parts)
         transcript = Path("artifacts") / (uuid4().hex + ".txt")
         with (self.root / transcript).open("x", encoding="utf-8") as stream:

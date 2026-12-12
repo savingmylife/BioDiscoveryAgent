@@ -24,7 +24,7 @@ class Limits:
                 f"--fsize={self.file_mb << 20}", "--core=0", "--"]
 
 
-def isolated_command(r_argv, limits, ipc, exchange, dataset, design, connection, unit):
+def isolated_command(r_argv, limits, ipc, exchange, dataset, design, connection, unit, *, skill_snapshot=None):
     bundled = Path(__file__).resolve().parents[2] / ".runtime/bin/bwrap"
     bwrap = shutil.which(os.getenv("BDA_BWRAP") or "bwrap")
     if not bwrap and not os.getenv("BDA_BWRAP"):
@@ -68,6 +68,9 @@ def isolated_command(r_argv, limits, ipc, exchange, dataset, design, connection,
     env = {"PATH": f"{prefix}/bin:/usr/bin:/bin", "HOME": "/tmp", "TMPDIR": "/tmp", "LANG": "C.UTF-8",
            "BDA_CONDA_PREFIX": str(prefix), "BDA_DATASET": "/input/study.rds", "BDA_DESIGN": "/input/design.json",
            "R_ENVIRON_USER": "/dev/null", "R_PROFILE_USER": "/dev/null", "R_DEFAULT_PACKAGES": "datasets,utils,grDevices,graphics,stats,methods"}
+    if skill_snapshot is not None:
+        box.extend(["--ro-bind", str(skill_snapshot), "/skills"])
+        env["BDA_SKILL_ROOT"] = "/skills"
     for key in ("OPENBLAS_NUM_THREADS", "OMP_NUM_THREADS", "MKL_NUM_THREADS", "VECLIB_MAXIMUM_THREADS"):
         env[key] = str(limits.threads)
     for key, value in env.items():

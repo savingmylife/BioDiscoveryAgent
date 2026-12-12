@@ -59,20 +59,30 @@ class ResearchNotebook:
             script_sha256=sha256(source.encode("utf-8")).hexdigest(),
             status="executing",
         ))
+        if purpose.strip():
+            attribution = "model" if origin in {"model", "trusted_tool"} else "controller"
+            self.book.cells.append(nbformat.v4.new_markdown_cell(
+                f"**Analysis purpose ({attribution})**\n\n{purpose}",
+                metadata=dict(kind="analysis_purpose", attribution=attribution, execution_id=execution_id)))
         self.book.cells.append(cell)
         self.executions[execution_id] = cell
         self.previous = execution_id
         self.save()
         return cell, len(self.book.cells) - 1, script
 
-    def write_markdown(self, markdown, evidence_ids):
+    def write_markdown(self, markdown, evidence_ids, *, kind="model_markdown"):
         if not markdown.strip():
             raise ValueError("Markdown must contain text")
         cell = nbformat.v4.new_markdown_cell(markdown, metadata=dict(
-            kind="model_markdown", attribution="model", evidence_ids=evidence_ids))
+            kind=kind, attribution="model", evidence_ids=evidence_ids))
         self.book.cells.append(cell)
         self.save()
         return dict(cell_id=cell.id, index=len(self.book.cells) - 1)
+
+    def record_model_text(self, blocks):
+        for block in blocks:
+            if block["type"] == "text" and block["text"].strip():
+                self.write_markdown(block["text"], [], kind="model_explanation")
 
     def read_notebook(self, *, offset, limit, cell_id=None, source_budget):
         def describe(cell, index, source_offset, source_length):
@@ -80,6 +90,8 @@ class ResearchNotebook:
             end = source_offset + source_length
             entry = dict(index=index, cell_id=cell.id, cell_type=cell.cell_type,
                          source=cell.source[source_offset:end], source_truncated=end < len(cell.source))
+            if entry["source_truncated"]:
+                entry["next_source_offset"] = end
             for key in ("kind", "origin", "execution_id", "status", "evidence_id", "evidence_ids",
                         "partial_result"):
                 if key in meta:
@@ -130,10 +142,23 @@ class ResearchNotebook:
         metadata.update(status=report["status"], reason=report["reason"], reference_ids=report["reference_ids"])
         if conclusion := report.get("conclusion"):
             metadata["conclusion"] = conclusion
+            labels = {key: f"E{i:02d}" for i, key in enumerate(report["reference_ids"].get("E", []), 1)}
+            evidence = ", ".join(labels.get(key, key) for key in conclusion["evidence"]) or "None."
+            questions = "\n".join(f"- {item}" for item in conclusion["unresolved_questions"]) or "None recorded."
+            self.write_markdown(
+                f"## Research conclusion\n\n{conclusion['interpretation']}\n\n"
+                f"### Supporting evidence\n\n{evidence}\n\n"
+                f"### Limitations\n\n{conclusion['limitations']}\n\n### Unresolved questions\n\n{questions}",
+                conclusion["evidence"], kind="model_conclusion")
         if summary := report.get("summary"):
             metadata["finalization_status"] = summary["status"]
+            if summary["status"] == "completed":
+                self.write_markdown("## Budget-end synthesis\n\n" + summary["text"],
+                                    summary["cited_evidence"], kind="model_summary")
         if self.executions:
             bindings = dict(BDA_DATASET=manifest["dataset"], BDA_DESIGN="design.json")
+            if manifest.get("skill_scripts_sha256"):
+                bindings["BDA_SKILL_ROOT"] = "skills"
             if manifest["format"] == "h5ad":
                 bindings["BDA_METADATA"] = "metadata.csv"
             metadata["replay"] = dict(kernel=manifest["kernel"], bindings=bindings,

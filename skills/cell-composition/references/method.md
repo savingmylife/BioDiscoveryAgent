@@ -1,0 +1,3 @@
+# Cell composition method notes
+
+The denominator is the count of retained annotated cells in an observed group or group × sample stratum. Invalid field names, all-missing data or incomplete supplied level orders raise input errors. Cell types with observed strata and zero count are distinct from absent groups or samples. Alluvial links align categories between group positions and convey neither cell transitions nor individual tracking. Pooled groups weight samples by recovered cell count. For comparisons use the sample-level table together with design and replication; no abundance significance test is supplied.
