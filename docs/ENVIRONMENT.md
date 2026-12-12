@@ -39,6 +39,7 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 | `BDA_MODEL_CONTEXT_TOKENS` | 65536 | 模型服务的上下文容量，用于本地保守估算 |
 | `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |
 | `BDA_CONTEXT_CHARS` | 196608 | 请求文本的本地字符限制 |
+| `BDA_RESEARCH_CONTEXT_SOFT_TOKENS` | 0（关闭） | 科研请求的估算输入软目标，首次实验可设为 `32000` |
 | `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 24000 / 16000 | 输出分页和 Skill 资源页的字符限制 |
 | `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 250 / 25 | 表格页和科研记录页的条数限制 |
 | `BDA_MODEL_TIMEOUT_SECONDS` | 300 | 每次 API 调用的 SDK 超时配置 |
@@ -49,9 +50,11 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 
 ### 本地容量与安全边界
 
+设置科研输入软目标后，优先保留最新完整交互、近期实际计算结果、刚回读的记录以及不可重取的信息。旧的归档批次可整体退出请求，科研笔记和最新 Notebook 解释引用的证据可以带有原始输出预览和回读入口。必要批次可以超过软目标，仍受原有字符和上下文 Token 硬上限约束。总结使用原有独立预算。
+
 | 边界 | 处理依据 |
 | --- | --- |
-| 历史轮数、常驻笔记数量和笔记长度 | 取消固定上限。完整内容只在实际请求预算不足时裁剪。长笔记可用 `record_id`、`version`、`text_offset` 分页。 |
+| 历史轮数、常驻笔记数量和笔记长度 | 没有固定轮数或笔记数量上限。完整内容按硬上限和已启用的软目标裁剪。长笔记可用 `record_id`、`version`、`text_offset` 分页。 |
 | R 文档和 Skill | 文档使用普通 R 输出分页额度。Skill 单页由 `BDA_SKILL_CHARS` 限制，可指定更短的 `limit`，以 `next_offset` 继续。 |
 | 搜索、列表和 Notebook 索引 | 保留有界默认页大小，防止一次查询展开全部记录。列表页按条数继续，Notebook 正文按 `cell_id` 和字符偏移继续。SQLite 的单次列表读取最多 100 条；模型端分页需要额外一条来判断下一页。 |
 | 文本、表格和图像 | `BDA_OUTPUT_CHARS`、`BDA_PAGE_ROWS` 和 `--image-mb` 控制每次反馈。图像额度按该工具结果的图像总字节数计算，其余图像可通过归档引用逐张读取。超出捕获预算的输出有不完整标记，不登记为计算证据。 |

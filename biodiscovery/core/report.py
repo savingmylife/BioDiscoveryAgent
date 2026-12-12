@@ -101,14 +101,14 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
                     "evidence", dict(item, facts=dict(output=output[:lower], truncated=True))
                 ):
                     continue
-    for item in feedback:
-        if item not in latest_feedback:
-            add_feedback(item)
     for note in sorted(report["research_notes"].values(),
                        key=lambda item: item["kind"] not in {"counterevidence", "limitation"}):
         if note["status"] == "active":
             add("notes", dict(kind=note["kind"], text=note["text"], attribution=note["attribution"],
                               evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
+    for item in feedback:
+        if item not in latest_feedback:
+            add_feedback(item)
     included = {item["id"] for item in context["evidence"]}
     for key, record in reversed(list(report["evidence"].items())):
         if labels[key] not in included:

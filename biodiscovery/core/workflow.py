@@ -206,7 +206,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         check_dataset(manifest)
         configured = isinstance(model, ConfiguredModel)
         output_tokens = state.get("retry_output_tokens") or model_settings["output_tokens"]
-        context = context_builder.build(state, configured, tools, research_budget - state["calls"])
+        soft_tokens = settings.get("research_context_soft_tokens", 0) if configured else 0
+        evidence_previews = {} if soft_tokens else None
+        notebook_evidence = ()
+        if soft_tokens:
+            notebook_evidence = next((
+                tuple(resolve_reference(state, key, "E") for key in reply["call"]["input"]["evidence_ids"])
+                for exchange in reversed(state.get("exchanges", [])) for reply in reversed(exchange["replies"])
+                if reply["call"]["name"] == "write_markdown" and not reply["result"]["is_error"]
+                and reply["call"]["input"].get("evidence_ids")
+            ), ())
+        context = context_builder.build(state, configured, tools, research_budget - state["calls"],
+                                        evidence_previews=evidence_previews, notebook_evidence=notebook_evidence)
         # Rebuild the native response in the request view; the checkpoint contains public blocks.
         request_state = state
         if thinking_by_turn:
@@ -225,7 +236,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             context, request_state, tools, settings["context_chars"], model_settings["context_tokens"],
             output_tokens, configured=configured,
             project=lambda candidate, history: public_references(state, candidate, history),
-            diagnostics=diagnostics,
+            diagnostics=diagnostics, soft_tokens=soft_tokens, evidence_previews=evidence_previews,
         )
         attempt = state["calls"] + 1
         if context is None:
