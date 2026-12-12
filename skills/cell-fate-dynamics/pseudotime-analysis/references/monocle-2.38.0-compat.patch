@@ -1,0 +1,147 @@
+--- a/R/order_cells.R
++++ b/R/order_cells.R
+@@ -294,8 +294,8 @@
+ 
+   for (p_node in single_child_p)
+   {
+-    child_of_p_node <- V(canonical_pq) [ suppressWarnings(nei(p_node, mode="out")) ]
+-    parent_of_p_node <- V(canonical_pq) [ suppressWarnings(nei(p_node, mode="in")) ]
++    child_of_p_node <- V(canonical_pq) [ suppressWarnings(.nei(p_node, mode="out")) ]
++    parent_of_p_node <- V(canonical_pq) [ suppressWarnings(.nei(p_node, mode="in")) ]
+ 
+     for (child_of_p in child_of_p_node)
+     {
+@@ -324,7 +324,7 @@
+     return(children_counts)
+   } else {
+     children_count = 0
+-    for (child in V(pq_tree) [ suppressWarnings(nei(curr_node, mode="out")) ])
++    for (child in V(pq_tree) [ suppressWarnings(.nei(curr_node, mode="out")) ])
+     {
+       children_counts <- count_leaf_descendents(pq_tree, child, children_counts)
+       if (V(pq_tree)[child]$type == "leaf")
+@@ -467,7 +467,7 @@
+   } else {
+ 
+     children_count = 0
+-    for (child in V(pq_tree) [ suppressWarnings(nei(curr_node, mode="out")) ])
++    for (child in V(pq_tree) [ suppressWarnings(.nei(curr_node, mode="out")) ])
+     {
+       children_counts <- count_leaf_descendents(pq_tree, child, children_counts)
+       if (V(pq_tree)[child]$type == "leaf")
+@@ -499,7 +499,7 @@
+     node_states[V(pq_tree)[curr_node]$name] = assigned_state
+     return(node_states)
+   } else {
+-    for (child in V(pq_tree) [ suppressWarnings(nei(curr_node, mode="out")) ])
++    for (child in V(pq_tree) [ suppressWarnings(.nei(curr_node, mode="out")) ])
+     {
+       node_states <- assign_cell_lineage(pq_tree, child, assigned_state, node_states)
+     }
+@@ -519,7 +519,7 @@
+   }else if (V(pq_tree)[curr_node]$type == "P"){
+     #print ("ordering P node")
+     p_level <- list()
+-    for (child in V(pq_tree) [ suppressWarnings(nei(curr_node, mode="out")) ])
++    for (child in V(pq_tree) [ suppressWarnings(.nei(curr_node, mode="out")) ])
+     {
+       p_level[[length(p_level)+1]] <- extract_good_ordering(pq_tree, child, dist_matrix)
+     }
+@@ -530,7 +530,7 @@
+   }else if(V(pq_tree)[curr_node]$type == "Q"){
+     #print ("ordering Q node")
+     q_level <- list()
+-    for (child in V(pq_tree) [ suppressWarnings(nei(curr_node, mode="out")) ])
++    for (child in V(pq_tree) [ suppressWarnings(.nei(curr_node, mode="out")) ])
+     {
+       q_level[[length(q_level)+1]] <- extract_good_ordering(pq_tree, child, dist_matrix)
+     }
+@@ -602,16 +602,16 @@
+     branch_id <- names(branch_node_counts)[i]
+     #print (branch_id)
+     branch_tree <- branch_tree + vertex(branch_id)
+-    parents <- V(pq_tree)[suppressWarnings(nei(names(branch_node_counts)[i], mode="in"))]
++    parents <- V(pq_tree)[suppressWarnings(.nei(names(branch_node_counts)[i], mode="in"))]
+     if (length(parents) > 0 && parents$type == "P")
+     {
+-      p_node_parent <- V(pq_tree)[suppressWarnings(nei(names(branch_node_counts)[i], mode="in"))]
+-      parent_branch_id <- V(pq_tree)[suppressWarnings(nei(p_node_parent, mode="in"))]$name
++      p_node_parent <- V(pq_tree)[suppressWarnings(.nei(names(branch_node_counts)[i], mode="in"))]
++      parent_branch_id <- V(pq_tree)[suppressWarnings(.nei(p_node_parent, mode="in"))]$name
+       #print (parent_branch_id)
+       #print (branch_id)
+       branch_tree <- branch_tree + edge(parent_branch_id, branch_id)
+     }
+-    pq_tree[V(pq_tree) [ suppressWarnings(nei(names(branch_node_counts)[i], mode="in")) ], names(branch_node_counts)[i] ] <- FALSE
++    pq_tree[V(pq_tree) [ suppressWarnings(.nei(names(branch_node_counts)[i], mode="in")) ], names(branch_node_counts)[i] ] <- FALSE
+   }
+ 
+   #branch_point_roots[[length(branch_point_roots) + 1]] <- curr_node
+@@ -657,7 +657,7 @@
+       curr_branch_root_cell <- names(curr_branch_pseudotimes)[length(curr_branch_pseudotimes)]
+     }
+ 
+-    for (child in V(branch_tree) [ suppressWarnings(nei(curr_branch, mode="out")) ])
++    for (child in V(branch_tree) [ suppressWarnings(.nei(curr_branch, mode="out")) ])
+     {
+       child_cell_ordering_subtree <- graph.empty()
+ 
+@@ -730,7 +730,7 @@
+     cell_tree <- ordering_tree_res$subtree
+     V(cell_tree)[curr_cell]$cell_state = curr_state
+ 
+-    children <- V(cell_tree) [ suppressWarnings(nei(curr_cell, mode="out")) ]
++    children <- V(cell_tree) [ suppressWarnings(.nei(curr_cell, mode="out")) ]
+     ordering_tree_res$subtree <- cell_tree
+ 
+     if (length(children) == 1){
+@@ -753,11 +753,11 @@
+     cell_tree <- ordering_tree_res$subtree
+     curr_cell_pseudotime <- last_pseudotime
+     V(cell_tree)[curr_cell]$pseudotime = curr_cell_pseudotime
+-    V(cell_tree)[curr_cell]$parent =  V(cell_tree)[ suppressWarnings(nei(curr_cell, mode="in")) ]$name
++    V(cell_tree)[curr_cell]$parent =  V(cell_tree)[ suppressWarnings(.nei(curr_cell, mode="in")) ]$name
+     #print (curr_cell_pseudotime)
+ 
+     ordering_tree_res$subtree <- cell_tree
+-    children <- V(cell_tree) [ suppressWarnings(nei(curr_cell, mode="out")) ]
++    children <- V(cell_tree) [ suppressWarnings(.nei(curr_cell, mode="out")) ]
+ 
+     for (child in children) {
+       next_node <- V(cell_tree)[child]$name
+@@ -914,20 +914,20 @@
+   parents = rep(NA, ncol(dp))
+   names(parents) <- V(dp_mst)$name
+ 
+-  mst_traversal <- graph.dfs(dp_mst,
++  mst_traversal <- igraph::dfs(dp_mst,
+                              root=root_cell,
+-                             neimode = "all",
++                             mode = "all",
+                              unreachable=FALSE,
+-                             father=TRUE)
+-  mst_traversal$father <- as.numeric(mst_traversal$father)
++                             parent=TRUE)
++  mst_traversal$parent <- as.numeric(mst_traversal$parent)
+   curr_state <- 1
+ 
+   for (i in 1:length(mst_traversal$order)){
+     curr_node = mst_traversal$order[i]
+     curr_node_name = V(dp_mst)[curr_node]$name
+ 
+-    if (is.na(mst_traversal$father[curr_node]) == FALSE){
+-      parent_node = mst_traversal$father[curr_node]
++    if (is.na(mst_traversal$parent[curr_node]) == FALSE){
++      parent_node = mst_traversal$parent[curr_node]
+       parent_node_name = V(dp_mst)[parent_node]$name
+       parent_node_pseudotime = pseudotimes[parent_node_name]
+       parent_node_state = states[parent_node_name]
+@@ -1602,7 +1602,7 @@
+   else{
+     P <- matrix(rep(0, length(Z)), nrow = nrow(Z)) #Y
+     for(i in 1:length(closest_vertex)) {
+-      neighbors <- names(V(dp_mst) [ suppressWarnings(nei(closest_vertex_names[i], mode="all")) ])
++      neighbors <- names(V(dp_mst) [ suppressWarnings(.nei(closest_vertex_names[i], mode="all")) ])
+       projection <- NULL
+       distance <- NULL
+       Z_i <- Z[, i]

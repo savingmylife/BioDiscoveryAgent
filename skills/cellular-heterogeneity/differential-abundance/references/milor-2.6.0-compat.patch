@@ -1,0 +1,34 @@
+--- a/src/Makevars
++++ b/src/Makevars
+@@ -1,6 +1,6 @@
+-#PKG_CXXFLAGS = $(CXX11STD) -Wall -pedantic
+-CXX11STD = CXX11
+-PKG_CXXFLAGS = $(CFLAGS) $(CXX11STD) $(SHLIB_OPENMP_CXXFLAGS)
++#PKG_CXXFLAGS = $(CXX17STD) -Wall -pedantic
++CXX17STD = CXX17
++PKG_CXXFLAGS = $(CFLAGS) $(CXX17STD) $(SHLIB_OPENMP_CXXFLAGS)
+ PKG_LIBS = $(LAPACK_LIBS) $(BLAS_LIBS) $(FLIBS) $(SHLIB_OPENMP_CXXFLAGS)
+ ALL_CXXFLAGS = $(R_XTRA_CXXFLAGS) $(PKG_CXXFLAGS) $(CXXPICFLAGS) $(SHLIB_CXXFLAGS) $(CXXFLAGS)
+ #PKG_CPPFLAGS = -I../inst/include -I./OsqpEigen/include -I./osqp/include/public -I./osqp/include/private
+--- a/R/calcNhoodDistance.R
++++ b/R/calcNhoodDistance.R
+@@ -211,7 +211,7 @@
+         ix <- ix + 1
+     }
+ 
+-    sp.out <- as(sp.out, "dgCMatrix")
++    sp.out <- as(sp.out, "CsparseMatrix")
+     return(sp.out)
+ }
+ 
+--- a/R/methods.R
++++ b/R/methods.R
+@@ -141,7 +141,7 @@
+ 
+     if(class(value) %in% c("list", "NULL")){
+         if(!any(unlist(lapply(value, class)) %in% c("dgCMatrix"))){
+-            x@nhoodDistances <- lapply(value, function(X) as(X ,"dgCMatrix"))
++            x@nhoodDistances <- lapply(value, function(X) as(X, "CsparseMatrix"))
+         }
+     }
+ 

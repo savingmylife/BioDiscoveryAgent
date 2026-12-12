@@ -14,9 +14,15 @@ class Skills:
     def __init__(self, root=None):
         self.paths = {}
         self.index = {}
-        root = root or Path(__file__).resolve().parents[2] / "skills"
-        for path in sorted(root.glob("*/SKILL.md")):
-            if path.is_symlink() or path.parent.is_symlink():
+        root = (root or Path(__file__).resolve().parents[2] / "skills").resolve()
+        self.root = root
+        paths = [*root.glob("*/SKILL.md"), *root.glob("*/*/SKILL.md")]
+        for path in sorted(paths):
+            parts = path.relative_to(root).parts
+            if (path.is_symlink() or path.parent.is_symlink()
+                    or any(part.startswith(".") for part in parts[:-1])
+                    or len(parts) == 3 and (path.parent.parent.is_symlink()
+                                            or (path.parent.parent / "SKILL.md").is_file())):
                 continue
             with path.open() as stream:
                 if stream.readline().strip() != "---":
@@ -34,6 +40,8 @@ class Skills:
                     or not isinstance(meta, dict) or meta.get("name") != name
                     or not isinstance(meta.get("description"), str) or not meta["description"].strip()):
                 raise ValueError(f"Invalid skill frontmatter in {path}")
+            if name in self.paths:
+                raise ValueError(f"Duplicate skill name {name}: {self.paths[name]} and {path}")
             self.paths[name] = path
             self.index[name] = meta["description"]
 
@@ -74,9 +82,9 @@ class Skills:
         path = self.paths[name]
         flags = os.O_RDONLY | os.O_NOFOLLOW
         with ExitStack() as stack:
-            fd = os.open(path.parent, flags | os.O_DIRECTORY)
+            fd = os.open(self.root, flags | os.O_DIRECTORY)
             stack.callback(os.close, fd)
-            for part in parts[:-1]:
+            for part in (*path.parent.relative_to(self.root).parts, *parts[:-1]):
                 fd = os.open(part, flags | os.O_DIRECTORY, dir_fd=fd)
                 stack.callback(os.close, fd)
             fd = os.open(parts[-1], flags | os.O_NONBLOCK, dir_fd=fd)
