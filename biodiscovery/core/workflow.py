@@ -5,12 +5,14 @@ import re
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
+from types import SimpleNamespace
 from typing import TypedDict
 
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
-from .skill_calls import LOCAL_RESOURCES, catalog, compile_call, signatures, validate_design
+from .skill_calls import (LOCAL_RESOURCES, bind_sequence_references, catalog, check_named_arguments, compile_call,
+                          operation_provenance, signatures, validate_design, validate_sequence)
 from .model import (
     DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, THINKING_BLOCK_TYPES, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
@@ -49,6 +51,10 @@ class State(TypedDict, total=False):
     loaded: dict
     reference_ids: dict
     context_budget: dict
+
+
+def strip_progress(text):
+    return re.sub(r"(?m)(?:^|\r)[ \t]*\|[= \t]*\|[ \t]*[0-9]{1,3}%[ \t]*(?=\r|\n|$)", "", text)
 
 
 def cited_interpretations(blocks, evidence):
@@ -102,12 +108,8 @@ def verify(memory, root, key):
     return data
 
 
-def compile_graph(manifest, root, model, runtime, skills, memory, saver):
+def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_call_ids=False):
     settings = manifest["context_limits"]
-    model_settings = manifest["model_limits"]
-    reserved = manifest.get("finalization_budget", 0)
-    total_budget = manifest["budget"]
-    research_budget = total_budget - reserved
     tools = deepcopy([*([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION]),
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
@@ -141,6 +143,16 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             "Primary interface for computation, result queries and plotting. Choose an operation from "
             "load_skill. Pass existing results as {\"$ref\":\"X01\"}. Shared helpers and same-Skill scripts load automatically. "
             "Record findings from earlier evidence in notes when moving to the next analysis.")))
+        step_fields = {key: fields[key] for key in ("operation", "arguments", "dependencies", "purpose")}
+        step_fields["id"] = dict(type="string", pattern="^[A-Za-z][A-Za-z0-9_]{0,31}$")
+        schemas["run_skill_sequence"] = dict(type="object", additionalProperties=False, required=["steps"],
+            properties={"steps": dict(type="array", minItems=1, maxItems=6,
+                items=dict(type="object", additionalProperties=False, properties=step_fields,
+                           required=["id", "operation", "arguments", "purpose"]))})
+        tools.insert(1, dict(name="run_skill_sequence", input_schema=schemas["run_skill_sequence"],
+            description="Chain up to six catalog operations in order. Use $ref: @step_id for a prior step "
+                        "and optionally field. Each successful step archives its own evidence; stop at first failure. "
+                        "Use separate calls when a scientific decision depends on an intermediate result."))
         properties["inputs"] = dict(type="object", patternProperties={
             "^[A-Za-z][A-Za-z0-9_]*$": dict(type="string", pattern="^X[0-9]{2,9}$")
         }, additionalProperties=False, description=(
@@ -167,10 +179,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     references = {"X": [], "N": []}
     offered = {tool["name"] for tool in tools}
     artifact_labels = {}
-    thinking_by_turn = {}
-
-    def budget_end(reason):
-        return dict(status="BUDGET_EXHAUSTED", reason=reason)
 
     def short_reference(keys, key, prefix):
         return f"{prefix}{keys.index(key) + 1:02d}"
@@ -249,151 +257,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return verify(memory, root, key)
 
     context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs)
-
-    def decide(state):
-        if state["calls"] >= research_budget:
-            return budget_end("Model request budget exhausted; recorded notes and evidence retained")
-        return request_decision(state)
-
-    def request_decision(state):
-        check_dataset(manifest)
-        configured = isinstance(model, ConfiguredModel)
-        output_tokens = state.get("retry_output_tokens") or state.get("research_output_tokens") or model_settings["output_tokens"]
-        soft_tokens = settings.get("research_context_soft_tokens", 0) if configured else 0
-        evidence_previews = {} if soft_tokens else None
-        notebook_evidence = ()
-        if soft_tokens:
-            notebook_evidence = next((
-                tuple(resolve_reference(state, key, "E") for key in reply["call"]["input"]["evidence_ids"])
-                for exchange in reversed(state.get("exchanges", [])) for reply in reversed(exchange["replies"])
-                if reply["call"]["name"] == "write_markdown" and not reply["result"]["is_error"]
-                and reply["call"]["input"].get("evidence_ids")
-            ), ())
-        context = context_builder.build(state, configured, tools, research_budget - state["calls"],
-                                        evidence_previews=evidence_previews, notebook_evidence=notebook_evidence)
-        if state.get("evidence"):
-            context["recording"] = (
-                "When results change your interpretation, write a short public assessment with explicit "
-                "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
-                "as model interpretations. Use notes for typed findings, limitations and corrections."
-            )
-        if operations:
-            context["execution_contract"] = (
-                "Use run_skill for all catalog methods, including queries and plots. "
-                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs={\"prior\":\"X01\"} binds skill_inputs$prior. "
-                "Notebook source() examples are for manual replay."
-            )
-            context["local_resources"] = {
-                name: {"operation": operation, "access": "run_skill"}
-                for name, operation in LOCAL_RESOURCES.items() if operation in operations
-            }
-            context["objects"] = {row["object_ref"]: row["skill_operation"]
-                                  for row in state.get("history", []) if row.get("object_ref")}
-        # Rebuild the native response in the request view; the checkpoint contains public blocks.
-        request_state = state
-        if thinking_by_turn:
-            exchanges = []
-            for exchange in state.get("exchanges", []):
-                native = thinking_by_turn.get(exchange.get("turn"))
-                if native:
-                    public = iter(exchange["blocks"])
-                    blocks = [native[i] if i in native else next(public)
-                              for i in range(len(exchange["blocks"]) + len(native))]
-                    exchange = {**exchange, "blocks": blocks}
-                exchanges.append(exchange)
-            request_state = {**state, "exchanges": exchanges}
-        diagnostics = {}
-        context, exchanges, _ = prepare_context(
-            context, request_state, tools, settings["context_chars"], model_settings["context_tokens"],
-            output_tokens, configured=configured,
-            project=lambda candidate, history: public_references(state, candidate, history),
-            diagnostics=diagnostics, soft_tokens=soft_tokens, evidence_previews=evidence_previews,
-        )
-        attempt = state["calls"] + 1
-        if context is None:
-            append_model_trace(root, dict(turn=attempt, phase="research", kind="context_budget", payload=diagnostics))
-            return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
-                        reason="Required model context exceeds configured input budget", context_budget=diagnostics)
-        last = state.get("last")
-
-        def audit(kind, payload):
-            append_model_trace(root, dict(turn=attempt, phase="research", kind=kind, payload=payload,
-                                          retry=bool(state.get("request_retries")),
-                                          **({"context_budget": diagnostics} if kind in {"request", "driver_context"} else {})))
-
-        usage = None
-        previous = exchanges[-1] if exchanges else None
-        if not configured:
-            previous = last if exchanges else None
-        response = None
-        try:
-            if configured:
-                wire_context, wire_exchanges = public_references(state, context, exchanges)
-                response = model.turn(wire_context, tools, wire_exchanges[-1] if wire_exchanges else None,
-                                      older_exchanges=wire_exchanges[:-1],
-                                      audit=audit, output_tokens=output_tokens)
-            else:
-                audit("driver_context", dict(context=context, tools=tools, previous=previous))
-                value = model.turn(context, tools, previous)
-                if isinstance(value, ModelResponse):
-                    response = value
-                else:
-                    action, usage = value
-                    response = ModelResponse(action if isinstance(action, list) else [action], usage, "tool_use")
-                audit("driver_action", dict(content=response.blocks, usage=response.usage,
-                                            stop_reason=response.stop_reason))
-            actions, usage = response.calls, response.usage
-            allowed = {"text", "tool_use", *THINKING_BLOCK_TYPES} if configured else {"text", "tool_use"}
-            if not response.blocks or any(not isinstance(block, dict) or block.get("type") not in allowed
-                                          for block in response.blocks) or any(
-                not isinstance(call, dict) or call.get("type") != "tool_use"
-                or not isinstance(call.get("id"), str) or not call["id"].strip()
-                or not isinstance(call.get("name"), str) or not call["name"].strip()
-                or not isinstance(call.get("input"), dict)
-                for call in actions
-            ) or len({call["id"] for call in actions}) != len(actions):
-                raise ModelProtocolError("Malformed tool calls or duplicate call IDs", usage, response=response)
-        except KeyboardInterrupt:
-            return dict(status="HUMAN_REQUIRED", calls=attempt, usage=[*state["usage"], usage],
-                        reason="Model request interrupted", stop_phase="model_request", error_type="KeyboardInterrupt")
-        except Exception as error:
-            usage = getattr(error, "usage", usage)
-            update = dict(calls=attempt, usage=[*state["usage"], usage], actions=[], response_ready=False)
-            if isinstance(error, ModelProtocolError) and (invalid := error.response) is not None:
-                public_text = [block for block in invalid.blocks
-                               if isinstance(block, dict) and block.get("type") == "text" and block["text"].strip()]
-                if public_text and configured:
-                    incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
-                                               incomplete=True)
-                    update["exchanges"] = [*state.get("exchanges", []), incomplete_exchange]
-            error_type = type(error).__name__
-            if not retryable_request(error):
-                reason = str(error) if isinstance(error, ThinkingReplayRejected) else f"Model request failed ({error_type})"
-                return dict(update, status="FAILED", reason=reason,
-                            stop_phase="model_request", error_type=error_type)
-            if isinstance(error, ModelProtocolError) and error.truncated:
-                output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
-                update["research_output_tokens"] = output_tokens
-            retries = state.get("request_retries", 0)
-            if attempt >= research_budget or retries >= model_settings["retries"]:
-                reason = f"Model request recovery ended ({error_type})"
-                stop = budget_end(reason) if attempt >= research_budget else dict(status="PARTIAL", reason=reason)
-                return dict(update, **stop, stop_phase="model_request", error_type=error_type)
-            feedback = str(error) if isinstance(error, ModelProtocolError) else f"Temporary model request failure ({error_type})."
-            if isinstance(error, ModelProtocolError) and error.truncated:
-                feedback += (" The previous response was incomplete and its tools were not executed. "
-                             "Request complete tool calls with shorter code or fewer actions if needed.")
-            return dict(update, request_retries=retries + 1, request_feedback=feedback,
-                        retry_output_tokens=output_tokens)
-        native = {i: block for i, block in enumerate(response.blocks) if block["type"] in THINKING_BLOCK_TYPES}
-        if native:
-            thinking_by_turn[attempt] = native
-        update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
-                      response_blocks=[block for i, block in enumerate(response.blocks) if i not in native],
-                      stop_reason=response.stop_reason, response_ready=True,
-                      request_retries=0, request_feedback="", retry_output_tokens=0,
-                      research_output_tokens=output_tokens)
-        return update
 
     def log_reply(call, result, is_error, images=()):
         content = json.dumps(result, ensure_ascii=False)
@@ -580,6 +443,46 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 limit = args.get("limit", page_size if cell_id else 8)
                 result = runtime.notebook.read_notebook(cell_id=cell_id, offset=args.get("offset", 0),
                                                         limit=limit, source_budget=page_size)
+            elif name == "run_skill_sequence":
+                steps = args["steps"]
+                validate_sequence(steps, operations)
+                declarations = {}
+                for step in steps:
+                    owner = step["operation"].split("/", 1)[0]
+                    if owner not in declarations:
+                        declarations[owner] = signatures(skills, operations, owner)
+                    signature = declarations[owner].get(step["operation"])
+                    if signature is not None:
+                        check_named_arguments(step["id"], step["arguments"], signature)
+                local = {}
+                outcomes = []
+                for step in steps:
+                    combined = {**state, **update}
+                    combined["reference_ids"] = reference_lists(combined)
+                    parameters = {key: value for key, value in step.items() if key != "id"}
+                    parameters["arguments"] = bind_sequence_references(step["arguments"], local)
+                    child = dict(type="tool_use", id=f'{call["id"]}:{step["id"]}',
+                                 name="run_skill", input=parameters)
+                    delta = apply_one(combined, child, combined)
+                    child_reply = delta.pop("last")["result"]
+                    update.update(delta)
+                    content = child_reply["content"]
+                    payload = json.loads(content[0]["text"] if isinstance(content, list) else content)
+                    if isinstance(payload, dict):
+                        output = payload.get("facts", {}).get("output", payload.get("output", ""))
+                        outcome = {k: payload[k] for k in ("status", "object_ref", "skill_status",
+                                   "evidence_ref", "execution_id", "notes_error", "artifacts", "reason") if k in payload}
+                        if output:
+                            outcome["preview"] = output[:600]
+                            outcome["preview_truncated"] = len(output) > 600
+                    else:
+                        outcome = {"message": payload}
+                    outcomes.append(dict(id=step["id"], **outcome))
+                    if child_reply["is_error"] or not outcome.get("object_ref"):
+                        is_error = True
+                        break
+                    local[step["id"]] = outcome["object_ref"]
+                result = dict(status="stopped" if is_error else "completed", steps=outcomes)
             elif name == "read_execution_output":
                 try:
                     execution = memory.read_memory(args["execution_id"])
@@ -603,10 +506,26 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     while remaining and (skipped := stream.read(min(remaining, 65536))):
                         remaining -= len(skipped)
                     chunk = stream.read(limit + 1)
-                result = dict(text=chunk[:limit], offset=offset, offset_unit="characters",
+                page = chunk[:limit]
+                at_end = not chunk
+                if field == "transcript":
+                    page = strip_progress(page)
+                result = dict(text=page, offset=offset, offset_unit="raw_characters",
+                              read_status="end_of_output" if at_end else "ok",
                               truncated=len(chunk) > limit, execution_id=execution["id"],
                               status=execution["status"], output_source=field, cell_id=rec["cell_id"],
                               next_offset=offset + limit if len(chunk) > limit else None)
+                requested_page = [execution["id"], field, offset, limit]
+                prior_count = sum(row.get("output_page") == requested_page for row in state.get("history", []))
+                result["repeat_count"] = prior_count
+                if prior_count and len(page) > 900 and field != "output_blocks":
+                    result["text"] = page[:900]
+                    result["truncated"] = True
+                    result["message"] = "This exact page was already returned. Preview only. Use a smaller limit for this position or follow next_offset for new content."
+                if at_end:
+                    result["message"] = "Offset is at or beyond the archive end. Follow next_offset from a real page or use the Skill query interface."
+                elif not page.strip():
+                    result["message"] = "This page contains progress or whitespace only. Use next_offset if present."
                 if execution["status"] == "output_restricted":
                     result["capture_incomplete"] = True
                 if rec.get("request", {}).get("intent") in DISCOVERY_INTENTS:
@@ -732,7 +651,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 elif record["status"] == "completed" and skill_status in {
                     "no_testable_features", "no_testable_sets", "no_mapped_sets", "no_mapped_features",
                     "no_candidate_ligands", "no_supported_regulators", "no_fitted_spots",
-                    "no_cells_after_cleanup", "no_cells_after_qc", "insufficient_pairs", "constant_feature",
+                    "no_cells_after_cleanup", "no_cells_after_qc", "insufficient_pairs", "constant_feature", "end_of_output",
                 }:
                     memory.update_memory(op, dict(status="not_evaluable", content=dict(request=args, **record)),
                                          "Skill returned a diagnostic outcome without an evaluable result")
@@ -760,6 +679,10 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 else:
                     partial = record.get("partial_result", False)
                     tags = ["verified", "partial_output"] if partial else ["verified"]
+                    record["provenance"] = (
+                        operation_provenance(invocation)
+                        if invocation else {"path": "custom_r" if name == "execute_r" else "controller"}
+                    )
                     eid = memory.save_memory("evidence", record, [op], tags)
                     status = "code_error" if partial else "completed"
                     memory.update_memory(op, dict(status=status, content=dict(request=args, evidence_id=eid, **record)),
@@ -809,6 +732,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 refs = args.setdefault("evidence", [])
                 for key in refs:
                     verify_reference(state, key)
+                if operations and args["status"] == "COMPLETED" and refs and all(
+                    memory.read_memory(key)["content"].get("provenance", {}).get("path") == "custom_r"
+                    for key in refs
+                ):
+                    raise ValueError("Custom R results are exploratory. For COMPLETED, include evidence from a catalog operation or controller check, or use PARTIAL.")
                 if args["status"] == "COMPLETED" and (not refs or args["outcome"] == "UNRESOLVED"):
                     raise ValueError("Completion requires an evidence-backed result")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
@@ -837,10 +765,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         entry = dict(action=call["name"], purpose=str(args.get("purpose", args.get("reason", args.get("query", "")))),
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
                      error=is_error)
-        if isinstance(model, ConfiguredModel):
+        if name == "read_execution_output" and isinstance(result, dict):
+            entry["output_page"] = requested_page
+        if audit_call_ids:
             entry["call_id"] = call["id"]
         if isinstance(result, dict):
-            for field in ("execution_id", "status", "object_ref", "skill_operation"):
+            for field in ("execution_id", "status", "object_ref", "skill_operation", "skill_status"):
                 if field in result:
                     entry[field] = result[field]
             if result.get("continuation"):
@@ -852,7 +782,192 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             else:
                 entry["message"] = result
             entry["failure_kind"] = result["status"] if isinstance(result, dict) else "tool_error"
-        update["history"] = [*state.get("history", []), entry]
+        update["history"] = [*update.get("history", state.get("history", [])), entry]
+        return update
+
+    def execute_tool(state, call):
+        if state.get("status"):
+            return log_reply(call, "Study already finished.", True)
+        state["reference_ids"] = reference_lists(state)
+        delta = apply_one(state, call, state)
+        reply = delta.pop("last")
+        state.update(delta)
+        state["reference_ids"] = reference_lists(state)
+        return reply
+
+    return SimpleNamespace(
+        tools=tools, operations=operations, execute=execute_tool, context=context_builder,
+        project=public_references, resolve=resolve_reference, apply_one=apply_one,
+        log_reply=log_reply, reference_lists=reference_lists, prepare_notes=prepare_notes, save_notes=save_notes,
+    )
+
+
+def compile_graph(manifest, root, model, runtime, skills, memory, saver):
+    port = build_scientific_session(manifest, root, runtime, skills, memory,
+                                    audit_call_ids=isinstance(model, ConfiguredModel))
+    settings, model_settings = manifest["context_limits"], manifest["model_limits"]
+    research_budget = manifest["budget"] - manifest.get("finalization_budget", 0)
+    thinking_by_turn = {}
+    tools, operations, context_builder = port.tools, port.operations, port.context
+    public_references, resolve_reference = port.project, port.resolve
+    apply_one, log_reply, reference_lists = port.apply_one, port.log_reply, port.reference_lists
+    prepare_notes, save_notes = port.prepare_notes, port.save_notes
+
+    def budget_end(reason):
+        return dict(status="BUDGET_EXHAUSTED", reason=reason)
+
+    def decide(state):
+        if state["calls"] >= research_budget:
+            return budget_end("Model request budget exhausted; recorded notes and evidence retained")
+        return request_decision(state)
+
+    def request_decision(state):
+        check_dataset(manifest)
+        configured = isinstance(model, ConfiguredModel)
+        output_tokens = state.get("retry_output_tokens") or state.get("research_output_tokens") or model_settings["output_tokens"]
+        soft_tokens = settings.get("research_context_soft_tokens", 0) if configured else 0
+        evidence_previews = {} if soft_tokens else None
+        notebook_evidence = ()
+        if soft_tokens:
+            notebook_evidence = next((
+                tuple(resolve_reference(state, key, "E") for key in reply["call"]["input"]["evidence_ids"])
+                for exchange in reversed(state.get("exchanges", [])) for reply in reversed(exchange["replies"])
+                if reply["call"]["name"] == "write_markdown" and not reply["result"]["is_error"]
+                and reply["call"]["input"].get("evidence_ids")
+            ), ())
+        context = context_builder.build(state, configured, tools, research_budget - state["calls"],
+                                        evidence_previews=evidence_previews, notebook_evidence=notebook_evidence)
+        if state.get("evidence"):
+            context["recording"] = (
+                "When results change your interpretation, write a short public assessment with explicit "
+                "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
+                "as model interpretations. Use notes for typed findings, limitations and corrections."
+            )
+        if operations:
+            context["execution_contract"] = (
+                "Use run_skill for all catalog methods, including queries and plots. "
+                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs={\"prior\":\"X01\"} binds skill_inputs$prior. "
+                "Notebook source() examples are for manual replay."
+            )
+            context["local_resources"] = {
+                name: {"operation": operation, "access": "run_skill"}
+                for name, operation in LOCAL_RESOURCES.items() if operation in operations
+            }
+            inspection = "single-cell-visualization/scripts/common.R::inspect_skill_result"
+            if inspection in operations:
+                context["inspect_result"] = dict(operation=inspection, access="run_skill",
+                    arguments="result reference (optionally a field), offset, limit (1–30), columns. "
+                              "Use to page values by row instead of rereading a long transcript.")
+            labels = {key: f"E{i:02d}" for i, key in enumerate(state["evidence"], 1)}
+            context["objects"] = {
+                row["object_ref"]: dict(operation=row["skill_operation"], evidence=labels.get(row["evidence"]),
+                                        status=row.get("skill_status") or row.get("status"))
+                for row in state.get("history", []) if row.get("object_ref")
+            }
+        # Rebuild the native response in the request view; the checkpoint contains public blocks.
+        request_state = state
+        if thinking_by_turn:
+            exchanges = []
+            for exchange in state.get("exchanges", []):
+                native = thinking_by_turn.get(exchange.get("turn"))
+                if native:
+                    public = iter(exchange["blocks"])
+                    blocks = [native[i] if i in native else next(public)
+                              for i in range(len(exchange["blocks"]) + len(native))]
+                    exchange = {**exchange, "blocks": blocks}
+                exchanges.append(exchange)
+            request_state = {**state, "exchanges": exchanges}
+        diagnostics = {}
+        context, exchanges, _ = prepare_context(
+            context, request_state, tools, settings["context_chars"], model_settings["context_tokens"],
+            output_tokens, configured=configured,
+            project=lambda candidate, history: public_references(state, candidate, history),
+            diagnostics=diagnostics, soft_tokens=soft_tokens, evidence_previews=evidence_previews,
+        )
+        attempt = state["calls"] + 1
+        if context is None:
+            append_model_trace(root, dict(turn=attempt, phase="research", kind="context_budget", payload=diagnostics))
+            return dict(status="FAILED", stop_phase="model_context", error_type="ContextBudgetExceeded",
+                        reason="Required model context exceeds configured input budget", context_budget=diagnostics)
+        last = state.get("last")
+
+        def audit(kind, payload):
+            append_model_trace(root, dict(turn=attempt, phase="research", kind=kind, payload=payload,
+                                          retry=bool(state.get("request_retries")),
+                                          **({"context_budget": diagnostics} if kind in {"request", "driver_context"} else {})))
+
+        usage = None
+        previous = exchanges[-1] if exchanges else None
+        if not configured:
+            previous = last if exchanges else None
+        response = None
+        try:
+            if configured:
+                wire_context, wire_exchanges = public_references(state, context, exchanges)
+                response = model.turn(wire_context, tools, wire_exchanges[-1] if wire_exchanges else None,
+                                      older_exchanges=wire_exchanges[:-1],
+                                      audit=audit, output_tokens=output_tokens)
+            else:
+                audit("driver_context", dict(context=context, tools=tools, previous=previous))
+                value = model.turn(context, tools, previous)
+                if isinstance(value, ModelResponse):
+                    response = value
+                else:
+                    action, usage = value
+                    response = ModelResponse(action if isinstance(action, list) else [action], usage, "tool_use")
+                audit("driver_action", dict(content=response.blocks, usage=response.usage,
+                                            stop_reason=response.stop_reason))
+            actions, usage = response.calls, response.usage
+            allowed = {"text", "tool_use", *THINKING_BLOCK_TYPES} if configured else {"text", "tool_use"}
+            if not response.blocks or any(not isinstance(block, dict) or block.get("type") not in allowed
+                                          for block in response.blocks) or any(
+                not isinstance(call, dict) or call.get("type") != "tool_use"
+                or not isinstance(call.get("id"), str) or not call["id"].strip()
+                or not isinstance(call.get("name"), str) or not call["name"].strip()
+                or not isinstance(call.get("input"), dict)
+                for call in actions
+            ) or len({call["id"] for call in actions}) != len(actions):
+                raise ModelProtocolError("Malformed tool calls or duplicate call IDs", usage, response=response)
+        except KeyboardInterrupt:
+            return dict(status="HUMAN_REQUIRED", calls=attempt, usage=[*state["usage"], usage],
+                        reason="Model request interrupted", stop_phase="model_request", error_type="KeyboardInterrupt")
+        except Exception as error:
+            usage = getattr(error, "usage", usage)
+            update = dict(calls=attempt, usage=[*state["usage"], usage], actions=[], response_ready=False)
+            if isinstance(error, ModelProtocolError) and (invalid := error.response) is not None:
+                public_text = [block for block in invalid.blocks
+                               if isinstance(block, dict) and block.get("type") == "text" and block["text"].strip()]
+                if public_text and configured:
+                    incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
+                                               incomplete=True)
+                    update["exchanges"] = [*state.get("exchanges", []), incomplete_exchange]
+            error_type = type(error).__name__
+            if not retryable_request(error):
+                reason = str(error) if isinstance(error, ThinkingReplayRejected) else f"Model request failed ({error_type})"
+                return dict(update, status="FAILED", reason=reason,
+                            stop_phase="model_request", error_type=error_type)
+            if isinstance(error, ModelProtocolError) and error.truncated:
+                output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
+                update["research_output_tokens"] = output_tokens
+            retries = state.get("request_retries", 0)
+            if attempt >= research_budget or retries >= model_settings["retries"]:
+                reason = f"Model request recovery ended ({error_type})"
+                stop = budget_end(reason) if attempt >= research_budget else dict(status="PARTIAL", reason=reason)
+                return dict(update, **stop, stop_phase="model_request", error_type=error_type)
+            feedback = str(error) if isinstance(error, ModelProtocolError) else f"Temporary model request failure ({error_type})."
+            if isinstance(error, ModelProtocolError) and error.truncated:
+                feedback += (" The previous response was incomplete and its tools were not executed. "
+                             "Request complete tool calls with shorter code or fewer actions if needed.")
+            return dict(update, request_retries=retries + 1, request_feedback=feedback,
+                        retry_output_tokens=output_tokens)
+        native = {i: block for i, block in enumerate(response.blocks) if block["type"] in THINKING_BLOCK_TYPES}
+        if native:
+            thinking_by_turn[attempt] = native
+        update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
+                      response_blocks=[block for i, block in enumerate(response.blocks) if i not in native],
+                      stop_reason=response.stop_reason, response_ready=True,
+                      request_retries=0, request_feedback="", retry_output_tokens=0,
+                      research_output_tokens=output_tokens)
         return update
 
     def apply(state):
@@ -860,7 +975,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         replies = []
         failed = False
         r_state_uncertain = False
-        requires_stable_r = {"run_skill", "execute_r", "read_r_documentation", "finish", *runtime.operations}
+        requires_stable_r = {"run_skill_sequence", "run_skill", "execute_r", "read_r_documentation", "finish", *runtime.operations}
         blocks = state["response_blocks"]
         try:
             runtime.notebook.record_model_text(blocks)

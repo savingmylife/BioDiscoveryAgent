@@ -109,3 +109,9 @@ returned by `local_gmt_collections()`. Pass the selected collection via
 GSEA, pass the complete output from `map_gene_ranks()` and
 `read_gmt_gene_sets()` as the `ranks` and `gene_sets` arguments. The structured
 bundles carry species and identifier types that GSEA checks before testing.
+
+`map_expression_profile(profile, mapping, duplicates = "drop")` takes a
+pseudobulk profile and preserves its aligned sample metadata and expression
+scale. Pass the profile's `feature_ids` field to `map_gene_ids()`. The
+converted profile can go directly into `run_decoupler_tf()` with a matching
+network. Inspect conversion coverage before interpreting the result.

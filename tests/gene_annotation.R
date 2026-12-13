@@ -68,3 +68,10 @@ wrong_species <- list(ranks = c(a = 1, b = -1), species = "mouse", id_type = "SY
 wrong_ids <- list(ranks = c(a = 1, b = -1), species = "human", id_type = "ENSEMBL")
 stopifnot(fail(run_preranked_gsea(wrong_species, bundled_sets)),
           fail(run_preranked_gsea(wrong_ids, bundled_sets)))
+profile <- list(expression = log1p(raw), scale = "logCPM",
+                metadata = data.frame(unit = colnames(raw), row.names = colnames(raw)))
+mapped_profile <- map_expression_profile(profile, mapping, duplicates = "drop")
+stopifnot(identical(mapped_profile$metadata, profile$metadata),
+          identical(mapped_profile$expression, normalized$expression))
+profile$metadata <- profile$metadata[3:1, , drop = FALSE]
+stopifnot(fail(map_expression_profile(profile, mapping, duplicates = "drop")))

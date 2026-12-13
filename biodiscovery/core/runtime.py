@@ -169,9 +169,10 @@ class RRuntime:
         if spec.language.lower() != "r" or spec.env or "kernel_provisioner" in spec.metadata:
             raise StartupError("Select an R kernelspec without environment overrides or a custom provisioner.")
         if self.mode != "trusted":
-            prefix = Path(sys.prefix).resolve()
+            explicit_r = os.environ.get("BDA_R_CONDA_PREFIX")
+            prefix = Path(explicit_r or sys.prefix).resolve()
             active = os.environ.get("CONDA_PREFIX")
-            if not active or Path(active).resolve() != prefix or not (prefix / "conda-meta").is_dir():
+            if not (prefix / "conda-meta").is_dir() or (not explicit_r and (not active or Path(active).resolve() != prefix)):
                 raise StartupError("Activate the Conda environment and launch with its bin/python.")
             r = prefix / "bin/R"
             if not os.access(r, os.X_OK) or not r.resolve().is_relative_to(prefix):

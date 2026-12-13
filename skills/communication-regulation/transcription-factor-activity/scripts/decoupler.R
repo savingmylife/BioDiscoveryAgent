@@ -20,6 +20,20 @@ collectri_network <- function(file = NULL) {
 run_decoupler_tf <- function(expression, network = collectri_network(),
                              method = c("ulm","mlm","wsum","wmean","viper","consensus"),
                              min_targets = 5L, permutations = 100L, seed = 1L) {
+  profile <- if (is.list(expression) && !is.null(expression[["expression"]])) expression else NULL
+  if (!is.null(profile)) {
+    if (!sc_scalar(profile$scale) || !profile$scale %in% c("normalized", "log_normalized")) {
+      sc_input("TF inference from an expression profile requires normalized expression.")
+    }
+    if ((!is.null(attr(network, "species")) && !identical(profile$species, attr(network, "species"))) ||
+        (!is.null(attr(network, "id_type")) && !identical(profile$id_type, attr(network, "id_type")))) {
+      sc_input("Expression and regulons must use matching species and identifier types.")
+    }
+    expression <- profile$expression
+    if (!is.data.frame(profile$metadata) || !identical(colnames(expression), rownames(profile$metadata))) {
+      sc_input("Expression profile columns must match its sample metadata.")
+    }
+  }
   sc_check_matrix_ids(expression)
   sc_numeric_matrix(expression, nonnegative = FALSE)
   method <- match.arg(method)
@@ -45,7 +59,7 @@ run_decoupler_tf <- function(expression, network = collectri_network(),
   } else params$.mor <- "mor"
   native <- sc_with_seed(seed, do.call(engine, params))
   list(status = "ok", table = as.data.frame(native), coverage = coverage, prior_targets = prior_targets, network = sub,
-       method = method, release = release, seed = seed)
+       method = method, release = release, seed = seed, metadata = profile$metadata)
 }
 
 decoupler_tf_results <- function(result, regulators = NULL, profiles = NULL, statistic = NULL, limit = 20L) {

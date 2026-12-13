@@ -7,8 +7,8 @@ from uuid import uuid4
 class Memory:
     kinds = {"dataset", "analysis", "evidence", "research_note"}
 
-    def __init__(self, path, dataset_id, run_id):
-        self.db = sqlite3.connect(path)
+    def __init__(self, path, dataset_id, run_id, *, threaded=False):
+        self.db = sqlite3.connect(path, check_same_thread=not threaded)
         self.db.row_factory = sqlite3.Row
         with self.db:
             self.db.execute("CREATE TABLE IF NOT EXISTS scope (singleton INTEGER PRIMARY KEY CHECK(singleton=1), dataset TEXT, run TEXT)")

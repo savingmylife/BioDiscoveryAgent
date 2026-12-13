@@ -37,3 +37,9 @@ Use `embedding_overview(embedding)` to count cells in each recorded plot group
 from a `reduction_plot_data()` result, including missing labels. The backing
 `embedding$table` holds each cell ID and two coordinates. Reuse the table
 and model result when redrawing rather than recalculating the embedding.
+
+`inspect_skill_result(result, offset = 0L, limit = 20L, columns = NULL)`
+pages an existing table, matrix, vector or result with a table field. It
+preserves row order, limits columns and summarizes list cells. Select a
+specific field through the structured object reference. Use the returned
+`next_offset` for subsequent pages.

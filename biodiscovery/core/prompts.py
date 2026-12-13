@@ -21,7 +21,13 @@ def summary_prompt():
 def snapshot_prompt(directory, payload):
     """Store only prompt material, keyed by the SHA-256 of the exact snapshot file."""
     if "messages" in payload:
-        context = json.loads(payload["messages"][0]["content"])
+        first = payload["messages"][0]["content"]
+        try:
+            context = json.loads(first) if isinstance(first, str) else {}
+        except ValueError:
+            context = {}
+        if not isinstance(context, dict):
+            context = {}
     else:
         context = payload["context"]
     snapshot = {key: payload[key] for key in ("system", "tools") if key in payload}

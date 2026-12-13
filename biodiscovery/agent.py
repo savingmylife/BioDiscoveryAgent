@@ -40,7 +40,9 @@ def save_run_record(path, record):
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
               mode=None, limits=None, approve=None, background="", constraints="",
-              finalization_budget=None):
+              finalization_budget=None, harness="v5"):
+    if harness not in {"v5", "deepagents"}:
+        raise ValueError("Unknown research harness")
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
@@ -67,7 +69,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
     stamp = dataset_stamp(dataset)
-    manifest = dict(workflow="biodiscovery-v0", run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
+    manifest = dict(workflow="biodiscovery-v5", harness=harness, run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, skills_enabled=skills is not None,
@@ -98,7 +100,8 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         write_json(output / "design.json", design)
         for name in ("executions", "artifacts", "prompts"):
             (output / name).mkdir()
-        memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"])
+        memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"],
+                        threaded=harness == "deepagents")
         runtime = RRuntime(output, kernel, mode=mode, limits=limits, approve=approve, notebook=notebook)
         if mode != "trusted":
             phase = "Initialize the R session"
@@ -106,17 +109,22 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         phase = "Run the research graph"
         notebook.book.metadata["status"] = "RUNNING"
         notebook.save()
-        with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
-            graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
-            try:
-                state = graph.invoke(initial, config)
-            except (Exception, KeyboardInterrupt):
-                # Recover committed scheduling state for the report only.
+        if harness == "deepagents":
+            from .deep_harness import run_deep_harness
+            phase = "Run the Deep Agents harness"
+            run_deep_harness(manifest, output, model, runtime, skills, memory, state)
+        else:
+            with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
+                graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
                 try:
-                    state.update(graph.get_state(config).values)
-                except Exception:
-                    pass
-                raise
+                    state = graph.invoke(initial, config)
+                except (Exception, KeyboardInterrupt):
+                    # Recover committed scheduling state for the report only.
+                    try:
+                        state.update(graph.get_state(config).values)
+                    except Exception:
+                        pass
+                    raise
     except ApprovalRequired as error:
         state.update(status="HUMAN_REQUIRED", reason=str(error), stop_phase=phase, error_type=type(error).__name__)
     except (Exception, KeyboardInterrupt) as error:
@@ -253,6 +261,7 @@ def main(argv=None):
                    help="JSON object with goal, background, constraints and design")
     p.add_argument("--research-goal", help="Research direction; overrides the JSON goal")
     p.add_argument("--design", type=Path, help="Design JSON; overrides the JSON design")
+    p.add_argument("--harness", choices=("v5", "deepagents"), default="v5")
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
     p.add_argument("--finalization-budget", type=int,
@@ -282,7 +291,7 @@ def main(argv=None):
                            kernel=args.kernel, mode=args.mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
                            no_skills=args.no_skills,
-                           finalization_budget=args.finalization_budget)
+                           finalization_budget=args.finalization_budget, harness=args.harness)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     print(report["status"], args.output / "research.ipynb")

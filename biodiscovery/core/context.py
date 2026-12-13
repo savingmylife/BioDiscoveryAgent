@@ -15,7 +15,7 @@ def estimate_request_tokens(system, tools, messages, *, images=0):
     return (len(text) - non_ascii + 2) // 3 + non_ascii + 12 * len(messages) + 2048 * images + 64
 
 
-R_EXECUTION_TOOLS = {"run_skill", "execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
+R_EXECUTION_TOOLS = {"run_skill_sequence", "run_skill", "execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
 R_OUTPUT_TOOLS = {*R_EXECUTION_TOOLS, "read_execution_output"}
 R_ANALYSIS_TOOLS = R_EXECUTION_TOOLS - {"read_r_documentation"}
 ARCHIVE_READ_TOOLS = {"read_execution_output", "read_artifact", "read_memory", "read_notebook"}
@@ -445,6 +445,8 @@ class ResearchContext:
                     size = min(600 if key == state["evidence"][-1] else 180, self.page_size)
                     brief["excerpt"] = detail[:size]
                     brief["truncated"] = len(detail) > size or bool(facts.get("truncated"))
+            if record.get("provenance"):
+                brief["provenance"] = record["provenance"]
             if record.get("execution_id"):
                 brief["execution_id"] = record["execution_id"]
             if record.get("cell_id"):

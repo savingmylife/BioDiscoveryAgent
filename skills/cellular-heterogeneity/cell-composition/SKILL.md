@@ -7,7 +7,7 @@ description: "Describe how annotated cell types are distributed across groups or
 
 ## Interface at a glance
 
-`cell_composition()` returns a list. Use `composition_rows()` for the data frame with `group`, `sample`, `cell_type`, `n`, `total`, `relative_freq`. Set `sample_col` for biological-sample fractions and differential-abundance input. `composition_change()` expects a group-level result and uses `reference` and `target` as fraction column names.
+`cell_composition()` returns a list. Use `composition_rows()` for the data frame with `group`, `sample`, `cell_type`, `n`, `total`, `relative_freq`. With `sample_col` this produces one result at sample level for differential-abundance input or sample plots. Omit `sample_col` in a separate call for pooled group-level changes and plots. `composition_change()` expects a group-level result and uses `reference` and `target` as fraction column names.
 
 [Inputs, return fields and result states](references/interfaces.md).
 

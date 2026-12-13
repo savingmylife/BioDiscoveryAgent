@@ -175,10 +175,16 @@ def append_model_trace(root, event):
         event["prompt_sha256"] = snapshot_prompt(root / "prompts", event["payload"])
     if event["kind"] == "request":
         payload = event["payload"]
-        context = json.loads(payload["messages"][0]["content"])
+        first = payload["messages"][0]["content"]
+        try:
+            context = json.loads(first) if isinstance(first, str) else None
+        except ValueError:
+            context = None
+        if not isinstance(context, dict):
+            context = {"first_message": first}
         memory = {key: context.pop(key) for key in ("evidence", "research_notes", "notes", "memory_access") if key in context}
         history = dict(replay=payload["messages"][1:], recent=context.pop("history", []))
-        components = dict(system=payload["system"], tools=payload.get("tools", []),
+        components = dict(system=payload.get("system", ""), tools=payload.get("tools", []),
                           research_state=context, memory=memory, history=history)
         event["request_bytes"] = {
             key: len(json.dumps(value, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))

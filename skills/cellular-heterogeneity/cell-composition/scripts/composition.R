@@ -69,7 +69,7 @@ composition_change <- function(result, reference, target) {
   tab <- composition_rows(result, groups = c(reference, target), limit = NULL)
   if (any(!is.na(tab$sample)) || identical(reference, target) ||
       !all(c(reference, target) %in% tab$group)) {
-    sc_input("Supply two observed groups and a group-level result.")
+    sc_input("composition_change requires a group-level result. Run cell_composition without sample_col or use a sample-level differential abundance query to summarize biological replicates.")
   }
   a <- tab[tab$group == reference, ]
   b <- tab[tab$group == target, ]

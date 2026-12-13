@@ -101,6 +101,8 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
     for key, record in records:
         item = dict(id=labels[key], purpose=record["purpose"], scope=record["scope"],
                     partial_result=bool(record.get("partial_result")))
+        if provenance := record.get("provenance"):
+            item["provenance"] = provenance
         facts = record["facts"]
         if ("output" not in facts and facts) or str(facts.get("output", "")).strip():
             output = facts.get("output")
@@ -164,6 +166,7 @@ def markdown_report(report):
     for key, label in labels.items():
         item = report["evidence"][key]
         partial = "（部分结果）" if item.get("partial_result") else ""
-        lines.append(f"- [{label}]({item['artifact']}) {partial}{item['purpose']}")
+        exploratory = "（自定义 R 探索）" if item.get("provenance", {}).get("path") == "custom_r" else ""
+        lines.append(f"- [{label}]({item['artifact']}) {partial}{exploratory}{item['purpose']}")
     lines.extend(["", "[研究 Notebook](research.ipynb) · [结构化报告](report.json)", ""])
     return "\n".join(lines)

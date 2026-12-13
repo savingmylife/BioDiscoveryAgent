@@ -132,3 +132,9 @@ class RunReliability(TestCase):
             report = run_study(dataset, root / "run", "Offline test", {}, model, no_skills=True, budget=4)
             self.assertEqual(model.limits, [4096, 8192, 8192, 8192])
             self.assertEqual(report["summary"]["status"], "completed")
+
+    def test_progress_cleanup_preserves_table_lines(self):
+        from biodiscovery.core.workflow import strip_progress
+
+        raw = "results\r  |========    | 60%\r  |============| 100%\n| data | 3 |\n"
+        self.assertEqual(strip_progress(raw), "results\n| data | 3 |\n")

@@ -298,3 +298,45 @@ sc_profile_summary <- function(values, ids, metadata, group_col, unit_col = NULL
   }
   list(summary = summary, units = unit, contrast = contrast)
 }
+
+inspect_skill_result <- function(result, offset = 0L, limit = 20L, columns = NULL) {
+  if (!is.numeric(offset) || length(offset) != 1L || !is.finite(offset) ||
+      offset < 0 || offset != floor(offset) ||
+      !is.numeric(limit) || length(limit) != 1L || !is.finite(limit) ||
+      limit < 1 || limit > 30 || limit != floor(limit)) {
+    sc_input("Use a nonnegative integer row offset and a limit from 1 to 30.")
+  }
+  if (is.list(result) && !is.data.frame(result) && is.data.frame(result[["table"]])) {
+    result <- result[["table"]]
+  }
+  if (is.atomic(result) && is.null(dim(result))) {
+    result <- data.frame(id = if (is.null(names(result))) seq_along(result) else names(result),
+                         value = unname(result), stringsAsFactors = FALSE)
+  }
+  if (!is.data.frame(result) && !is.matrix(result) && !inherits(result, "Matrix")) {
+    sc_input("Select a table, matrix, named vector or a result with a table field.")
+  }
+  labels <- colnames(result)
+  if (is.null(columns)) {
+    selected <- seq_len(min(ncol(result), 15L))
+  } else {
+    if (!sc_strings(columns) || anyDuplicated(labels) || !all(columns %in% labels) || length(columns) > 15L) {
+      sc_input("Select up to 15 existing, unique column names.")
+    }
+    selected <- match(columns, labels)
+  }
+  rows <- if (offset < nrow(result)) seq.int(offset + 1, min(offset + limit, nrow(result))) else integer()
+  table <- result[rows, selected, drop = FALSE]
+  if (inherits(table, "Matrix")) table <- as.matrix(table)
+  for (name in names(table)) {
+    if (is.list(table[[name]])) {
+      table[[name]] <- vapply(table[[name]], function(x) {
+        if (!is.atomic(x)) return("[nested object]")
+        paste0(paste(utils::head(x, 5L), collapse = ", "), if (length(x) > 5L) " …")
+      }, character(1))
+    }
+  }
+  list(status = if (length(rows)) "ok" else "end_of_output", table = table,
+       summary = list(total_rows = nrow(result), total_columns = ncol(result), offset = offset,
+                      next_offset = if (offset + length(rows) < nrow(result)) offset + length(rows) else NULL))
+}

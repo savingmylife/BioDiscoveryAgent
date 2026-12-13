@@ -13,11 +13,11 @@ def catalog(skills, scripts):
             documented.update(re.findall(r"\b([A-Za-z][A-Za-z0-9_]*)\s*\(", text))
         for path in scripts:
             owner, relative = path.split("/", 1)
-            if owner != name or relative == "scripts/common.R":
+            if owner != name:
                 continue
             text = skills.resource(name, relative, limit=1_000_000)["text"]
             for function in re.findall(r"^([A-Za-z][A-Za-z0-9_]*)\s*<-\s*function\s*\(", text, re.M):
-                if function in documented:
+                if function in documented and (relative != "scripts/common.R" or function == "inspect_skill_result"):
                     operations[f"{path}::{function}"] = (path, function)
     return operations
 
@@ -100,7 +100,7 @@ def compile_call(operation, arguments, operations, scripts, execution_id, resolv
         '    tab <- value[["table"]]',
         '    cat("Result fields:", paste(names(value), collapse = ", "), "\\n")',
         '    cat("Table preview:", nrow(tab), "total rows,", ncol(tab), "total columns\\n")',
-        '    print(utils::head(tab, 8L)[, seq_len(min(ncol(tab), 16L)), drop = FALSE])',
+        f'    print(utils::head(tab, {30 if function == "inspect_skill_result" else 8}L)[, seq_len(min(ncol(tab), 16L)), drop = FALSE])',
         '  } else if (inherits(value, c("ggplot", "patchwork"))) print(value)',
         '  else if (is.data.frame(value) || is.matrix(value)) {',
         '    if (nrow(value) > 30L || ncol(value) > 16L) cat("Preview of", nrow(value), "rows and", ncol(value), "columns; full object retained.\\n")',
@@ -184,3 +184,78 @@ def composition_design_checks(operation):
         '      stop("Composition must use the grouping column declared in design$group_field.")',
         '  }',
     ]
+
+
+def bind_sequence_references(value, available):
+    if isinstance(value, dict):
+        ref = value.get("$ref")
+        if isinstance(ref, str) and (ref.startswith("@") or ref in available):
+            name = ref.removeprefix("@")
+            if name not in available:
+                raise ValueError(f"Unknown or forward step reference {ref}")
+            return {**value, "$ref": available[name]}
+        return {key: bind_sequence_references(item, available) for key, item in value.items()}
+    if isinstance(value, list):
+        return [bind_sequence_references(item, available) for item in value]
+    return value
+
+
+def validate_sequence(steps, operations):
+    previous = {}
+    names = {step["id"] for step in steps}
+    if any(name in {"obj", "design"} or re.fullmatch(r"X[0-9]+", name) for name in names):
+        raise ValueError("Step IDs cannot shadow dataset bindings or X references.")
+    for step in steps:
+        name = step["id"]
+        if name in previous:
+            raise ValueError(f"Duplicate step ID {name}")
+        if step["operation"] not in operations:
+            raise ValueError(f"Unregistered operation in step {name}")
+        def validate_refs(value):
+            if isinstance(value, dict):
+                ref = value.get("$ref")
+                if isinstance(ref, str) and ref in names and ref not in previous:
+                    raise ValueError(f"Unknown or forward step reference {ref}")
+                for item in value.values():
+                    validate_refs(item)
+            elif isinstance(value, list):
+                for item in value:
+                    validate_refs(item)
+
+        validate_refs(step["arguments"])
+        bind_sequence_references(step["arguments"], previous)
+        previous[name] = "X01"
+
+
+def check_named_arguments(step, arguments, signature):
+    """Check top-level formal names before a sequence performs any computation."""
+    names = set()
+    depth = 0
+    expect_name = True
+    tokens = re.finditer(r"""#[^\n]*|"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'|`[^`]*`|[\[\]{}(),]|[^\W\d][\w.]*|\.[\w.]*""", signature)
+    for match in tokens:
+        token = match.group()
+        if token.startswith("#"):
+            continue
+        if expect_name and depth == 0:
+            names.add(token.strip("`"))
+            expect_name = False
+        if token in ("(", "[", "{"):
+            depth += 1
+        elif token in (")", "]", "}"):
+            depth -= 1
+        elif token == "," and depth == 0:
+            expect_name = True
+    if extras := set(arguments) - names:
+        raise ValueError(f"Step {step}: unknown argument(s) {', '.join(sorted(extras))}. Signature: ({signature})")
+
+
+def operation_provenance(invocation):
+    arguments = invocation["arguments"]
+    scalar_fields = {"unit_col", "sample_col", "group_col", "cell_type_col", "reference",
+                     "target", "paired", "scale", "assay", "layer", "species", "id_type",
+                     "method", "transform", "fdr", "seed"}
+    return dict(path="catalog", operation=invocation["operation"], parameters={
+        field: value for field, value in arguments.items()
+        if field in scalar_fields and type(value) in {str, bool, int, float}
+    })

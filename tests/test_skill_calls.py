@@ -90,3 +90,38 @@ class StructuredSkills(TestCase):
         with self.assertRaisesRegex(ValueError, "unit_field"):
             validate_design(operation, dict(unit_col="sample", group_col="condition"), design)
         validate_design(operation, dict(unit_col="donor", group_col="condition"), design)
+
+    def test_sequence_rejects_forward_references_and_duplicate_ids(self):
+        from biodiscovery.core.skill_calls import bind_sequence_references, validate_sequence
+
+        operations = {"op": ("script", "function")}
+        first = dict(id="first", operation="op", arguments={})
+        second = dict(id="second", operation="op", arguments={"expr": {"$ref": "@first", "field": "table"}})
+        validate_sequence([first, second], operations)
+        self.assertEqual(bind_sequence_references(second["arguments"], {"first": "X01"}),
+                         {"expr": {"$ref": "X01", "field": "table"}})
+        with self.assertRaisesRegex(ValueError, "forward step"):
+            validate_sequence([second, first], operations)
+        with self.assertRaisesRegex(ValueError, "Duplicate"):
+            validate_sequence([first, first], operations)
+
+    def test_inspect_skill_result_pages_sparse_matrices_with_sample_ids(self):
+        common = Skills().paths["single-cell-visualization"].parent / "scripts/common.R"
+        source = f'''
+        source("{common}")
+        counts <- Matrix::Matrix(matrix(1:12, 3, dimnames=list(c("g1","g2","g3"),
+                                                             c("s3","s2","s1","s4"))), sparse=TRUE)
+        page <- inspect_skill_result(counts, 1L, 1L, c("s1","s3"))
+        stopifnot(identical(rownames(page$table), "g2"), identical(colnames(page$table), c("s1","s3")),
+                  page$summary$next_offset == 2L, page$table[1L, "s1"] == 8)
+        stopifnot(inspect_skill_result(counts, 3L)$status == "end_of_output")
+        '''
+        subprocess.run(["Rscript", "--vanilla", "-"], input=source, text=True, check=True)
+
+    def test_sequence_checks_argument_names_with_nested_defaults(self):
+        from biodiscovery.core.skill_calls import check_named_arguments
+
+        signature = 'result, colors = c("x,y", "red"), family = sc_font()'
+        check_named_arguments("plot", {"result": {}, "family": "Arial"}, signature)
+        with self.assertRaisesRegex(ValueError, "Step plot.*composition"):
+            check_named_arguments("plot", {"composition": {}}, signature)

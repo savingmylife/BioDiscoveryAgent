@@ -60,7 +60,7 @@ pseudobulk_profiles <- function(aggregated, strata = NULL, genes = NULL,
     values <- edgeR::cpm(as.matrix(values), lib.size = library_sizes * factors,
                          log = scale == "logCPM", prior.count = prior_count)
   }
-  list(expression = values, metadata = metadata[ids, , drop = FALSE],
+  list(expression = values, feature_ids = rownames(values), metadata = metadata[ids, , drop = FALSE],
        cells_per_aggregate = cells[ids], aggregation = aggregated$aggregation, scale = scale,
        normalization = if (scale == "counts") "none" else normalization,
        library_sizes = library_sizes, normalization_factors = factors,

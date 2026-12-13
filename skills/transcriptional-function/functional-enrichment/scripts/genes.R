@@ -207,3 +207,22 @@ read_gmt_gene_sets <- function(collection, pathways = NULL) {
   list(gene_sets = sc_gene_sets(sets), species = collection$species, id_type = collection$id_type,
        release = collection$release)
 }
+
+
+map_expression_profile <- function(profile, mapping, duplicates = c("error", "drop", "sum")) {
+  if (!is.list(profile) || !is.data.frame(profile$metadata) || is.null(profile$expression) ||
+      !identical(colnames(profile$expression), rownames(profile$metadata))) {
+    sc_input("Use an expression profile with sample metadata aligned to its columns.")
+  }
+  scales <- c(counts = "counts", CPM = "normalized", logCPM = "log_normalized")
+  if (!sc_scalar(profile$scale) || !profile$scale %in% names(scales)) {
+    sc_input("Use an expression profile labeled counts, CPM or logCPM.")
+  }
+  mapped <- map_gene_matrix(profile$expression, mapping, unname(scales[profile$scale]),
+                            duplicates = match.arg(duplicates))
+  mapped$metadata <- profile$metadata
+  mapped$source_scale <- profile$scale
+  mapped$species <- mapping$species
+  mapped$id_type <- mapping$to
+  mapped
+}
