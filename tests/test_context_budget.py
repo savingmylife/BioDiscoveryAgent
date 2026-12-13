@@ -116,6 +116,19 @@ class ResearchInputBudget(TestCase):
 
 
 class SummaryPriority(TestCase):
+    def test_large_evidence_keeps_other_observations_and_counterevidence(self):
+        report = dict(goal="Main question", status="BUDGET_EXHAUSTED", evidence={
+            "early": dict(purpose="Counter-check", scope="study", facts={"output": "Original result. " * 500}),
+            "latest": dict(purpose="Latest check", scope="study", facts={"output": "New result. " * 700}),
+        }, research_notes={"note": dict(kind="counterevidence", status="active", text="Counter-check disagreed",
+                                      attribution="model", evidence_ids=["early"])})
+        manifest = dict(background="", constraints="", model_limits={"context_tokens": 4000},
+                        context_limits={"context_chars": 5000})
+        view = synthesis_context(report, manifest, 1000)
+        self.assertEqual(view["notes"][0]["evidence"], ["E01"])
+        self.assertEqual({item["id"] for item in view["evidence"]}, {"E01", "E02"})
+        self.assertTrue(all(item["facts"]["truncated"] for item in view["evidence"]))
+
     def test_old_feedback_does_not_push_out_active_note(self):
         report = dict(goal="Main question", status="BUDGET_EXHAUSTED", evidence={
             "key": dict(purpose="estimate", scope="study", facts={"output": "estimate = 3"}, partial_result=True),

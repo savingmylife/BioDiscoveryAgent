@@ -274,7 +274,7 @@ sc_profile_summary <- function(values, ids, metadata, group_col, unit_col = NULL
   unit <- NULL
   if (!is.null(unit_col)) {
     observations$unit <- sc_labels(md[[unit_col]], "biological unit")
-    parts <- split(seq_along(ids), interaction(observations$group, observations$unit, drop = TRUE))
+    parts <- sc_groups(observations, c("group", "unit"))
     unit <- do.call(rbind, lapply(parts, function(i) {
       d <- sc_distribution(values[i])
       data.frame(group = labels[i[1]], unit = observations$unit[i[1]], value = d$mean,

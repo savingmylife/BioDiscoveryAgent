@@ -8,7 +8,7 @@ profile_sc_dataset <- function(obj, mapping = list()) {
   warn <- function(message) warnings <<- c(warnings, message)
   profile <- list(schema_version = "1.0", status = "failed")
   roles <- c('donor','sample','group','cell_type','batch','time')
-  if(length(mapping) && (is.null(names(mapping)) || anyDuplicated(names(mapping)) || any(!names(mapping)%in%roles) || any(!vapply(mapping,function(x) is.character(x)&&length(x)==1L&&x%in%names(md),TRUE)))) stop('Invalid confirmed metadata mapping')
+  if(length(mapping) && (is.null(names(mapping)) || anyDuplicated(names(mapping)) || any(!names(mapping)%in%roles) || any(!vapply(mapping,function(x) is.character(x)&&length(x)==1L&&x%in%names(md),TRUE)))) stop('Invalid metadata mapping. Use donor, sample, group, cell_type, batch or time as keys and existing metadata column names as values. Omit mapping to inspect available columns.')
   profile$dataset <- list(n_cells=ncol(obj),n_features_default_assay=nrow(obj),assays=SeuratObject::Assays(obj),reductions=SeuratObject::Reductions(obj),images=names(obj@images),duplicate_cells=sum(duplicated(colnames(obj))),duplicate_default_features=sum(duplicated(rownames(obj))))
   profile$confirmed_metadata <- mapping
   profile$unresolved_roles <- setdiff(roles,names(mapping))

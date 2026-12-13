@@ -43,6 +43,23 @@ class SkillLayoutTest(TestCase):
             with self.assertRaisesRegex(ValueError, "Duplicate skill name flat"):
                 Skills(root)
 
+    def test_run_snapshot_reads_the_guide_matching_the_scripts(self):
+        with TemporaryDirectory() as directory:
+            root, archive = Path(directory) / "source", Path(directory) / "archive"
+            self.write_skill(root / "category" / "nested")
+            guide = root / "category" / "nested" / "SKILL.md"
+            assets = guide.parent / "references"
+            assets.mkdir()
+            (assets / "method.md").write_text("Original reference.", encoding="utf-8")
+            checksums = Skills(root).snapshot_scripts(archive, include_guides=True)
+            original = guide.read_text()
+            guide.write_text(original.replace("Example.", "Changed later."), encoding="utf-8")
+            (assets / "method.md").write_text("Changed later.", encoding="utf-8")
+            frozen = Skills(archive)
+            self.assertEqual(frozen.resource("nested", "SKILL.md")["text"], original)
+            self.assertEqual(frozen.resource("nested", "references/method.md")["text"], "Original reference.")
+            self.assertEqual(len(checksums), 3)
+
     def test_replaced_category_cannot_redirect_a_resource_read(self):
         with TemporaryDirectory() as directory:
             root = Path(directory)

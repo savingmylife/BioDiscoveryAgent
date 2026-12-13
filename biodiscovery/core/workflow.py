@@ -1,4 +1,5 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
+import csv
 import json
 import re
 from copy import deepcopy
@@ -9,6 +10,7 @@ from typing import TypedDict
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
+from .skill_calls import LOCAL_RESOURCES, catalog, compile_call, signatures, validate_design
 from .model import (
     DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, THINKING_BLOCK_TYPES, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
@@ -37,6 +39,7 @@ class State(TypedDict, total=False):
     request_retries: int
     request_feedback: str
     retry_output_tokens: int
+    research_output_tokens: int
     conclusion: dict
     status: str
     reason: str
@@ -46,6 +49,19 @@ class State(TypedDict, total=False):
     loaded: dict
     reference_ids: dict
     context_budget: dict
+
+
+def cited_interpretations(blocks, evidence):
+    labels = {f"E{i:02d}" for i in range(1, len(evidence) + 1)}
+    for block in blocks:
+        if block["type"] != "text":
+            continue
+        for paragraph in re.split(r"\n\s*\n", block["text"].strip()):
+            if re.search(r"E[0-9]+\s*[-–—~至]\s*E?[0-9]+", paragraph):
+                continue
+            refs = list(dict.fromkeys(re.findall(r"(?<![A-Za-z0-9_])E[0-9]+(?![A-Za-z0-9_])", paragraph)))
+            if refs and labels.issuperset(refs):
+                yield dict(kind="interpretation", text=paragraph, evidence_ids=refs)
 
 
 class IntegrityError(Exception):
@@ -97,6 +113,43 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                       MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
                       FINISH, WRITE_MARKDOWN])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
+    scripts = manifest.get("skill_scripts_sha256", {})
+    operations = catalog(skills, scripts) if skills and scripts and "execute_r" in schemas else {}
+    if "execute_r" in schemas:
+        properties = schemas["execute_r"]["properties"]
+        properties["notes"] = {**deepcopy(schemas["write_research_notes"]["properties"]["notes"]),
+                               "description": "New notes use only kind, text and existing evidence_ids. Never invent note IDs. Use note_id and reason together only to revise a saved note."}
+        if operations:
+            execute_tool = next(tool for tool in tools if tool["name"] == "execute_r")
+            schemas["execute_r"]["required"].remove("code")
+            properties["skill_call"] = dict(type="object", additionalProperties=False,
+                required=["operation", "arguments"], properties=dict(
+                    operation=dict(type="string", description="Operation ID from load_skill."),
+                    dependencies=dict(type="array", uniqueItems=True, items=dict(type="string", enum=sorted(scripts)),
+                                      description="Additional archived scripts required by the Skill guide."),
+                    arguments=dict(type="object", description='Named R parameters. Use {"$ref":"obj"} for the dataset or {"$ref":"X01","field":"expression"} for a prior Skill result or field.')),
+                description="Run an archived Skill operation. Supply this instead of code.")
+        if skills is not None and scripts:
+            properties["scripts"] = dict(type="array", uniqueItems=True, items=dict(type="string", enum=sorted(scripts)),
+                                         description="Load these archived Skill scripts before running code. The shared common.R is loaded automatically.")
+    if operations:
+        invocation_schema = properties["skill_call"]
+        fields = dict(invocation_schema["properties"], purpose=properties["purpose"], notes=properties["notes"])
+        schemas["run_skill"] = dict(type="object", properties=fields, additionalProperties=False,
+                                    required=["purpose", "operation", "arguments"])
+        tools.insert(0, dict(name="run_skill", input_schema=schemas["run_skill"], description=(
+            "Primary interface for computation, result queries and plotting. Choose an operation from "
+            "load_skill. Pass existing results as {\"$ref\":\"X01\"}. Shared helpers and same-Skill scripts load automatically. "
+            "Record findings from earlier evidence in notes when moving to the next analysis.")))
+        properties["inputs"] = dict(type="object", patternProperties={
+            "^[A-Za-z][A-Za-z0-9_]*$": dict(type="string", pattern="^X[0-9]{2,9}$")
+        }, additionalProperties=False, description=(
+            'Reuse structured results in custom R without recomputing. '
+            'For inputs {"prior":"X01"}, use skill_inputs$prior or skill_inputs$prior$table in code.'))
+        properties["capability_gap"] = dict(type="string", minLength=1,
+            description="Specific capability missing from run_skill. Calling catalog functions manually does not qualify.")
+        execute_tool["description"] = ("Custom R for tasks outside the Skill catalog and environment checks. "
+                                       "Use run_skill for existing methods. " + EXECUTE["description"])
     for schema in schemas.values():
         schema["properties"]["independent"] = dict(
             type="boolean", description="True only if the call can safely run without preceding calls in this response.")
@@ -205,7 +258,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def request_decision(state):
         check_dataset(manifest)
         configured = isinstance(model, ConfiguredModel)
-        output_tokens = state.get("retry_output_tokens") or model_settings["output_tokens"]
+        output_tokens = state.get("retry_output_tokens") or state.get("research_output_tokens") or model_settings["output_tokens"]
         soft_tokens = settings.get("research_context_soft_tokens", 0) if configured else 0
         evidence_previews = {} if soft_tokens else None
         notebook_evidence = ()
@@ -218,6 +271,24 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             ), ())
         context = context_builder.build(state, configured, tools, research_budget - state["calls"],
                                         evidence_previews=evidence_previews, notebook_evidence=notebook_evidence)
+        if state.get("evidence"):
+            context["recording"] = (
+                "When results change your interpretation, write a short public assessment with explicit "
+                "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
+                "as model interpretations. Use notes for typed findings, limitations and corrections."
+            )
+        if operations:
+            context["execution_contract"] = (
+                "Use run_skill for all catalog methods, including queries and plots. "
+                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs={\"prior\":\"X01\"} binds skill_inputs$prior. "
+                "Notebook source() examples are for manual replay."
+            )
+            context["local_resources"] = {
+                name: {"operation": operation, "access": "run_skill"}
+                for name, operation in LOCAL_RESOURCES.items() if operation in operations
+            }
+            context["objects"] = {row["object_ref"]: row["skill_operation"]
+                                  for row in state.get("history", []) if row.get("object_ref")}
         # Rebuild the native response in the request view; the checkpoint contains public blocks.
         request_state = state
         if thinking_by_turn:
@@ -300,6 +371,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 reason = str(error) if isinstance(error, ThinkingReplayRejected) else f"Model request failed ({error_type})"
                 return dict(update, status="FAILED", reason=reason,
                             stop_phase="model_request", error_type=error_type)
+            if isinstance(error, ModelProtocolError) and error.truncated:
+                output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
+                update["research_output_tokens"] = output_tokens
             retries = state.get("request_retries", 0)
             if attempt >= research_budget or retries >= model_settings["retries"]:
                 reason = f"Model request recovery ended ({error_type})"
@@ -307,7 +381,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 return dict(update, **stop, stop_phase="model_request", error_type=error_type)
             feedback = str(error) if isinstance(error, ModelProtocolError) else f"Temporary model request failure ({error_type})."
             if isinstance(error, ModelProtocolError) and error.truncated:
-                output_tokens = min(output_tokens * 2, model_settings["max_output_tokens"])
                 feedback += (" The previous response was incomplete and its tools were not executed. "
                              "Request complete tool calls with shorter code or fewer actions if needed.")
             return dict(update, request_retries=retries + 1, request_feedback=feedback,
@@ -318,7 +391,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update = dict(actions=actions, calls=attempt, usage=[*state["usage"], usage],
                       response_blocks=[block for i, block in enumerate(response.blocks) if i not in native],
                       stop_reason=response.stop_reason, response_ready=True,
-                      request_retries=0, request_feedback="", retry_output_tokens=0)
+                      request_retries=0, request_feedback="", retry_output_tokens=0,
+                      research_output_tokens=output_tokens)
         return update
 
     def log_reply(call, result, is_error, images=()):
@@ -435,20 +509,49 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         update = {}
         is_error = False
         images = []
+        note_feedback = {}
         try:
             if redact_credentials(call) != call:
                 raise ValueError("Remove the configured API credential from the tool arguments.")
             if name not in offered:
                 raise ValueError("Tool was not offered for this request")
-            validate(raw_args, schemas[name])
+            if name in {"execute_r", "run_skill"} and "notes" in args:
+                validate({key: value for key, value in raw_args.items() if key != "notes"}, schemas[name])
+                try:
+                    validate(args["notes"], schemas[name]["properties"]["notes"])
+                except ValidationError as error:
+                    field = ".".join(map(str, error.absolute_path))
+                    note_feedback["notes_error"] = (
+                        f"Invalid note parameters at notes{'.' + field if field else ''} "
+                        f"({error.validator}). Retry only the notes with write_research_notes."
+                    )
+                    args.pop("notes")
+            else:
+                validate(raw_args, schemas[name])
+            if name == "run_skill":
+                invocation = {key: args.pop(key) for key in ("operation", "arguments", "dependencies") if key in args}
+                args["skill_call"] = invocation
+                name = "execute_r"
             args = resolve_arguments(reference_state, args)
             if name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
+                if operations:
+                    body = re.sub(r"```[rR]\b.*?(?:```|\Z)", "[R example available via read_skill_resource]",
+                                  body, flags=re.S)
+                    body = ("Call run_skill directly using the operations below. R examples show argument names "
+                            "and semantics for reference. Omit source(), use object references instead of R variables. "
+                            "Use the exact argument names in each signature. The dataset value is {\"$ref\": \"obj\"}.\n" + body)
                 resources = skills.resources(args["name"])
                 result = dict(body=body, resources=resources, next_offset=page["next_offset"],
-                              resource_roles={path: ("standalone_script" if path.startswith("scripts/")
+                              resource_roles={path: ("standalone_script" if skills.is_r_script(path)
                                                      else "reference") for path in resources})
+                if runtime.mode != "trusted":
+                    result["source_paths"] = [
+                        f'{args["name"]}/{path}' for path in resources if skills.is_r_script(path)
+                    ]
+                    result["source_root"] = "BDA_SKILL_ROOT"
+                    result["operations"] = signatures(skills, operations, args["name"])
                 if page["next_offset"] is not None:
                     result["continuation"] = dict(tool="read_skill_resource", name=args["name"],
                                                   path="SKILL.md", offset=page["next_offset"])
@@ -469,7 +572,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 refs = args.get("evidence_ids", [])
                 for key in refs:
                     verify_reference(state, key)
+                note = dict(kind="interpretation", text=args["markdown"], evidence_ids=refs, attribution="model")
                 result = runtime.notebook.write_markdown(args["markdown"], refs)
+                result["research_notes"] = save_notes([(None, note, None)])
             elif name == "read_notebook":
                 cell_id = args.get("cell_id")
                 limit = args.get("limit", page_size if cell_id else 8)
@@ -518,14 +623,40 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     item = next((x for x in files if args["name"] in (x["name"], x["artifact_id"])), None)
                 if not item:
                     raise ValueError("Unknown artifact for this evidence. Use an A reference or filename listed for that evidence.")
-                page, picture = view_file(root, item, args.get("offset", 0),
-                                      args.get("limit", min(25, settings["page_rows"])), args.get("columns", []),
-                                      page_chars=page_size, image_bytes=image_bytes)
+                try:
+                    page, picture = view_file(root, item, args.get("offset", 0),
+                                              args.get("limit", min(25, settings["page_rows"])), args.get("columns", []),
+                                              page_chars=page_size, image_bytes=image_bytes)
+                except csv.Error as exc:
+                    raise ValueError("The archived table exceeds the supported CSV field size or is malformed. "
+                                     "Use R to export a smaller table.") from exc
                 result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
                               artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
                 if picture:
                     images.append((page["media_type"], picture))
             elif name in runtime.operations or name in {"execute_r", "read_r_documentation"}:
+                invocation = args.get("skill_call")
+                if name == "execute_r":
+                    if ("code" in args) == (invocation is not None):
+                        raise ValueError("Supply either code or skill_call")
+                    if invocation and (invocation["operation"] not in operations or "scripts" in args):
+                        raise ValueError("Select an operation listed by load_skill and omit scripts")
+                    if invocation and args.get("intent") in DISCOVERY_INTENTS:
+                        raise ValueError("Use analysis intent for structured Skill calls")
+                    if (operations and not invocation and args.get("intent") not in DISCOVERY_INTENTS
+                            and not args.get("capability_gap", "").strip()):
+                        raise ValueError("Use run_skill for catalog methods. Custom analysis requires capability_gap.")
+                    paths = args.pop("scripts", [])
+                    if paths:
+                        common = "single-cell-visualization/scripts/common.R"
+                        paths = list(dict.fromkeys(([common] if common in scripts else []) + paths))
+                        setup = [f'source(file.path(Sys.getenv("BDA_SKILL_ROOT"), {json.dumps(path)}))' for path in paths]
+                        args["code"] = "\n".join([*setup, args["code"]])
+                    if notes := args.pop("notes", []):
+                        try:
+                            note_feedback["saved_notes"] = save_notes(prepare_notes(reference_state, notes))
+                        except (KeyError, ValueError) as error:
+                            note_feedback["notes_error"] = f"Notes rejected: {error}. Retry only the notes with write_research_notes."
                 documentation = name == "read_r_documentation"
                 if documentation:
                     args["intent"] = "documentation"
@@ -534,12 +665,36 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 tags = ["execution_started"]
                 if discovery:
                     tags.append(args["intent"])
+                def resolve_object(ref):
+                    key = resolve_reference(reference_state, ref, "X")
+                    if key not in reference_state.get("reference_ids", {}).get("X", []):
+                        raise ValueError("Unknown Skill result reference")
+                    previous = memory.read_memory(key)
+                    if previous["status"] != "completed" or not previous["content"].get("request", {}).get("skill_call"):
+                        raise ValueError("Reference must be a completed structured Skill call")
+                    return key
+
+                if args.get("inputs"):
+                    if invocation:
+                        raise ValueError("Use $ref in structured arguments. inputs is for custom code.")
+                    bindings = {alias: resolve_object(ref) for alias, ref in args["inputs"].items()}
+                    assignments = [
+                        f'skill_inputs[[{json.dumps(alias)}]] <- .bda_skill_results[[{json.dumps(key)}]]'
+                        for alias, key in bindings.items()
+                    ]
+                    args["code"] = "\n".join(["skill_inputs <- list()", *assignments, args["code"]])
+                if invocation:
+                    validate_design(invocation["operation"], invocation["arguments"], manifest["design"])
+                    compile_call(invocation["operation"], invocation["arguments"], operations, scripts,
+                                 "preview", resolve_object, invocation.get("dependencies", ()))
                 op = memory.save_memory("analysis", dict(operation=name, request=args), [], tags)
                 references["X"].append(op)
                 try:
                     check_dataset(manifest)
                     if name == "execute_r":
-                        record = runtime.execute(args["code"], args["purpose"], args.get("files", []),
+                        code = (compile_call(invocation["operation"], invocation["arguments"], operations,
+                                             scripts, op, resolve_object, invocation.get("dependencies", ())) if invocation else args["code"])
+                        record = runtime.execute(code, args["purpose"], args.get("files", []),
                                                  execution_id=op)
                     elif documentation:
                         record = runtime.read_documentation(args["package"], args["topic"], execution_id=op)
@@ -563,6 +718,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     return dict(status="HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED", reason=reason,
                                 stop_phase="r_execution", error_type=type(error).__name__,
                                 last=log_reply(call, dict(execution_id=op, reason=reason), True))
+                outcome = (re.search(r"^Skill result status: ([a-z_]+)\s*$",
+                                     record["facts"].get("output", ""), re.M) if invocation else None)
+                skill_status = outcome.group(1) if outcome else None
                 if record["status"] == "output_restricted":
                     memory.update_memory(op, dict(status="output_restricted", content=dict(request=args, **record)),
                                          "R output exceeded the capture budget")
@@ -571,6 +729,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                   reason=f"R output exceeded the {runtime.limits.capture_mb} MiB capture limit. "
                                          "Read the captured portion or query a smaller page in R.")
                     is_error = True
+                elif record["status"] == "completed" and skill_status in {
+                    "no_testable_features", "no_testable_sets", "no_mapped_sets", "no_mapped_features",
+                    "no_candidate_ligands", "no_supported_regulators", "no_fitted_spots",
+                    "no_cells_after_cleanup", "no_cells_after_qc", "insufficient_pairs", "constant_feature",
+                }:
+                    memory.update_memory(op, dict(status="not_evaluable", content=dict(request=args, **record)),
+                                         "Skill returned a diagnostic outcome without an evaluable result")
+                    result = dict(status="not_evaluable", execution_id=op, facts=record["facts"])
                 elif discovery:
                     status = record["status"]
                     memory.update_memory(op, dict(status=status, content=dict(request=args, **record)),
@@ -608,6 +774,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         ))
                 cell = runtime.notebook.executions[op]
                 runtime.notebook.record_result(cell, result.get("evidence_id"))
+                if skill_status:
+                    result["skill_status"] = skill_status
+                if invocation and result.get("evidence_id") and not is_error:
+                    result["object_ref"] = short_reference(references["X"], op, "X")
+                    result["skill_operation"] = invocation["operation"]
                 result["cell_id"] = cell.id
                 if result.get("evidence_id"):
                     result["artifacts"] = artifact_refs(record.get("files", []))
@@ -660,14 +831,16 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             is_error = True
             result = str(error).split("\n")[0][:300]
             images = []
+        if note_feedback and isinstance(result, dict):
+            result.update(note_feedback)
         update["last"] = log_reply(call, result, is_error, images)
-        entry = dict(action=name, purpose=str(args.get("purpose", args.get("reason", args.get("query", "")))),
+        entry = dict(action=call["name"], purpose=str(args.get("purpose", args.get("reason", args.get("query", "")))),
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
                      error=is_error)
         if isinstance(model, ConfiguredModel):
             entry["call_id"] = call["id"]
         if isinstance(result, dict):
-            for field in ("execution_id", "status"):
+            for field in ("execution_id", "status", "object_ref", "skill_operation"):
                 if field in result:
                     entry[field] = result[field]
             if result.get("continuation"):
@@ -687,10 +860,17 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         replies = []
         failed = False
         r_state_uncertain = False
-        requires_stable_r = {"execute_r", "read_r_documentation", "finish", *runtime.operations}
+        requires_stable_r = {"run_skill", "execute_r", "read_r_documentation", "finish", *runtime.operations}
         blocks = state["response_blocks"]
         try:
             runtime.notebook.record_model_text(blocks)
+            # Only the model's explicit citations establish a link to previous results.
+            if state.get("evidence") and not any(
+                action["name"] in {"write_research_notes", "write_markdown"} or action["input"].get("notes")
+                for action in state["actions"]
+            ):
+                for note in cited_interpretations(blocks, state["evidence"]):
+                    save_notes(prepare_notes(state, [note]))
             for call in state["actions"]:
                 if update.get("status"):
                     reply = log_reply(call, "Skipped after a terminal action.", True)

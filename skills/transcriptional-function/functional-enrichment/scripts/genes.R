@@ -54,7 +54,8 @@ map_gene_ids <- function(ids, from, to, species = c("human", "mouse"), sqlite = 
     metadata <- rbind(metadata, data.frame(name = "ORGDBVERSION", value = attr(db, "orgdb_version")))
   }
   list(table = table, species = species, from = from, to = to,
-       database = basename(AnnotationDbi::dbfile(db)), metadata = metadata)
+       database = basename(AnnotationDbi::dbfile(db)), metadata = metadata,
+       status = if (any(table$status == "unique")) "ok" else "no_mapped_features")
 }
 
 gene_mapping_overview <- function(mapping) {
@@ -132,7 +133,8 @@ map_gene_matrix <- function(expression, mapping, scale, duplicates = c("error", 
   summary$excluded <- sum(!keep)
   summary$output_features <- nrow(out)
   summary$collapsed <- sum(keep) - nrow(out)
-  list(expression = out, mapping = rows, summary = summary, scale = scale, duplicates = duplicates)
+  list(expression = out, mapping = rows, summary = summary, scale = scale, duplicates = duplicates,
+       status = if (nrow(out)) "ok" else "no_mapped_features")
 }
 
 local_gmt_collections <- function(files = NULL, species = "human", id_type = "SYMBOL", directory = file.path(
@@ -157,4 +159,51 @@ local_gmt_collections <- function(files = NULL, species = "human", id_type = "SY
     list(species = species, id_type = id_type, terms = normalizePath(path, mustWork = TRUE),
          release = if (bundled) "MSigDB 2025.1.Hs" else NULL)
   }), names(files))
+}
+
+
+map_gene_ranks <- function(ranks, mapping, duplicates = c("error", "drop"), min_coverage = 0) {
+  duplicates <- match.arg(duplicates)
+  if (!is.numeric(ranks) || !length(ranks) || !sc_strings(names(ranks)) || any(!is.finite(ranks))) {
+    sc_input("Supply nonempty finite ranks with unique source gene IDs.")
+  }
+  if (!is.numeric(min_coverage) || length(min_coverage) != 1L ||
+      !is.finite(min_coverage) || min_coverage < 0 || min_coverage > 1) {
+    sc_input("Minimum coverage must be a fraction between 0 and 1.")
+  }
+  rows <- gene_mapping_rows(mapping, names(ranks))
+  usable <- rows$status == "unique"
+  if (duplicates == "error" && any(rows$duplicate_target)) {
+    sc_input("Several source genes share a target ID. Inspect mapping or explicitly drop all collisions.")
+  }
+  usable <- usable & !rows$duplicate_target
+  summary <- gene_mapping_coverage(rows)
+  summary$retained <- sum(usable)
+  summary$retained_fraction <- mean(usable)
+  if (!any(usable) || summary$retained_fraction < min_coverage) {
+    sc_input(sprintf("Rank conversion retained %d of %d inputs, below usable coverage.",
+                     summary$retained, summary$input))
+  }
+  mapped <- sort(stats::setNames(unname(ranks[usable]), rows$target_id[usable]), decreasing = TRUE)
+  rows$retained <- usable
+  list(ranks = mapped, mapping = rows, summary = summary, species = mapping$species,
+       id_type = mapping$to)
+}
+
+
+read_gmt_gene_sets <- function(collection, pathways = NULL) {
+  if (!is.list(collection) || !sc_scalar(collection$terms) ||
+      !sc_scalar(collection$species) || !sc_scalar(collection$id_type)) {
+    sc_input("Select one GMT collection from local_gmt_collections().")
+  }
+  if (!is.null(pathways) && !sc_strings(pathways)) sc_input("Use unique pathway IDs.")
+  records <- strsplit(readLines(collection$terms, warn = FALSE), "\t", fixed = TRUE)
+  if (!length(records) || any(lengths(records) < 3L)) sc_input("GMT has no sets or contains malformed rows.")
+  ids <- vapply(records, `[[`, character(1), 1L)
+  if (!sc_strings(ids)) sc_input("GMT pathway identifiers must be nonempty and unique.")
+  if (!is.null(pathways) && !all(pathways %in% ids)) sc_input("A requested pathway is absent from the collection.")
+  sets <- stats::setNames(lapply(records, function(row) unique(row[-c(1L, 2L)])), ids)
+  if (!is.null(pathways)) sets <- sets[pathways]
+  list(gene_sets = sc_gene_sets(sets), species = collection$species, id_type = collection$id_type,
+       release = collection$release)
 }

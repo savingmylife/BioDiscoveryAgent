@@ -93,3 +93,19 @@ symbol_expression$summary
 ```
 
 The expression outputs keep the input sample or cell columns in order. `"drop"` excludes all rows of a shared target within that input. `"sum"` pools raw counts of distinct source genes and rejects multiple versions of the same source gene. If count pooling is appropriate for a normalized analysis, pool on the raw scale and normalize again. Use `mapped_gene_ids()` for lists and inspect the parallel mapping before choosing a rule for duplicate output IDs. [Mapping policies and resource versions](references/interfaces.md).
+
+Use `map_gene_ranks(ranks, mapping, duplicates = "drop", min_coverage = 0.5)`
+when exchanging signed rankings across identifier systems. Choose a coverage
+threshold suitable for the study. The operation returns the named numeric
+vector in `ranks`, row-level decisions in `mapping` and observed coverage in
+`summary`. The default collision policy raises an error. The drop policy
+excludes all entries involved in a collision. Pass the `ranks` field by object
+reference to preranked GSEA.
+
+
+Use `read_gmt_gene_sets(collection, pathways = NULL)` to load a collection
+returned by `local_gmt_collections()`. Pass the selected collection via
+`{"$ref":"X01","field":"Reactome"}`, using the actual result reference. To run
+GSEA, pass the complete output from `map_gene_ranks()` and
+`read_gmt_gene_sets()` as the `ranks` and `gene_sets` arguments. The structured
+bundles carry species and identifier types that GSEA checks before testing.

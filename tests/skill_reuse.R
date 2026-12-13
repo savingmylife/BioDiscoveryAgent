@@ -105,6 +105,22 @@ run_gsea <- function(table, statistic) {
 tested <- pseudobulk_genes(fit, limit = NULL)
 stopifnot(setequal(tested$gene, fit$tested_genes))
 run_gsea(tested, "logFC")
+ranks <- pseudobulk_ranks(fit)
+native <- setNames(sign(fit$table$logFC) * sqrt(fit$table$F), fit$table$gene)
+stopifnot(identical(ranks, sort(native, decreasing = TRUE)))
+ranked <- run_preranked_gsea(ranks, sets, min_size = 5L, seed = 31L)
+nes <- setNames(ranked$table$NES, ranked$table$pathway)
+stopifnot(nes[["up"]] > 0, nes[["down"]] < 0)
+bad <- shuffled
+rownames(bad$metadata)[1L] <- "wrong_aggregate"
+stopifnot(inherits(try(fit_pseudobulk_edger(bad, "donor", "condition", "target/group",
+                                          "reference/group", strata = stratum), silent = TRUE), "try-error"))
+confounded <- shuffled
+confounded$metadata$confounded <- confounded$metadata$condition
+stopifnot(inherits(try(fit_pseudobulk_edger(confounded, "donor", "condition", "target/group",
+                                          "reference/group", strata = stratum, covariates = "confounded"),
+                          silent = TRUE), "try-error"))
+cat("PASS signed QL ranks, GSEA direction and edgeR input rejection\n")
 obj <- Seurat::NormalizeData(obj, verbose = FALSE)
 de <- run_pairwise_de_by_celltype(obj, "condition", "target/group", "reference/group",
                                   "celltype", min_pct = 0, logfc_threshold = 0, only_pos = FALSE)

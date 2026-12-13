@@ -72,12 +72,9 @@ fit_pseudobulk_edger <- function(aggregated, unit_col, group_col, target, refere
                                   fdr = 0.05, robust = FALSE) {
   counts <- aggregated$counts
   md <- aggregated$metadata
-  if (is.null(dim(counts)) || !is.data.frame(md) || !ncol(counts) ||
-      is.null(colnames(counts)) || anyDuplicated(colnames(counts)) ||
-      is.null(rownames(counts)) || anyNA(rownames(counts)) || anyDuplicated(rownames(counts)) ||
-      any(!nzchar(rownames(counts))) ||
-      !setequal(rownames(md), colnames(counts))) {
-    sc_input("Use unique gene IDs and aggregate metadata row names matching the count column IDs.")
+  sc_check_matrix_ids(counts)
+  if (!is.data.frame(md) || !setequal(rownames(md), colnames(counts))) {
+    sc_input("Use aggregate metadata row names matching the count column IDs.")
   }
   md <- md[colnames(counts), , drop = FALSE]
   fields <- c(unit_col, group_col, covariates)
@@ -188,4 +185,16 @@ plot_pseudobulk_effects <- function(result, family = sc_font()) {
     ggplot2::geom_point(alpha = 0.65) + ggplot2::geom_hline(yintercept = 0, linetype = 2) +
     ggplot2::labs(x = "Average log2 CPM", y = paste(result$target, "−", result$reference),
                   colour = paste("FDR ≤", result$fdr)) + theme_sc_minimal(family = family)
+}
+
+
+pseudobulk_ranks <- function(result) {
+  tab <- result$table
+  if (!is.data.frame(tab) || !all(c("gene", "logFC", "F") %in% names(tab)) ||
+      !identical(tab$gene, result$tested_genes[match(tab$gene, result$tested_genes)]) ||
+      length(tab$gene) != length(result$tested_genes) || anyDuplicated(tab$gene) ||
+      !all(is.finite(tab$logFC)) || !all(is.finite(tab$F) & tab$F >= 0)) {
+    sc_input("Supply an edgeR result containing all tested genes and finite QL statistics.")
+  }
+  sort(stats::setNames(sign(tab$logFC) * sqrt(tab$F), tab$gene), decreasing = TRUE)
 }

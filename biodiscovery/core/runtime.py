@@ -3,6 +3,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import shutil
 import stat
 import base64
 import subprocess
@@ -187,7 +188,10 @@ class RRuntime:
             )
             spec.argv = [str(r), "--vanilla", "--slave", "-e", script, "--args", "{connection_file}"]
         elif not Path(spec.argv[0]).is_absolute():
-            raise StartupError("Trusted metadata execution requires an R kernelspec with an absolute executable.")
+            executable = shutil.which(spec.argv[0])
+            if executable is None or not Path(executable).is_absolute():
+                raise StartupError("Trusted metadata execution requires an R executable on the launcher PATH.")
+            spec.argv = [executable, *spec.argv[1:]]
         private = Path(self.stack.enter_context(tempfile.TemporaryDirectory()))
         env = dict(PATH="/usr/bin:/bin", HOME=str(private), TMPDIR=str(private), LANG="C.UTF-8",
                    R_ENVIRON_USER="/dev/null", R_PROFILE_USER="/dev/null",
@@ -213,6 +217,8 @@ class RRuntime:
                 env.update(bus)
                 self.stack.callback(self._stop_scope)
             else:
+                if skill_snapshot is not None:
+                    env["BDA_SKILL_ROOT"] = str(skill_snapshot)
                 spec.argv = limits.prlimit() + spec.argv
         else:
             spec.argv = limits.prlimit() + spec.argv
@@ -260,7 +266,9 @@ class RRuntime:
             raise ValueError("Local design differs from the run configuration")
         if self.mode != "trusted" and manifest["format"] != "rds":
             raise ValueError("Use a Seurat RDS for general R execution")
-        skill_snapshot = self.root / "skills" if manifest.get("skill_scripts_sha256") else None
+        skill_snapshot = self.root / "skills" if (
+            manifest.get("skill_resources_sha256") or manifest.get("skill_scripts_sha256")
+        ) else None
         self._start(dataset, design_path, skill_snapshot=skill_snapshot)
         seed = manifest.get("r_seed", 1)
         environment, recorded = self._cell(

@@ -1,5 +1,6 @@
 """Human-readable views of recorded research and its sources."""
 import json
+import re
 
 from .context import estimate_request_tokens, reply_payload
 from .model import request_messages
@@ -18,7 +19,7 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
     labels = evidence_labels(report)
     execution_labels = {key: f"X{i:02d}" for i, key in enumerate(report.get("reference_ids", {}).get("X", ()), 1)}
     context = dict(goal=report["goal"], background=manifest["background"], constraints=manifest["constraints"],
-                   status=report["status"], evidence=[], recent_feedback=[], notes=[], evidence_index=[],
+                   status=report["status"], stop_reason=report.get("reason"), evidence=[], recent_feedback=[], notes=[], evidence_index=[],
                    scope="Records under evidence include observations. The evidence index is an index only. "
                          "Some records may be omitted for capacity.")
 
@@ -37,17 +38,18 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
         context[field].pop()
         return False
 
-    def add_feedback(item):
-        if add("recent_feedback", item):
+    def add_feedback(item, *, preview_only=False):
+        if not preview_only and add("recent_feedback", item):
             return
         preview = dict(item)
-        for field in ("text", "output"):
+        for field in ("text", "output", "message", "error"):
             if isinstance(preview.get(field), str):
                 preview[field] = preview[field][:512]
         if isinstance(preview.get("facts", {}).get("output"), str):
             preview["facts"] = {**preview["facts"], "output": preview["facts"]["output"][:512]}
         if preview != item:
-            add("recent_feedback", dict(preview, truncated=True))
+            preview["truncated"] = True
+        add("recent_feedback", preview)
 
     feedback = []
     for exchange in reversed(exchanges):
@@ -73,39 +75,45 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
         feedback.extend(dict(attribution="recorded_tool_result", **item) for item in reversed(history)
                         if item.get("error") or item.get("execution_id"))
 
-    # Give the latest correction and the newest observation space before older records.
+    # Seed corrections, counterevidence and several observations before expanding
+    # any one record. A verbose newest result must not consume the entire view.
     latest_feedback = []
     for attribution in ("recorded_tool_result", "model"):
         if item := next((entry for entry in feedback if entry["attribution"] == attribution), None):
-            add_feedback(item)
+            add_feedback(item, preview_only=True)
             latest_feedback.append(item)
-    for key, record in reversed(list(report["evidence"].items())):
+
+    notes = []
+    for note in report["research_notes"].values():
+        if note["status"] == "active":
+            notes.append(dict(kind=note["kind"], text=note["text"], attribution=note["attribution"],
+                              evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
+    critical = [note for note in notes if note["kind"] in {"counterevidence", "limitation"}]
+    for note in critical:
+        preview = {**note, "text": note["text"][:512]}
+        if preview != note:
+            preview["truncated"] = True
+        add("notes", preview)
+
+    observations = {}
+    cited = {label for note in critical for label in note["evidence"]}
+    records = sorted(reversed(list(report["evidence"].items())), key=lambda entry: labels[entry[0]] not in cited)
+    for key, record in records:
         item = dict(id=labels[key], purpose=record["purpose"], scope=record["scope"],
                     partial_result=bool(record.get("partial_result")))
         facts = record["facts"]
         if ("output" not in facts and facts) or str(facts.get("output", "")).strip():
-            if add("evidence", dict(item, facts=facts)):
-                continue
-            if isinstance(facts.get("output"), str):
-                output = facts["output"]
-                lower, upper = 0, len(output)
-                while lower < upper:
-                    size = (lower + upper + 1) // 2
-                    preview = dict(item, facts=dict(output=output[:size], truncated=True))
-                    if add("evidence", preview):
-                        context["evidence"].pop()
-                        lower = size
-                    else:
-                        upper = size - 1
-                if lower and output[:lower].strip() and add(
-                    "evidence", dict(item, facts=dict(output=output[:lower], truncated=True))
-                ):
-                    continue
-    for note in sorted(report["research_notes"].values(),
-                       key=lambda item: item["kind"] not in {"counterevidence", "limitation"}):
-        if note["status"] == "active":
-            add("notes", dict(kind=note["kind"], text=note["text"], attribution=note["attribution"],
-                              evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
+            output = facts.get("output")
+            preview = facts
+            if isinstance(output, str) and len(output) > 512:
+                preview = dict(output=output[:512], truncated=True)
+            elif not isinstance(output, str) and len(serialized := json.dumps(facts, ensure_ascii=False)) > 512:
+                preview = dict(json_excerpt=serialized[:512], truncated=True)
+            if add("evidence", dict(item, facts=preview)):
+                observations[item["id"]] = facts
+    for note in notes:
+        if note["kind"] not in {"counterevidence", "limitation"}:
+            add("notes", note)
     for item in feedback:
         if item not in latest_feedback:
             add_feedback(item)
@@ -114,4 +122,48 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
         if labels[key] not in included:
             add("evidence_index", dict(id=labels[key], purpose=record["purpose"],
                                        partial_result=bool(record.get("partial_result")), facts_included=False))
+    for item in context["evidence"]:
+        preview = item["facts"]
+        item["facts"] = observations[item["id"]]
+        if not fits():
+            item["facts"] = preview
     return context
+
+
+def markdown_report(report):
+    """Render recorded interpretations with links to the original computational evidence."""
+    lines = ["# 研究报告", "", report["goal"], "", f"运行状态 · {report['status']}", ""]
+    conclusion = report.get("conclusion") or {}
+    summary = report.get("summary") or {}
+    if conclusion:
+        lines.extend([conclusion["interpretation"], "", "## 局限性", "", conclusion["limitations"], ""])
+        for question in conclusion.get("unresolved_questions", []):
+            lines.append(f"- {question}")
+    elif summary.get("status") == "completed":
+        lines.extend([summary["text"], ""])
+    else:
+        lines.extend([report["reason"], "", "本次运行尚无最终科研结论。", ""])
+    labels = evidence_labels(report)
+    for note in report["research_notes"].values():
+        if note["status"] == "active":
+            refs = ", ".join(labels[key] for key in note["evidence_ids"] if key in labels)
+            lines.extend([f"### 科研笔记 · {note['kind']} {refs}".rstrip(), "", note["text"], ""])
+    if not conclusion and summary.get("status") != "completed":
+        lines.extend(["## 最近的已归档计算输出", ""])
+        for key in list(labels)[-4:]:
+            item = report["evidence"][key]
+            output = item.get("facts", {}).get("output")
+            if isinstance(output, str) and output.strip():
+                excerpt = output[:1600]
+                fence = "~" * max(3, 1 + max(map(len, re.findall(r"~+", excerpt)), default=0))
+                partial = "（执行失败前的部分输出）" if item.get("partial_result") else ""
+                lines.extend([f"### {labels[key]} {partial}".rstrip(), "", fence, excerpt, fence, ""])
+                if len(output) > len(excerpt) or item["facts"].get("truncated"):
+                    lines.extend(["预览已截断，完整记录见下方证据链接。", ""])
+    lines.extend(["## 计算证据", ""])
+    for key, label in labels.items():
+        item = report["evidence"][key]
+        partial = "（部分结果）" if item.get("partial_result") else ""
+        lines.append(f"- [{label}]({item['artifact']}) {partial}{item['purpose']}")
+    lines.extend(["", "[研究 Notebook](research.ipynb) · [结构化报告](report.json)", ""])
+    return "\n".join(lines)

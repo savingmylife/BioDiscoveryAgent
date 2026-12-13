@@ -121,3 +121,10 @@ if (nrow(tf_rows)) {
 An existing edgeR fit stores its contrast design in `fit$design` and corresponding metadata in `fit$metadata`. The aggregate metadata retains the observed labels, so a profile ID never needs to be parsed. For WGCNA, select one profile per independent biological unit in an appropriate stratum and choose the features and explicit soft power before fitting. For paired designs, retain the pairing fields when interpreting downstream results.
 
 See [normalization, design, and reuse](references/interfaces.md).
+
+Use `pseudobulk_ranks(fit)` to pass all tested genes into `run_preranked_gsea()`.
+It returns a named numeric vector sorted by signed square root of the edgeR QL
+F statistic, with positive values indicating higher expression in the target.
+Use gene sets with matching identifiers. An empty vector indicates that no
+features passed filtering. With structured calls, pass the rank object's ID
+directly as the `ranks` argument.

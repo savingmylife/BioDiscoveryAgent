@@ -29,15 +29,15 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 
 首轮能力索引提供当前 R 会话已安装的包名与版本。后续可按需查询包清单、文档和对象结构。
 
-启用 Skill 的隔离运行会把已索引 Skill 的 `scripts/` 下的 R 脚本复制到运行目录的 `skills/`，并只读挂载到内核的 `/skills`。`BDA_SKILL_ROOT` 指向该挂载点。通过 `execute_r` 在持久会话中调用 `source()` 即可加载脚本及所需的共享脚本。
+启用 Skill 的运行会把已索引的 Skill 指南、脚本和资源归档到运行目录的 `skills/`，模型从同一份归档读取说明。隔离运行把归档只读挂载到内核的 `/skills`，经逐 cell 审批的运行使用归档目录的绝对路径。`BDA_SKILL_ROOT` 指向对应目录，通过 `execute_r` 在持久会话中调用 `source()` 即可加载脚本及共享依赖。
 
-重放 Notebook 时保留运行目录中的 `skills/`、`workflow.json` 和其他运行文件，从该目录启动 R Kernel，并按 Notebook 的 `metadata.replay.bindings` 设置输入路径。Skill 示例默认从相对路径 `skills/` 读取，`workflow.json` 中的 `skill_scripts_sha256` 记录快照校验值。
+重放 Notebook 时保留运行目录中的 `skills/`、`workflow.json` 和其他运行文件，从该目录启动 R Kernel，并按 Notebook 的 `metadata.replay.bindings` 设置输入路径。Skill 示例默认从相对路径 `skills/` 读取。`workflow.json` 中的 `skill_resources_sha256` 记录归档校验值，`skill_scripts_sha256` 单列 R 脚本。
 
 普通 R 错误的实际信息和执行状态进入运行记录和模型反馈。模型可在同一 R 会话中继续，错误前的部分赋值可能仍在。查询错误和可恢复输出限制也进入运行记录。超时、内核退出和安全违规停止运行。
 
 模型用 `write_research_notes` 保存自然语言科研笔记，可附计算证据引用。笔记标记为模型记录。修订使用原笔记 ID 并提供原因，`read_memory` 可查询和分页读取旧版本。执行 R 无须先建问题笔记。
 
-模型用 `finish` 提交结论、证据、局限和未解决问题。研究请求预算耗尽后，预留请求可根据已保存的科研记录生成阶段性总结。
+模型用 `finish` 提交结论、证据、局限和未解决问题。研究请求预算耗尽后，程序先保存 `report.json`、`usage.json` 和 Notebook，再发出预留的总结请求。总结尚未返回时，报告用 `summary.status: pending` 标记阶段状态。
 
 ## 模型资源配置
 

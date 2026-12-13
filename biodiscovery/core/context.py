@@ -15,7 +15,7 @@ def estimate_request_tokens(system, tools, messages, *, images=0):
     return (len(text) - non_ascii + 2) // 3 + non_ascii + 12 * len(messages) + 2048 * images + 64
 
 
-R_EXECUTION_TOOLS = {"execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
+R_EXECUTION_TOOLS = {"run_skill", "execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
 R_OUTPUT_TOOLS = {*R_EXECUTION_TOOLS, "read_execution_output"}
 R_ANALYSIS_TOOLS = R_EXECUTION_TOOLS - {"read_r_documentation"}
 ARCHIVE_READ_TOOLS = {"read_execution_output", "read_artifact", "read_memory", "read_notebook"}

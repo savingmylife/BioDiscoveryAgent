@@ -57,12 +57,15 @@ class Skills:
                     files.append(file.relative_to(root).as_posix())
         return files
 
-    def snapshot_scripts(self, destination):
-        """Archive the indexed R scripts under their Skill-relative paths."""
+    def snapshot_scripts(self, destination, *, include_guides=False):
+        """Archive R scripts and optionally the matching guides and resources."""
         checksums = {}
         for name in self.index:
-            for relative in self.resources(name):
-                if not relative.startswith("scripts/") or Path(relative).suffix.lower() != ".r":
+            resources = self.resources(name)
+            if include_guides:
+                resources.insert(0, "SKILL.md")
+            for relative in resources:
+                if not include_guides and not self.is_r_script(relative):
                     continue
                 archive_path = f"{name}/{relative}"
                 with self._open_resource(name, relative) as stream:
@@ -73,6 +76,10 @@ class Skills:
                     stream.write(content)
                 checksums[archive_path] = sha256(content).hexdigest()
         return checksums
+
+    @staticmethod
+    def is_r_script(relative):
+        return relative.startswith("scripts/") and Path(relative).suffix.lower() == ".r"
 
     @contextmanager
     def _open_resource(self, name, relative):

@@ -1,4 +1,12 @@
 run_preranked_gsea <- function(ranks, gene_sets, min_size=10L, max_size=500L, seed=1L) {
+  rank_bundle <- is.list(ranks) && !is.null(ranks$ranks) && !is.null(ranks$id_type)
+  set_bundle <- is.list(gene_sets) && is.list(gene_sets$gene_sets) && !is.null(gene_sets$id_type)
+  if (rank_bundle && set_bundle &&
+      (!identical(ranks$id_type, gene_sets$id_type) || !identical(ranks$species, gene_sets$species))) {
+    sc_input("Rank and gene set bundles must share species and identifier type.")
+  }
+  if (rank_bundle) ranks <- ranks$ranks
+  if (set_bundle) gene_sets <- gene_sets$gene_sets
   if (!is.numeric(ranks) || !length(ranks) || !sc_strings(names(ranks)) || length(names(ranks)) != length(ranks) ||
       any(!is.finite(ranks)) || length(unique(ranks)) < 2L || !any(ranks > 0) || !any(ranks < 0)) {
     sc_input("Use a named numeric vector of unique genes and finite, signed, varying statistics.")

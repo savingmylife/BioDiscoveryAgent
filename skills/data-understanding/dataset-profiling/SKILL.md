@@ -9,6 +9,8 @@ description: "Profile an unfamiliar Seurat dataset before choosing analyses. Ins
 
 `profile_sc_dataset()` returns a list with `dataset`, `matrix_profiles`, `metadata` and named `tables`. Use `dataset_profile_rows(profile)` for a data frame of annotation coverage, or pass a specific name such as `"donor_group.tsv"` when the corresponding roles were supplied.
 
+For structured calls, pass the dataset as `obj`. The optional `mapping` uses role keys `donor`, `sample`, `group`, `cell_type`, `batch` and `time`. Values are confirmed metadata column names. For example, use `{"donor":"donor_id","group":"disease"}` if those roles are confirmed. Omit `mapping` to inspect available columns.
+
 [Inputs, return fields and result states](references/interfaces.md).
 
 Use `execute_r` in the current persistent R session. Inspect the loaded Seurat object `obj` and the user-declared design `design` directly and preserve both bindings. Select checks that address the current uncertainty. Profiling can inform the next decision without prescribing an analysis sequence.

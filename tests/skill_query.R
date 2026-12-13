@@ -1,5 +1,12 @@
 # Use genuine upstream fits, then verify summaries against their values and plot layers.
 source("tests/skill_reuse.R")
+ids_with_separators <- c("p1", "p2", "p3")
+collision <- data.frame(group = c("A.B", "A", "A.B"), unit = c("C", "B.C", "C"),
+                        row.names = ids_with_separators)
+grouped <- sc_profile_summary(c(1, 9, 3), ids_with_separators, collision[3:1, ],
+                              "group", "unit", reference = "A.B", target = "A")
+stopifnot(nrow(grouped$units) == 2L, grouped$contrast$difference == 7,
+          grouped$contrast$reference_n == 1L, grouped$contrast$target_n == 1L)
 load_skill("gene-set-scoring", "scoring")
 load_skill("dynamic-expression", "tde_modules")
 load_skill("transcription-factor-activity", "tf_activity")

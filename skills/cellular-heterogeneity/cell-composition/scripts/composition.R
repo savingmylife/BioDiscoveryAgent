@@ -22,6 +22,7 @@ cell_composition <- function(object, group_col, cell_type_col, sample_col = NULL
                n = n, total = sum(n), relative_freq = n / sum(n))
   })
   list(status = "ok", table = do.call(rbind, tables), omitted_cells = sum(!valid),
+       grouping = list(unit_col = sample_col, group_col = group_col, cell_type_col = cell_type_col),
        denominator = if (is.null(sample_col)) "group" else "group × sample")
 }
 

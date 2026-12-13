@@ -137,6 +137,8 @@ def view_file(root, item, offset, limit, columns, *, page_chars=24000, image_byt
         with path.open(newline="", encoding="utf-8-sig") as f:
             reader = csv.DictReader(f, delimiter="\t" if ext == ".tsv" else ",")
             fields = reader.fieldnames or []
+            if len(set(fields)) != len(fields):
+                raise ValueError("Table has duplicate column names. Re-export the source table with unique column names.")
             selected = columns or fields
             if set(selected) - set(fields):
                 raise ValueError("Unknown column")

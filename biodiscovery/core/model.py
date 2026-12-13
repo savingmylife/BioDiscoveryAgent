@@ -74,8 +74,8 @@ OUTPUT["input_schema"]["properties"]["limit"] = {"type": "integer", "minimum": 1
 OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_json"]}
 WRITE_MARKDOWN = schema(
     "write_markdown",
-    "Append Markdown verbatim to this run's notebook. Optional evidence_ids link existing evidence in "
-    "cell metadata. Use write_research_notes to save research notes.",
+    "Save your Markdown verbatim in the notebook and as a model-authored interpretation in memory. Optional evidence_ids link existing evidence in "
+    "both records. Use write_research_notes for other note types or revisions.",
     dict(markdown=TEXT, evidence_ids=REFS))
 WRITE_MARKDOWN["input_schema"]["required"] = ["markdown"]
 READ_NOTEBOOK = schema(

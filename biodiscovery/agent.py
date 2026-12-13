@@ -7,6 +7,7 @@ import sys
 from dataclasses import asdict
 from importlib.metadata import version
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from uuid import uuid4
 
 from langgraph.checkpoint.sqlite import SqliteSaver
@@ -16,12 +17,25 @@ from .memory import Memory
 from .core.model import ConfiguredModel, append_model_trace, model_limits, redact_credentials, retryable_request
 from .core.isolation import Limits
 from .core.notebook import ResearchNotebook
-from .core.report import evidence_labels, synthesis_context
+from .core.report import evidence_labels, markdown_report, synthesis_context
 from .core.runtime import (ApprovalRequired, RRuntime, StartupError, check_dataset, dataset_stamp, digest,
                            execution_status, write_json)
 from .core.skills import Skills
 from .core.context import context_limits
 from .core.workflow import IntegrityError, compile_graph, verify
+
+
+def save_run_record(path, record):
+    """Publish a complete JSON record while retaining any previous version on failure."""
+    with NamedTemporaryFile(dir=path.parent, suffix=".json.tmp", delete=False,
+                            mode="w", encoding="utf-8") as stream:
+        temporary = Path(stream.name)
+        try:
+            json.dump(record, stream, ensure_ascii=False, indent=2, allow_nan=False)
+            stream.close()
+            temporary.replace(path)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
@@ -72,10 +86,14 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     cleanup_error = None
     phase = "Set up the run"
     try:
-        if mode == "isolated" and skills is not None:
-            scripts = skills.snapshot_scripts(output / "skills")
-            if scripts:
-                manifest["skill_scripts_sha256"] = scripts
+        if skills is not None and skills.index:
+            snapshot = output / "skills"
+            hashes = skills.snapshot_scripts(snapshot, include_guides=True)
+            manifest["skill_resources_sha256"] = hashes
+            manifest["skill_scripts_sha256"] = {
+                path: digest for path, digest in hashes.items() if Skills.is_r_script(path.split("/", 1)[1])
+            }
+            skills = Skills(snapshot)
         write_json(output / "workflow.json", manifest)
         write_json(output / "design.json", design)
         for name in ("executions", "artifacts", "prompts"):
@@ -145,17 +163,28 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))
         if report["conclusion"] and report["conclusion"]["status"] != report["status"]:
             report["conclusion"] = None
-        if finalization_budget and report["status"] == "BUDGET_EXHAUSTED":
+        report_path, usage_path = output / "report.json", output / "usage.json"
+        can_report_partial = (
+            report["status"] == "BUDGET_EXHAUSTED"
+            or (report["status"] == "FAILED" and report.get("error_type") == "CellTimeoutError" and evidence)
+        )
+        if finalization_budget and can_report_partial:
+            report["summary"] = dict(status="pending")
+            save_run_record(report_path, report)
+            (output / "report.md").write_text(markdown_report(report), encoding="utf-8")
+            save_run_record(usage_path, usage)
             notebook.book.metadata["phase"] = "finalization"
-            notebook.save()
+            notebook.finish(report)
             summary, responses = summarize_study(model, output, report, manifest, usage["calls"],
                                                  exchanges=state.get("exchanges", ()),
-                                                 history=state.get("history", ()))
+                                                 history=state.get("history", ()),
+                                                 observed_output_tokens=state.get("research_output_tokens", 0))
             report["summary"] = summary
             usage.update(calls=usage["calls"] + len(responses),
                          responses=[*usage["responses"], *responses], finalization_calls=len(responses))
-        write_json(output / "report.json", report)
-        write_json(output / "usage.json", usage)
+        save_run_record(report_path, report)
+        (output / "report.md").write_text(markdown_report(report), encoding="utf-8")
+        save_run_record(usage_path, usage)
         notebook.finish(report)
         return report
     finally:
@@ -163,15 +192,19 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
             memory.db.close()
 
 
-def summarize_study(model, output, report, manifest, calls, *, exchanges=(), history=()):
+def summarize_study(model, output, report, manifest, calls, *, exchanges=(), history=(), observed_output_tokens=0):
     settings = manifest["model_limits"]
-    output_tokens = settings["summary_output_tokens"]
+    learned_limit = observed_output_tokens if observed_output_tokens > settings["output_tokens"] else 0
+    output_tokens = min(settings["max_output_tokens"], max(settings["summary_output_tokens"], learned_limit))
     available = min(manifest["finalization_budget"], manifest["budget"] - calls,
                     manifest["model_limits"]["retries"] + 1)
     responses = []
     failure = dict(status="skipped", error_type="BudgetExhausted")
     for turn in range(calls + 1, calls + available + 1):
         context = synthesis_context(report, manifest, output_tokens, exchanges=exchanges, history=history)
+        if context is None and not responses and output_tokens > settings["summary_output_tokens"]:
+            output_tokens = settings["summary_output_tokens"]
+            context = synthesis_context(report, manifest, output_tokens, exchanges=exchanges, history=history)
         if context is None:
             return dict(status="skipped", error_type="ContextBudgetExceeded"), responses
 

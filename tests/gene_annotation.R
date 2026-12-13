@@ -51,3 +51,20 @@ stopifnot(nrow(empty$expression) == 0L, identical(colnames(empty$expression), co
 stopifnot(length(local_gmt_collections()) == 3L,
           identical(local_gmt_collections()$GO$release, "MSigDB 2025.1.Hs"))
 cat("PASS human and mouse OrgDb, repeatable mapping, collision policies, and GMT catalog\n")
+
+ranks <- setNames(seq_along(ids), ids)
+rank_mapping <- map_gene_ranks(ranks, mapping, duplicates = "drop")
+stopifnot(identical(rank_mapping$ranks, c(F = 7L)), rank_mapping$summary$retained == 1L,
+          fail(map_gene_ranks(ranks, mapping)),
+          fail(map_gene_ranks(ranks, mapping, duplicates = "drop", min_coverage = 0.5)),
+          fail(map_gene_ranks(ranks["c"], mapping)),
+          empty$status == "no_mapped_features")
+bundled_sets <- read_gmt_gene_sets(local_gmt_collections()$Reactome)
+stopifnot(length(bundled_sets$gene_sets) > 100L, bundled_sets$id_type == "SYMBOL")
+stopifnot(fail(read_gmt_gene_sets(local_gmt_collections()$Reactome, "__missing_pathway__")))
+load_gsea <- Sys.glob("skills/*/gene-set-enrichment/scripts/gsea.R")
+source(load_gsea)
+wrong_species <- list(ranks = c(a = 1, b = -1), species = "mouse", id_type = "SYMBOL")
+wrong_ids <- list(ranks = c(a = 1, b = -1), species = "human", id_type = "ENSEMBL")
+stopifnot(fail(run_preranked_gsea(wrong_species, bundled_sets)),
+          fail(run_preranked_gsea(wrong_ids, bundled_sets)))
