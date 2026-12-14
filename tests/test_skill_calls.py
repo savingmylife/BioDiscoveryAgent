@@ -12,7 +12,7 @@ class StructuredSkills(TestCase):
         scripts = [f"{name}/{path}" for name in skills.index for path in skills.resources(name)
                    if skills.is_r_script(path)]
         operations = catalog(skills, scripts)
-        self.assertEqual(set(skills.index), {path.split("/")[0] for path, _ in operations.values()})
+        self.assertEqual(set(skills.index) - {"literature-investigation"}, {path.split("/")[0] for path, _ in operations.values()})
 
         def cell(function, args, key):
             operation, = [op for op in operations if op.endswith("::" + function)]

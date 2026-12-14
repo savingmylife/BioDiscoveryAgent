@@ -154,6 +154,33 @@ def incremental_state(view, exchanges, sync, *, omitted=0, previews=()):
     return {**view, "_wire_state": wire}, updated
 
 
+def literature_index(content):
+    body = json.loads(content)
+    if "archived_pages" in body:
+        return content
+    index = [{k: row[k] for k in ("paper_id", "source_id", "section", "start", "end", "next_offset", "title") if k in row}
+             for row in body.get("results", [body])]
+    return json.dumps(dict(archived_pages=index))
+
+
+def compact_literature(exchange, passage_budget=0):
+    replies = []
+    remaining = passage_budget
+    for reply in exchange["replies"]:
+        if reply["call"]["name"] in {"search_literature", "read_literature"} and not reply["result"]["is_error"]:
+            content = reply["result"]["content"]
+            if passage_budget:
+                body = json.loads(content)
+                size = sum(len(row.get("passage", "")) for row in body.get("results", [body]))
+                if size <= remaining:
+                    remaining -= size
+                    replies.append(reply)
+                    continue
+            reply = dict(reply, result=dict(reply["result"], content=literature_index(content)))
+        replies.append(reply)
+    return dict(exchange, replies=replies)
+
+
 def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None,
                     diagnostics=None, soft_tokens=0, evidence_previews=None, sync=None, sync_update=None):
     """Fit whole recent exchanges and keep a read-only index of archived evidence."""
@@ -161,6 +188,9 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
     if not configured and (last := state.get("last")):
         replies = last if isinstance(last, list) else [last]
         exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
+    if exchanges:
+        exchanges = [compact_literature(exchange) for exchange in exchanges[:-1]] + [
+            compact_literature(exchanges[-1], passage_budget=5000)]
     offered = {tool["name"] for tool in tools}
     soft_tokens = soft_tokens if configured else 0
     evidence_previews = evidence_previews or {}
@@ -318,6 +348,9 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         if base is None:
             selected[latest] = archive_preview(exchanges[latest], offered)
             base = fit_seed(selected)
+            if base is None:
+                selected[latest] = compact_literature(selected[latest])
+                base = fit_seed(selected)
             if base is not None and selected[latest] != exchanges[latest]:
                 previews.append(latest + 1)
         if base is None and exchanges[latest]["replies"] and any(
@@ -450,6 +483,11 @@ def memory_summary(record, run_id, excerpt_limit):
     else:
         entry["source"] = dict(run_id=run_id, database="memory.sqlite")
         if kind == "research_note":
+            if "literature" in body:
+                entry["literature_id"] = record["tags"][-1]
+            for field in ("literature", "basis", "impact", "literature_ids"):
+                if field in body:
+                    entry[field] = body[field]
             text = body["text"]
             entry.update(kind=body["kind"], text=text[:excerpt_limit], attribution=body["attribution"],
                          evidence_ids=body["evidence_ids"])

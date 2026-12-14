@@ -73,7 +73,7 @@ class SkillLayoutTest(TestCase):
 
     def test_workspace_library_has_all_categories(self):
         index = Skills()
-        self.assertEqual(len(index.index), 23)
+        self.assertEqual(len(index.index), 24)
         categories = {path.parent.parent.name for path in index.paths.values()}
         self.assertEqual(categories, {"data-understanding", "cellular-heterogeneity", "transcriptional-function",
                                       "cell-fate-dynamics", "communication-regulation",
@@ -99,6 +99,9 @@ class SkillLayoutTest(TestCase):
                 for reference in re.findall(r"\]\((references/[^)]+)\)", guide["text"]):
                     self.assertIn(reference, skills.resources(name))
                 skill_operations = signatures(skills, operations, name)
+                if name == "literature-investigation":
+                    self.assertFalse(skill_operations)
+                    continue
                 self.assertTrue(skill_operations)
                 listed.update(skill_operations)
         self.assertEqual(listed, set(operations))

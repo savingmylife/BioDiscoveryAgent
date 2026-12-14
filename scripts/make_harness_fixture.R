@@ -1,4 +1,4 @@
-# Synthetic sample-level composition fixture for comparing research harnesses.
+# Synthetic sample-level composition fixture for scientific workflow regression tests.
 args <- commandArgs(trailingOnly = TRUE)
 if (length(args) != 1L || file.exists(args[1L])) stop("Provide a new output .rds path.")
 set.seed(15)

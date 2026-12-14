@@ -56,16 +56,7 @@ def evaluate(root):
         sum(row["payload"].get("usage", {}).get(key, 0) or 0 for key in ("input_tokens", "output_tokens"))
         for row in turns if row["kind"] == "response" and row["turn"] in retrieval_turns
     )
-    harness_calls = Counter(
-        block["name"] for row in turns if row["kind"] == "response"
-        for block in row["payload"].get("content", [])
-        if block["type"] == "tool_use" and block["name"] in {
-            "write_todos", "read_file", "write_file", "edit_file", "ls", "glob", "grep", "task",
-        }
-    )
     return dict(
-        harness=json.loads((root / "workflow.json").read_text(encoding="utf-8")).get("harness", "v5"),
-        runtime_context_tools=dict(sorted(harness_calls.items())),
         run=root.name, model=usage["model"], status=report["status"], model_requests=usage["calls"],
         tokens=tokens, truncated_responses=truncations, tool_calls=dict(sorted(executions.items())),
         calls_with_execution_id=dict(sorted(actual.items())), output_reads=sum(output_pages.values()),

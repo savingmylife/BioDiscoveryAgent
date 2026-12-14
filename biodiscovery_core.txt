@@ -36,86 +36,6 @@ python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --use-conf
 
 
 ================================================================================
-FILE: docs/DEEP_AGENTS.md
-================================================================================
-# Deep Agents 原型
-
-`--harness deepagents` 通过 `create_deep_agent` 创建独立模型循环。它使用原生
-TodoList、SkillsMiddleware、StateBackend 及历史压缩中间件。文件工具只访问
-虚拟状态。Skill 指南来自运行快照，禁止改写。模型只能通过共享的科研工具端口
-执行计算。Controller 和 Deep Agents 使用同一个隔离 R Kernel 实现、对象引用、
-证据和 Notebook 写入路径。
-
-原型需要独立的 Python 3.12 环境。用 `requirements-deepagents.txt` 安装可选依赖。
-显式指定原 Conda R 前缀及 kernelspec 目录。V5 默认入口仍使用原环境。
-
-```bash
-export BDA_R_CONDA_PREFIX="$CONDA_PREFIX"
-export JUPYTER_PATH="$CONDA_PREFIX/share/jupyter"
-python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json \
-  --harness deepagents --use-configured-model
-```
-
-模型请求和总结继续使用已有 Anthropic 兼容传输。试验中由 LangChain ChatAnthropic
-转换 Deep Agents 消息，固定该适配器版本。所有实时调用，包括经同一模型实例
-产生的框架压缩调用，均计入同一科研请求预算。报告阶段仍沿用共享总结逻辑。
-
-本轮对照用相同的模拟 Seurat 数据、研究目标、设计、模型与九次请求预算。
-两边都从同一 Python 3.12 环境进入同一个 Conda R 安装。Deep Agents 可能为
-提示增加供应商缓存字段，应同时比较新输入 Token 和缓存读取量。
-
-`scripts/make_harness_fixture.R` 可生成相同统计设计的模拟数据。设计 JSON 使用
-`{"unit_field":"unit","group_field":"condition","reference":"control","target":"treated"}`。
-Alpha 的供者平均比例预设为 20.5% 与 50.5%。指标用
-`python scripts/evaluate_run.py V5_RUN DEEP_RUN` 重算。
-
-离线接口验收使用隔离 R 与模拟 provider，验证了原生任务工具、原生 Skill
-读取、共享 R 工具执行和证据引用的完成调用。真实对照中未观察到需要触发框架
-历史压缩的独立调用，长程压缩收益尚待验证。
-
-## 实际对照结果
-
-| 运行 | 请求 | 新输入 Token | 缓存读取 Token | 结构化执行成功 | 证据 | 交付 |
-| --- | ---: | ---: | ---: | ---: | ---: | --- |
-| harness-ab-v5-03 | 7 | 121550 | 0 | 10 | 11 | 完成，包含图与效应量 |
-| harness-ab-deepagents-03 | 9 | 16842 | 100032 | 0 | 0 | 耗尽预算，只有阶段总结 |
-| harness-ab-deepagents-04 | 9 | 108211 | 9920 | 2 | 2 | 耗尽预算，保留描述性计算结果 |
-
-第三号 Deep Agents 运行暴露了虚拟文件系统与已加载 R 对象之间的说明缺口。
-第四号运行加入显式数据绑定、剩余预算及对象引用，减少了目录查询，仍主要停留在
-元数据探索。原生任务工具被调用一次，阶段总结也在输出上限处截断。每轮注入
-近期笔记与证据摘要是在第四号运行后补充的处理，已通过离线接口验收。
-
-同一试验的 V5 得出 30 个百分点的正确差异并交付图表，报告把共享同一数据的两种
-检验表述为独立实现，并有把不同检验校正 P 值合并描述的问题。结论仍需要按
-各自方法逐项核对。当前实验支持保留 V5 为默认入口，Deep Agents 作为可运行的
-实验入口。单一模拟目标不能衡量真实队列的长程科研产出。
-
-## 科研适配与接口验收
-
-默认只给框架的虚拟文件层配置 `read_file`。原生 Skill 索引仍启用，入口页只列
-注册操作与参数，深入方法说明在同目录的 `guide.md` 和 `references/`。科研工具
-仍通过共享执行器验证，传输层省去重复的脚本枚举。待办提示只用于记录待回答的
-科学问题及所需证据，短任务无需逐步维护清单。当前状态会提供剩余预算、对象引用、
-近期证据和科研笔记。
-
-- `BDA_DEEP_COMPACT_TOKENS` 为空或 0 时采用 Deep Agents 原生默认阈值。可在
-  接口验收时指定较低阈值强制触发原生压缩。真实请求日志用 `source=compaction`
-  标识这类调用。压缩调用计入科研请求预算。
-- `BDA_DEEP_TOKEN_BUDGET` 是科研调用的保守预估闸门。它会在发出下个请求前核对
-  已报告 Token、预计请求大小及输出余量。阶段总结使用独立的预留请求，服务端实际
-  计费仍以网关记录为准。
-
-九次请求的 Qwen 短验收中，新原型在第 4 轮开始组成计算，归档六条证据，阶段总结
-复现 Alpha 的 +30 个百分点。模型仍用了六次指南读取，并在预算内未主动结束。
-同一短任务的旧原型停留在数据画像。该结果仅作为接口与早期推进检查。
-
-强制压缩试跑先暴露了一个日志问题：Prompt 快照只接受 JSON 用户消息。修复后，
-真实模型日志记录了第 3 次请求的成功原生压缩，随后恢复科研工具执行。其余
-长程试跑已中断，日志与已经归档的证据保留，完整科研结论由独立的全程实验验收。
-
-
-================================================================================
 FILE: docs/ENVIRONMENT.md
 ================================================================================
 # BioDiscoveryAgent V0 运行环境
@@ -218,7 +138,6 @@ Token 包含该轮完整输入和输出。这项聚合不测量科学正确性�
 
 | 方案 | 实现观察 | 当前决策 |
 | --- | --- | --- |
-| Deep Agents | 摘要中间件监测容量、生成摘要并归档旧交互。委派给子 Agent 会产生独立上下文和额外模型请求。 | 采用归档数据按需查询的方式。实验中重复调用来自缺少结果查询和对象交接，先用结构化步骤验证成本。 |
 | LangGraph | 执行器有任务重试和超时策略，检查点保存图的状态。 | 沿用现有状态图和检查点。Kernel 外部状态单独处理，图重试只能在外部操作具有幂等或恢复保证时启用。 |
 | ToolUniverse | 工具发现、配置和执行分层。 | 本地 Skill 资源沿用注册目录。外部文献和专业查询可接独立工具适配器，其响应需要单独记录来源。 |
 | Pydantic AI | 工具输入校验与可纠正、终止性工具错误都有显式处理路径。测试可替换模型。 | 保留现有 JSON Schema 和离线驱动。R 对象统计语义仍由专业校验决定。 |
@@ -226,9 +145,7 @@ Token 包含该轮完整输入和输出。这项聚合不测量科学正确性�
 | Langfuse | 观测记录区分生成、工具等类型并记录 Token。当前 SDK 有额外运行版本及服务要求。 | 从本地 JSONL 和持久证据生成可重算指标，外部追踪服务有实际部署需求时再接入。 |
 | Temporal | Activity 独立重试，测试支持重放历史。外部副作用需要幂等。 | 将作业恢复的验收拆成已提交步骤识别与 R 对象重建。现阶段无需部署服务。 |
 
-实现依据见 [Deep Agents 中间件](https://github.com/langchain-ai/deepagents/blob/main/libs/deepagents/deepagents/middleware/summarization.py)、
-[Deep Agents 委派](https://docs.langchain.com/oss/python/deepagents/subagents)、
-[LangGraph 执行重试](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/pregel/_retry.py)、
+实现依据见 [LangGraph 执行重试](https://github.com/langchain-ai/langgraph/blob/main/libs/langgraph/langgraph/pregel/_retry.py)、
 [ToolUniverse 调用实现](https://github.com/mims-harvard/ToolUniverse/blob/main/src/tooluniverse/execute_function.py)、
 [Pydantic AI 测试](https://github.com/pydantic/pydantic-ai/blob/main/docs/testing.md)、
 [OpenAI 函数 Schema](https://github.com/openai/openai-agents-python/blob/main/src/agents/function_schema.py)、
@@ -352,9 +269,7 @@ def save_run_record(path, record):
 
 def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, skills=None, no_skills=False,
               mode=None, limits=None, approve=None, background="", constraints="",
-              finalization_budget=None, harness="v5"):
-    if harness not in {"v5", "deepagents"}:
-        raise ValueError("Unknown research harness")
+              finalization_budget=None):
     dataset, output = Path(dataset).resolve(strict=True), Path(output).absolute()
     fmt = dataset.suffix.lower().lstrip(".")
     if fmt not in ("rds", "h5ad") or not dataset.is_file() or not isinstance(goal, str) or not goal.strip():
@@ -381,7 +296,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
     stamp = dataset_stamp(dataset)
-    manifest = dict(workflow="biodiscovery-v5", harness=harness, run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
+    manifest = dict(workflow="biodiscovery-v5", run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
                     model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, skills_enabled=skills is not None,
@@ -412,8 +327,7 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         write_json(output / "design.json", design)
         for name in ("executions", "artifacts", "prompts"):
             (output / name).mkdir()
-        memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"],
-                        threaded=harness == "deepagents")
+        memory = Memory(output / "memory.sqlite", manifest["sha256"], manifest["run_id"])
         runtime = RRuntime(output, kernel, mode=mode, limits=limits, approve=approve, notebook=notebook)
         if mode != "trusted":
             phase = "Initialize the R session"
@@ -421,22 +335,17 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         phase = "Run the research graph"
         notebook.book.metadata["status"] = "RUNNING"
         notebook.save()
-        if harness == "deepagents":
-            from .deep_harness import run_deep_harness
-            phase = "Run the Deep Agents harness"
-            run_deep_harness(manifest, output, model, runtime, skills, memory, state)
-        else:
-            with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
-                graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
+        with SqliteSaver.from_conn_string(str(output / "graph.sqlite")) as saver, tracing_context(enabled=False):
+            graph = compile_graph(manifest, output, model, runtime, skills, memory, saver)
+            try:
+                state = graph.invoke(initial, config)
+            except (Exception, KeyboardInterrupt):
+                # Recover committed scheduling state for the report only.
                 try:
-                    state = graph.invoke(initial, config)
-                except (Exception, KeyboardInterrupt):
-                    # Recover committed scheduling state for the report only.
-                    try:
-                        state.update(graph.get_state(config).values)
-                    except Exception:
-                        pass
-                    raise
+                    state.update(graph.get_state(config).values)
+                except Exception:
+                    pass
+                raise
     except ApprovalRequired as error:
         state.update(status="HUMAN_REQUIRED", reason=str(error), stop_phase=phase, error_type=type(error).__name__)
     except (Exception, KeyboardInterrupt) as error:
@@ -573,7 +482,6 @@ def main(argv=None):
                    help="JSON object with goal, background, constraints and design")
     p.add_argument("--research-goal", help="Research direction; overrides the JSON goal")
     p.add_argument("--design", type=Path, help="Design JSON; overrides the JSON design")
-    p.add_argument("--harness", choices=("v5", "deepagents"), default="v5")
     p.add_argument("--kernel", default="ir")
     p.add_argument("--budget", type=int, default=24)
     p.add_argument("--finalization-budget", type=int,
@@ -603,7 +511,7 @@ def main(argv=None):
                            kernel=args.kernel, mode=args.mode, limits=limits, approve=approve_cell,
                            background=config.get("background", ""), constraints=config.get("constraints", ""),
                            no_skills=args.no_skills,
-                           finalization_budget=args.finalization_budget, harness=args.harness)
+                           finalization_budget=args.finalization_budget)
     except (OSError, ValueError) as exc:
         p.error(str(exc))
     print(report["status"], args.output / "research.ipynb")
@@ -4658,252 +4566,6 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
 
 
 ================================================================================
-FILE: biodiscovery/deep_harness.py
-================================================================================
-"""Experimental Deep Agents harness over the shared scientific tool port."""
-import json
-import os
-from copy import deepcopy
-from threading import RLock
-
-from deepagents import create_deep_agent
-from deepagents.backends import StateBackend
-from deepagents.backends.utils import create_file_data
-from deepagents.middleware.filesystem import FilesystemMiddleware
-from deepagents.middleware.summarization import DEEPAGENTS_DEFAULT_SUMMARY_PROMPT, SummarizationMiddleware
-from langchain.agents.middleware import TodoListMiddleware, wrap_model_call, wrap_tool_call
-from langchain_anthropic import ChatAnthropic
-from langchain_core.messages import SystemMessage, ToolMessage
-from langchain_core.tools import StructuredTool
-from langsmith import tracing_context
-from pydantic import PrivateAttr
-
-from .core.model import append_model_trace, redact_credentials
-from .core.context import estimate_request_tokens
-from .core.skill_calls import signatures
-from .core.workflow import build_scientific_session
-
-
-RESEARCH_PROMPT = """Work as a bioinformatics researcher. Use the declared biological unit and study design.
-The dataset is already loaded in R as obj. Pass {"$ref":"obj"} as the value of the appropriate
-Skill parameter. Skill guides under /skills/ list exact registered operations and arguments.
-Use run_skill or run_skill_sequence for known methods and reuse X objects. Start a core
-analysis as soon as its prerequisites are established. Inspect metadata when it changes a
-method or interpretation. Use custom R for a specific unresolved capability, with existing
-object references. For exploratory findings distinguish association from mechanism.
-Link findings and limitations to E references. Consider alternative explanations and run
-additional analyses when they can change the conclusion. Submit finish when evidence answers
-the goal, or report a justified partial result with its unresolved questions."""
-TODO_PROMPT = ("Use write_todos for multi-question studies when it helps retain open scientific decisions. "
-               "Write hypotheses or questions and what evidence would resolve them. Update after a substantive "
-               "result or change of direction. A brief study can proceed without a task list.")
-COMPACTION_MARKER = "Preserve the study question, decision rationale, X object IDs, E evidence IDs and open hypotheses."
-
-
-def tool_card(entry):
-    """Reduce wire schemas while leaving validation to the shared scientific port."""
-    schema = deepcopy(entry["input_schema"])
-    def simplify(node):
-        if isinstance(node, dict):
-            options = node.get("enum")
-            if options and len(options) > 20:
-                node.pop("enum")
-                node["description"] = "Use exact paths listed in the Skill guide."
-            for item in node.values():
-                simplify(item)
-        elif isinstance(node, list):
-            for item in node:
-                simplify(item)
-    simplify(schema)
-    if entry["name"] == "execute_r":
-        schema["properties"].pop("skill_call", None)
-        schema["required"] = list(dict.fromkeys([*schema["required"], "code"]))
-    return schema
-
-
-class ResearchStopped(Exception):
-    """The scientific run ended or used its allocated requests."""
-
-
-class ResearchModel(ChatAnthropic):
-    """Use the same provider transport and count every call, including compaction."""
-    _send = PrivateAttr()
-    _state = PrivateAttr()
-    _root = PrivateAttr()
-    _runtime = PrivateAttr()
-    _budget = PrivateAttr()
-    _ceiling = PrivateAttr()
-    _token_budget = PrivateAttr(default=0)
-
-    def _generate(self, messages, stop=None, run_manager=None, **kwargs):
-        payload = self._get_request_payload(messages, stop=stop, **kwargs)
-        if payload.get("tools"):
-            choice = payload.get("tool_choice") or {"type": "auto"}
-            payload["tool_choice"] = {**choice, "disable_parallel_tool_use": True}
-        output_tokens = self._state.get("research_output_tokens", self.max_tokens)
-        while True:
-            if self._state.get("status") or self._state["calls"] >= self._budget:
-                raise ResearchStopped
-            payload["max_tokens"] = output_tokens
-            if self._token_budget:
-                used = sum((u or {}).get(key, 0) or 0 for u in self._state["usage"]
-                           for key in ("input_tokens", "output_tokens", "cache_read_input_tokens",
-                                       "cache_creation_input_tokens"))
-                estimated = estimate_request_tokens(payload.get("system", ""), payload.get("tools", []),
-                                                    payload["messages"])
-                if used + estimated + output_tokens > self._token_budget:
-                    self._state.update(status="BUDGET_EXHAUSTED", reason="Deep Agents token allowance reached")
-                    raise ResearchStopped
-            self._state["calls"] += 1
-            turn = self._state["calls"]
-            payload["max_tokens"] = output_tokens
-
-            def audit(kind, content):
-                source = "compaction" if not payload.get("tools") and COMPACTION_MARKER in json.dumps(payload) else "agent"
-                append_model_trace(self._root, dict(turn=turn, phase="research", kind=kind,
-                                                    payload=content, source=source))
-
-            try:
-                response = self._send(payload, audit)
-            except Exception:
-                self._state["usage"].append(None)
-                raise
-            usage = response.usage.model_dump() if response.usage else None
-            self._state["usage"].append(usage)
-            if response.stop_reason != "max_tokens":
-                break
-            output_tokens = min(output_tokens * 2, self._ceiling)
-            self._state["research_output_tokens"] = output_tokens
-
-        blocks = [dict(type="text", text=block.text) for block in response.content if block.type == "text"]
-        self._runtime.notebook.record_model_text(redact_credentials(blocks))
-        return self._format_output(response, **kwargs)
-
-
-def run_deep_harness(manifest, root, provider, runtime, skills, memory, state):
-    if not hasattr(provider, "_request"):
-        raise ValueError("Deep Agents requires the configured Anthropic transport")
-    port = build_scientific_session(manifest, root, runtime, skills, memory, audit_call_ids=True)
-    tools = [tool for tool in port.tools if tool["name"] not in {"load_skill", "read_skill_resource"}]
-    execute = port.execute
-    limits = manifest["model_limits"]
-    adapter = ResearchModel(model=provider.name, max_tokens=limits["output_tokens"], max_retries=0,
-                            anthropic_api_key="configured-transport",
-                            profile={"max_input_tokens": limits["context_tokens"], "tool_calling": True})
-    adapter._send, adapter._state, adapter._root, adapter._runtime = provider._request, state, root, runtime
-    adapter._budget = manifest["budget"] - manifest["finalization_budget"]
-    adapter._ceiling = limits["max_output_tokens"]
-    adapter._token_budget = int(os.environ.get("BDA_DEEP_TOKEN_BUDGET", "0"))
-    by_name = {tool["name"]: tool for tool in tools}
-    lock = RLock()
-
-    @wrap_tool_call
-    def dispatch(request, handler):
-        call = request.tool_call
-        if call["name"] not in by_name:
-            return handler(request)
-        with lock:
-            reply = execute(state, dict(type="tool_use", name=call["name"], id=call["id"], input=call["args"]))
-        raw = reply["result"]["content"]
-        if isinstance(raw, list):
-            raw = [item if item["type"] == "text" else
-                   dict(type="image", source=item["source"]) for item in raw]
-        return ToolMessage(content=raw, tool_call_id=call["id"], name=call["name"],
-                           status="error" if reply["result"]["is_error"] else "success")
-
-    @wrap_model_call
-    def study_state(request, handler):
-        scout = {
-            "remaining_requests": max(0, adapter._budget - state["calls"]),
-            "objects": {row["object_ref"]: row["skill_operation"]
-                        for row in state.get("history", []) if row.get("object_ref")},
-            "evidence": [f"E{i:02d}" for i in range(1, len(state["evidence"]) + 1)],
-        }
-        if memory is not None:
-            recent = memory.search_memory(kind="research_note", status="active", limit=4)
-            scout["recent_notes"] = [
-                {"kind": note["content"]["kind"], "text": note["content"]["text"][:450]}
-                for note in recent
-            ]
-            scout["latest_evidence"] = [
-                {"ref": f"E{len(state['evidence']) - len(state['evidence'][-4:]) + i:02d}",
-                 "purpose": memory.read_memory(key)["content"]["purpose"][:140]}
-                for i, key in enumerate(state["evidence"][-4:], 1)
-            ]
-        system = request.system_message
-        chunks = list(system.content) if isinstance(system.content, list) else [{"type": "text", "text": system.content}]
-        chunks.append({"type": "text", "text": "Current study state: " + json.dumps(scout, ensure_ascii=False)})
-        return handler(request.override(system_message=SystemMessage(content=chunks),
-                                        tools=[tool for tool in request.tools
-                                               if getattr(tool, "name", "") != "task"]))
-
-    def intercepted(**kwargs):
-        raise RuntimeError("Scientific calls must pass through the study tool port")
-
-    registered = [
-        StructuredTool.from_function(intercepted, name=entry["name"], description=entry["description"],
-                                     args_schema=tool_card(entry))
-        for entry in tools
-    ]
-    files = {}
-    if skills is not None:
-        for name, path in skills.paths.items():
-            declarations = signatures(skills, port.operations, name)
-            operations = "\n".join(f"- `{key}` arguments: `{value}`" for key, value in declarations.items())
-            original = path.read_text(encoding="utf-8")
-            frontmatter = original.split("---", 2)[1]
-            files[f"/skills/{name}/SKILL.md"] = create_file_data(
-                f"---{frontmatter}---\n\nRegistered operations\n{operations}\n\nMethods and examples: guide.md")
-            files[f"/skills/{name}/guide.md"] = create_file_data(original)
-            for resource in skills.resources(name):
-                if resource.startswith("references/") and resource.endswith(".md"):
-                    text = skills.resource(name, resource, limit=100_000)["text"]
-                    files[f"/skills/{name}/{resource}"] = create_file_data(text)
-    backend = StateBackend()
-    filesystem = FilesystemMiddleware(
-        backend=backend, tools=["read_file"], system_prompt=(
-            "Use read_file only for Skill guides or offloaded history. R data is accessed through study tools."
-        ),
-        custom_tool_descriptions={"read_file": "Read a known /skills/<name>/SKILL.md, its guide.md, or an archived history path."},
-    )
-    middleware = [filesystem, TodoListMiddleware(
-        system_prompt=TODO_PROMPT,
-        tool_description="Track open scientific questions, evidence needed, and what has been resolved.",
-    ), study_state, dispatch]
-    trigger = int(os.environ.get("BDA_DEEP_COMPACT_TOKENS", "0"))
-    if trigger:
-        middleware.append(SummarizationMiddleware(
-            model=adapter, backend=backend, trigger=("tokens", trigger), keep=("messages", 4),
-            summary_prompt=DEEPAGENTS_DEFAULT_SUMMARY_PROMPT + "\n" + COMPACTION_MARKER,
-        ))
-    graph = create_deep_agent(model=adapter, tools=registered, system_prompt=RESEARCH_PROMPT,
-                              subagents=[], backend=backend, skills=["/skills"] if files else None,
-                              middleware=middleware)
-    initial = {key: manifest[key] for key in ("goal", "design", "background", "constraints")}
-    initial["research_request_budget"] = adapter._budget
-    last_todos = None
-    try:
-        with tracing_context(enabled=False):
-            for snapshot in graph.stream({"messages": [{"role": "user", "content": json.dumps(initial, ensure_ascii=False)}],
-                                          "files": files},
-                                         config={"recursion_limit": 8 * manifest["budget"] + 20,
-                                                 "max_concurrency": 1}, stream_mode="values"):
-                if "todos" in snapshot and snapshot["todos"] != last_todos:
-                    last_todos = snapshot["todos"]
-                    append_model_trace(root, dict(turn=state["calls"], phase="research", kind="todos",
-                                                  payload=snapshot["todos"]))
-                if state.get("status"):
-                    break
-    except ResearchStopped:
-        pass
-    if not state.get("status"):
-        if state["calls"] >= adapter._budget:
-            state.update(status="BUDGET_EXHAUSTED", reason="Deep Agents research request budget exhausted")
-        else:
-            state.update(status="PARTIAL", reason="Deep Agents ended without submitting a verified finish call")
-
-
-================================================================================
 FILE: biodiscovery/memory.py
 ================================================================================
 """Append-only research records scoped to one dataset and run."""
@@ -5165,16 +4827,7 @@ def evaluate(root):
         sum(row["payload"].get("usage", {}).get(key, 0) or 0 for key in ("input_tokens", "output_tokens"))
         for row in turns if row["kind"] == "response" and row["turn"] in retrieval_turns
     )
-    harness_calls = Counter(
-        block["name"] for row in turns if row["kind"] == "response"
-        for block in row["payload"].get("content", [])
-        if block["type"] == "tool_use" and block["name"] in {
-            "write_todos", "read_file", "write_file", "edit_file", "ls", "glob", "grep", "task",
-        }
-    )
     return dict(
-        harness=json.loads((root / "workflow.json").read_text(encoding="utf-8")).get("harness", "v5"),
-        runtime_context_tools=dict(sorted(harness_calls.items())),
         run=root.name, model=usage["model"], status=report["status"], model_requests=usage["calls"],
         tokens=tokens, truncated_responses=truncations, tool_calls=dict(sorted(executions.items())),
         calls_with_execution_id=dict(sorted(actual.items())), output_reads=sum(output_pages.values()),

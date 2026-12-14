@@ -76,3 +76,12 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 | 请求与运行资源 | 保留 API 重试、超时、总请求数及 R 资源限制。输出预算是项目配置，估算 Token 和按图像计费的估算值不能替代服务侧计数。 |
 | 预览、折叠及短诊断 | 只在受限视图中使用。运行记录保留原始文件、Notebook 输出和页源；启动失败的终端诊断单独截取末尾。 |
 | 原始输入完整性 | 校验运行开始时的 SHA-256，运行中用文件设备、inode、大小、mtime 和 ctime 检查变化。此检查依赖文件系统元数据，不能替代不可变快照或防御主动操纵文件系统。 |
+
+## 文献服务
+
+文献工具默认使用 NCBI PubMed 和 PMC。在主服务请求失败或无法获取所需内容时，
+按需使用 Europe PMC。检索词应仅包含可公开的信息。
+
+可通过环境变量 `NCBI_API_KEY` 提供可选的 E-utilities API Key。
+`NCBI_EMAIL` 可提供请求联系邮箱。客户端在同一进程内对 NCBI 请求限速，
+每次请求的服务、耗时及脱敏错误记录在 `tool_calls.jsonl` 的 `literature_http` 字段。

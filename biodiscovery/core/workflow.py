@@ -20,6 +20,7 @@ from .model import (
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
+from .literature import Literature, SEARCH, READ_PAPER, citation
 from .context import ResearchContext, memory_summary, prepare_context
 from .artifacts import view_file
 from .runtime import ApprovalRequired, check_dataset, digest, execution_status, strip_progress
@@ -108,9 +109,13 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
     settings = manifest["context_limits"]
     tools = deepcopy([*([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION]),
-                      MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
+                      SEARCH, READ_PAPER, MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
                       FINISH, WRITE_MARKDOWN])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
+    notes_schema = schemas["write_research_notes"]["properties"]["notes"]
+    properties = notes_schema["items"]["properties"]
+    properties["record_id"] = {**properties["note_id"], "description": "Alias for note_id when revising a note."}
+    notes_schema["description"] += " L notes may be revised using their L ID. Omitted source, basis and impact are retained."
     scripts = manifest.get("skill_scripts_sha256", {})
     operations = catalog(skills, scripts) if skills and scripts and "execute_r" in schemas else {}
     if "execute_r" in schemas:
@@ -166,17 +171,62 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         schemas["read_skill_resource"]["properties"]["limit"]["maximum"] = skill_size
     schemas["read_notebook"]["properties"]["limit"]["maximum"] = max(25, page_size)
     run_id = manifest["run_id"]
-    references = {"X": [], "N": []}
+    references = {"X": [], "N": [], "L": []}
+    literature = Literature(page_size)
     offered = {tool["name"] for tool in tools}
     artifact_labels = {}
 
     def short_reference(keys, key, prefix):
         return f"{prefix}{keys.index(key) + 1:02d}"
 
+    restored = False
+
+    def restore_references(state):
+        nonlocal restored
+        if restored or not ("reference_ids" in state or state.get("exchanges")):
+            return
+        for prefix, keys in references.items():
+            if not keys:
+                keys.extend(state.get("reference_ids", {}).get(prefix, []))
+        if memory is not None:
+            # SQLite can commit before the corresponding graph checkpoint.
+            stored = []
+            offset = 0
+            while page := memory.search_memory(kind="research_note", limit=100, offset=offset):
+                for record in page:
+                    tags = record["tags"]
+                    if "literature" in record["content"] and tags and re.fullmatch(r"L[0-9]+", tags[-1]):
+                        stored.append((int(tags[-1][1:]), record["id"]))
+                offset += len(page)
+            for index, key in sorted(stored):
+                if index == len(references["L"]) + 1 and key not in references["L"]:
+                    references["L"].append(key)
+            for key in references["L"]:
+                offset = 0
+                while page := memory.search_memory(key=key, limit=100, offset=offset):
+                    for record in page:
+                        if source := record["content"].get("literature"):
+                            literature.restore(source)
+                    offset += len(page)
+        exchanges = state.get("exchanges", [])
+        last = state.get("last")
+        replies = [reply for exchange in exchanges for reply in exchange["replies"]]
+        if last and not exchanges:
+            replies = last if isinstance(last, list) else [last]
+        for reply in replies:
+            result = reply["result"]
+            if reply["call"]["name"] in {"search_literature", "read_literature"} and not result["is_error"]:
+                body = json.loads(result["content"])
+                for row in body.get("results", [body]):
+                    literature.restore(row)
+        restored = True
+
     def reference_lists(state):
-        return {**references, "E": state["evidence"]}
+        restore_references(state)
+        return {**{prefix: list(keys) for prefix, keys in references.items()}, "E": state["evidence"]}
 
     def resolve_reference(state, value, prefixes):
+        restore_references(state)
         short = re.fullmatch(r"([A-Z])([0-9]{2,9})", value)
         if not short:
             return value
@@ -184,20 +234,20 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         if prefix not in prefixes:
             raise ValueError(f"Wrong reference type. Expected {' or '.join(prefixes)}; use an ID returned by the relevant tool.")
         index = int(digits)
-        keys = state["evidence"] if prefix == "E" else (
-            state.get("reference_ids", {}).get(prefix, []))
+        keys = state["evidence"] if prefix == "E" else state.get("reference_ids", {}).get(
+            prefix, references.get(prefix, []))
         if not 1 <= index <= len(keys) or value != f"{prefix}{index:02d}":
             raise ValueError(f"Unknown {prefix} reference in this run. Read its index or a previous tool result.")
         return keys[index - 1]
 
     def resolve_arguments(state, args):
         for field, prefixes in (("evidence_id", "E"), ("execution_id", "X"),
-                                ("record_id", "EXN"), ("note_id", "N")):
+                                ("record_id", "EXNL"), ("note_id", "NL")):
             if field in args:
                 args[field] = resolve_reference(state, args[field], prefixes)
         for field in ("evidence", "evidence_ids"):
             if field in args:
-                refs = [resolve_reference(state, value, "E") for value in args[field]]
+                refs = [resolve_reference(state, value, "EL" if field == "evidence_ids" else "E") for value in args[field]]
                 if len(set(refs)) != len(refs):
                     raise ValueError("Duplicate evidence references resolve to the same ID")
                 args[field] = refs
@@ -248,29 +298,38 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
 
     context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs)
 
-    def log_reply(call, result, is_error, images=()):
+    def log_reply(call, result, is_error, images=(), *, http_audit=()):
         content = json.dumps(result, ensure_ascii=False)
         if images:
             content = [dict(type="text", text=content), *(dict(type="image", source=dict(
                 type="base64", media_type=mime, data=data)) for mime, data in images)]
         reply = dict(call=call, result=dict(type="tool_result", tool_use_id=call["id"],
                                             is_error=is_error, content=content))
-        append_trace(root / "tool_calls.jsonl", reply)
+        append_trace(root / "tool_calls.jsonl", dict(reply, literature_http=http_audit) if http_audit else reply)
         return reply
 
     def prepare_notes(reference_state, notes):
+        restore_references(reference_state)
         revisions = set()
         prepared = []
         for item in notes:
-            note = resolve_arguments(reference_state, dict(item))
+            note = dict(item)
+            if "record_id" in note:
+                if "note_id" in note:
+                    raise ValueError("Provide only one revision ID")
+                note["note_id"] = note.pop("record_id")
+            note = resolve_arguments(reference_state, note)
             if not note["text"].strip():
                 raise ValueError("A research note requires nonblank text")
             evidence_ids = note.get("evidence_ids", [])
+            external = reference_state.get("reference_ids", {}).get("L", [])
+            linked = [key for key in evidence_ids if key in external]
+            evidence_ids = [key for key in evidence_ids if key not in external]
             for key in evidence_ids:
                 verify_reference(reference_state, key)
             key, reason = note.get("note_id"), note.get("reason")
             if key:
-                if (key not in reference_state.get("reference_ids", {}).get("N", [])
+                if (key not in [*reference_state.get("reference_ids", {}).get("N", []), *external]
                         or memory.read_memory(key)["kind"] != "research_note"):
                     raise ValueError("Expected an existing research note ID in this run")
                 if not reason or not reason.strip() or key in revisions:
@@ -279,24 +338,59 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             elif reason is not None:
                 raise ValueError("Provide a revision reason only with an existing note ID")
             body = dict(kind=note["kind"], text=note["text"], evidence_ids=evidence_ids, attribution="model")
+            if linked:
+                body["literature_ids"] = [short_reference(external, ref, "L") for ref in linked]
+            if key in external:
+                if key in linked:
+                    raise ValueError("A literature note cannot cite itself")
+                prior = memory.read_memory(key)["content"]
+                source = literature.sources.get(note["source_id"]) if "source_id" in note else prior["literature"]
+                impact = note.get("impact", prior["impact"])
+                if not source or not impact.strip():
+                    raise ValueError("A literature revision requires a valid source and nonblank impact")
+                body.update(literature=source, basis=note.get("basis", prior["basis"]), impact=impact)
+                if "evidence_ids" not in note:
+                    for field in ("evidence_ids", "literature_ids"):
+                        if field in prior:
+                            body[field] = prior[field]
+            elif {"source_id", "basis", "impact"} & note.keys():
+                source = literature.sources.get(note.get("source_id"))
+                if not source or not note.get("basis") or not note.get("impact", "").strip() or key or evidence_ids or linked:
+                    raise ValueError("New external knowledge needs a returned passage source_id, basis and impact only alongside kind and text")
+                body.update(literature=source, basis=note["basis"], impact=note["impact"])
             prepared.append((key, body, reason))
         return prepared
 
     def save_notes(notes):
         saved = []
         for key, body, reason in notes:
-            refs, tags = body["evidence_ids"], [body["kind"]]
+            refs, tags = list(body["evidence_ids"]), [body["kind"]]
+            refs.extend(references["L"][int(label[1:])-1] for label in body.get("literature_ids", []))
+            prefix = "L" if "literature" in body else "N"
+            if prefix == "L":
+                label = short_reference(references["L"], key, "L") if key else f"L{len(references['L']) + 1:02d}"
+                tags.append(label)
             if key:
                 record = memory.update_memory(key, dict(content=body, refs=refs, tags=tags), reason)
                 version = record["version"]
             else:
                 if existing := memory.identical_active_note(body):
                     saved.append(dict(record_id=existing["id"], version=existing["version"], reused=True))
+                    if prefix == "L":
+                        saved[-1]["literature_id"] = short_reference(references["L"], existing["id"], "L")
                     continue
                 key = memory.save_memory("research_note", body, refs, tags)
-                references["N"].append(key)
+                references[prefix].append(key)
                 version = 1
+            if prefix == "L":
+                source = body["literature"]
+                runtime.notebook.write_markdown(
+                    f"### {label} · v{version} · {body['basis']} · {body['kind']}\n\n{body['text']}\n\n"
+                    f"科研判断与后续分析 — {body['impact']}\n\n" + citation(source),
+                    [], kind="literature_knowledge")
             saved.append(dict(record_id=key, version=version))
+            if prefix == "L":
+                saved[-1]["literature_id"] = label
         return saved
 
     def read_memory(state, args):
@@ -360,13 +454,15 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     offset=offset, offset_unit="records", limit=limit,
                     next_offset=offset + limit if len(rows) > limit else None)
 
-    def apply_one(state, call, reference_state):
+    def apply_one(state, call, reference_state, *, passage_budget=None):
+        restore_references(reference_state)
         name, raw_args = call["name"], call["input"]
         args = {key: val for key, val in raw_args.items() if key != "independent"}
         update = {}
         is_error = False
         images = []
         note_feedback = {}
+        http_audit = ()
         try:
             if redact_credentials(call) != call:
                 raise ValueError("Remove the configured API credential from the tool arguments.")
@@ -393,10 +489,15 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 args["skill_call"] = invocation
                 name = "execute_r"
             args = resolve_arguments(reference_state, args)
-            if name == "load_skill":
+            if name in {"search_literature", "read_literature"}:
+                try:
+                    result = literature.run(args, passage_budget=passage_budget)
+                finally:
+                    http_audit = list(literature.audit)
+            elif name == "load_skill":
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
-                if operations:
+                if operations and args["name"] != "literature-investigation":
                     body = ("Use run_skill with the exact argument names below. "
                             'Pass the dataset as {"$ref":"obj"} or a saved result as {"$ref":"X01"}.\n' + body)
                 resources = skills.resources(args["name"])
@@ -427,11 +528,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 result = dict(research_notes=save_notes(prepare_notes(reference_state, args["notes"])))
             elif name == "write_markdown":
                 refs = args.get("evidence_ids", [])
-                for key in refs:
-                    verify_reference(state, key)
-                note = dict(kind="interpretation", text=args["markdown"], evidence_ids=refs, attribution="model")
-                result = runtime.notebook.write_markdown(args["markdown"], refs)
-                result["research_notes"] = save_notes([(None, note, None)])
+                prepared = prepare_notes(reference_state, [dict(kind="interpretation", text=args["markdown"],
+                                                                evidence_ids=refs)])
+                result = runtime.notebook.write_markdown(args["markdown"], prepared[0][1]["evidence_ids"])
+                result["research_notes"] = save_notes(prepared)
             elif name == "read_notebook":
                 cell_id = args.get("cell_id")
                 limit = args.get("limit", page_size if cell_id else 8)
@@ -756,6 +856,8 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     raise ValueError("Completion requires an evidence-backed result")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
+                for label in re.findall(r"(?<![A-Za-z0-9])L[0-9]{2,9}(?![A-Za-z0-9])", json.dumps(args, ensure_ascii=False)):
+                    resolve_reference(reference_state, label, "L")
                 update.update(conclusion=args, status=args["status"], reason="Model ended the study")
                 result = dict(status=args["status"])
             if (name == "execute_r" and is_error and isinstance(result, dict)
@@ -776,7 +878,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             images = []
         if note_feedback and isinstance(result, dict):
             result.update(note_feedback)
-        update["last"] = log_reply(call, result, is_error, images)
+        update["last"] = log_reply(call, result, is_error, images, http_audit=http_audit)
         entry = dict(action=call["name"], purpose=str(args.get("purpose", args.get("reason", args.get("query", "")))),
                      evidence=result.get("evidence_id") if isinstance(result, dict) else None,
                      error=is_error)
@@ -838,6 +940,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return request_decision(state)
 
     def request_decision(state):
+        state = {**state, "reference_ids": reference_lists(state)}
         check_dataset(manifest)
         configured = isinstance(model, ConfiguredModel)
         output_tokens = state.get("retry_output_tokens") or state.get("research_output_tokens") or model_settings["output_tokens"]
@@ -846,7 +949,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         notebook_evidence = ()
         if soft_tokens:
             notebook_evidence = next((
-                tuple(resolve_reference(state, key, "E") for key in reply["call"]["input"]["evidence_ids"])
+                tuple(ref for key in reply["call"]["input"]["evidence_ids"]
+                      if (ref := resolve_reference(state, key, "EL")) in state["evidence"])
                 for exchange in reversed(state.get("exchanges", [])) for reply in reversed(exchange["replies"])
                 if reply["call"]["name"] == "write_markdown" and not reply["result"]["is_error"]
                 and reply["call"]["input"].get("evidence_ids")
@@ -992,6 +1096,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         return update
 
     def apply(state):
+        state = {**state, "reference_ids": reference_lists(state)}
+        literature_calls = sum(call["name"] in {"search_literature", "read_literature"} for call in state["actions"])
+        passage_budget = min(5000, settings["output_chars"]) // max(1, literature_calls)
         update = {}
         replies = []
         failed = False
@@ -1015,7 +1122,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     reply = log_reply(call, "Skipped after an earlier error. Dependencies or R state are uncertain.", True)
                 else:
                     try:
-                        action_update = apply_one({**state, **update}, call, state)
+                        action_update = apply_one({**state, **update}, call, state, passage_budget=passage_budget)
                     except (Exception, KeyboardInterrupt) as error:
                         status = "HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED"
                         reason = ("Evidence integrity check failed" if isinstance(error, IntegrityError)

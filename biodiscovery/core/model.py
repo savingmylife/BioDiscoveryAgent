@@ -93,7 +93,7 @@ NOTE_TYPES = ("question", "observation", "methodology", "hypothesis", "finding",
               "counterevidence", "limitation")
 MEMORY = schema(
     "read_memory",
-    "List notes by default or filter by kind/query. Use N, X or E for a record and version for a revision. "
+    "List notes by default or filter by kind/query. Use N, L, X or E for a record and version for a revision. "
     "Page note text with record_id, version and text_offset. Offset otherwise counts records.",
     dict(record_id=TEXT, version={"type": "integer", "minimum": 1},
                      kind={"enum": ["analysis", "environment", "documentation", "evidence", *NOTE_TYPES]},
@@ -103,9 +103,10 @@ MEMORY = schema(
 MEMORY["input_schema"]["required"] = []
 NOTES = dict(type="array", minItems=1, items=dict(
     type="object", additionalProperties=False, required=["kind", "text"],
-    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, evidence_ids=REFS, note_id=TEXT, reason=TEXT)),
+    properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, evidence_ids=REFS, note_id=TEXT, reason=TEXT,
+                    source_id=TEXT, basis=dict(enum=["reported", "inference"]), impact=TEXT)),
     description=(
-        "Write natural-language research notes. Optionally cite existing computational evidence. "
+        "Write natural-language research notes. Cite E and L in evidence_ids. For new external knowledge supply source_id from a passage, basis and impact on decisions, without evidence_ids or note_id. "
         "To revise a note, provide its note_id, replacement kind and text, and a revision reason."
     ),
 )

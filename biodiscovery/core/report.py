@@ -3,6 +3,7 @@ import json
 import re
 
 from .context import estimate_request_tokens, reply_payload
+from .literature import citation
 from .model import request_messages
 from .prompts import summary_prompt
 
@@ -83,10 +84,14 @@ def synthesis_context(report, manifest, output_tokens, *, exchanges=(), history=
             add_feedback(item, preview_only=True)
             latest_feedback.append(item)
 
+    external = {key: f"L{i:02d}" for i, key in enumerate(report.get("reference_ids", {}).get("L", []), 1)}
     notes = []
-    for note in report["research_notes"].values():
+    for key, note in report["research_notes"].items():
         if note["status"] == "active":
             notes.append(dict(kind=note["kind"], text=note["text"], attribution=note["attribution"],
+                              **({"literature_id": external[key], "source": note["literature"],
+                                  "basis": note["basis"], "impact": note["impact"]} if key in external else {}),
+                              literature_ids=note.get("literature_ids", []),
                               evidence=[labels[key] for key in note["evidence_ids"] if key in labels]))
     critical = [note for note in notes if note["kind"] in {"counterevidence", "limitation"}]
     for note in critical:
@@ -146,9 +151,14 @@ def markdown_report(report):
     else:
         lines.extend([report["reason"], "", "本次运行尚无最终科研结论。", ""])
     labels = evidence_labels(report)
-    for note in report["research_notes"].values():
+    external = {key: f"L{i:02d}" for i, key in enumerate(report.get("reference_ids", {}).get("L", []), 1)}
+    for key, note in report["research_notes"].items():
         if note["status"] == "active":
-            refs = ", ".join(labels[key] for key in note["evidence_ids"] if key in labels)
+            if "literature" in note:
+                lines.extend([f"### 外部知识 · {external.get(key, key)} · {note['basis']}", "", note["text"], "",
+                              note["impact"], "", citation(note["literature"]), ""])
+                continue
+            refs = ", ".join([labels[k] for k in note["evidence_ids"] if k in labels] + note.get("literature_ids", []))
             lines.extend([f"### 科研笔记 · {note['kind']} {refs}".rstrip(), "", note["text"], ""])
     if not conclusion and summary.get("status") != "completed":
         lines.extend(["## 最近的已归档计算输出", ""])
