@@ -47,6 +47,7 @@ cat("PASS differential abundance and composition contracts\n")
 
 load_script("single-cell-pseudobulk", "pseudobulk")
 pb <- pseudobulk_seurat(obj, "unit", "condition", "celltype")
+stopifnot(identical(pb$feature_ids, rownames(pb$counts)))
 cells_per_aggregate <- pb$diagnostics$cells_per_aggregate
 stopifnot(is.null(pb$metadata[["cells"]]), is.integer(cells_per_aggregate),
           identical(names(cells_per_aggregate), colnames(pb$counts)),
@@ -55,6 +56,13 @@ stopifnot(is.null(pb$metadata[["cells"]]), is.integer(cells_per_aggregate),
           sum(cells_per_aggregate) == ncol(obj))
 fit <- fit_pseudobulk_edger(pb, "unit", "condition", target = "treated",
                             reference = "baseline", strata = list(celltype = "Alpha"))
+missing <- tryCatch(
+  fit_pseudobulk_edger(pb, "unit", "condition", target = "treated",
+                       reference = "baseline", covariates = "sex"),
+  error = conditionMessage)
+stopifnot(grepl("Missing aggregate metadata columns: sex", missing, fixed = TRUE),
+          grepl("Available columns: unit, condition, celltype", missing, fixed = TRUE),
+          grepl("covariates to pseudobulk_seurat()", missing, fixed = TRUE))
 check_table(pseudobulk_genes(fit), "gene logFC logCPM F PValue FDR")
 check_table(pseudobulk_expression(fit, "g1")$table, "gene aggregate_id unit group value")
 stopifnot(fit$table$logFC[match("g1", fit$table$gene)] > 0)
@@ -87,7 +95,8 @@ mapping <- map_gene_ids(c("ENSG00000141510.8", "unavailable"), "ENSEMBL", "SYMBO
 check_table(mapping$table, "input_id key target_id status matches")
 check_table(gene_mapping_overview(mapping), "status Freq")
 symbols <- mapped_gene_ids(mapping)
-stopifnot(identical(names(mapping), c("table", "species", "from", "to", "database", "metadata")),
+stopifnot(identical(names(mapping), c("table", "species", "from", "to", "database", "metadata", "status")),
+          identical(mapping$status, "ok"),
           identical(symbols, c(ENSG00000141510.8 = "TP53", unavailable = NA_character_)),
           is.data.frame(mapping$metadata), identical(names(mapping$metadata), c("name", "value")),
           is.list(mapping$table$matches), identical(mapping$table$status, c("unique", "unmapped")))

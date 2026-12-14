@@ -27,6 +27,7 @@ The fit list contains `status`, `table`, `tested_genes` (character IDs), selecte
 | --- | --- |
 | `expression` | Named gene × aggregate matrix, raw counts by default. Set `scale = "CPM"` or `"logCPM"` for numeric normalized values. |
 | `metadata`, `cells_per_aggregate` | Original design annotations and integer cell counts, joined by aggregate ID in matrix column order. |
+| `feature_ids` | Character vector of all measured features in counts row order, identical to `rownames(counts)`. Reuse it for a full-universe ID mapping. |
 | `aggregation` | Grouping field names and assay from new `pseudobulk_seurat()` results. Older objects can return NULL. Their metadata still contains the original labels. |
 | `library_sizes`, `normalization_factors` | Named numeric vectors over selected aggregates. Library sizes are based on all genes in each aggregate, even when a gene subset is requested. |
 | `scale`, `normalization`, `prior_count` | Actual output scale, method and optional log scale prior. Raw counts have normalization `"none"`. |

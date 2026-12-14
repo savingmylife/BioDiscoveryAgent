@@ -22,7 +22,13 @@ def catalog(skills, scripts):
     return operations
 
 
+def validate_script_paths(paths, scripts):
+    if any(path not in scripts for path in paths):
+        raise ValueError("Script path is not in the archived Skill whitelist. Use a path from load_skill.")
+
+
 def compile_call(operation, arguments, operations, scripts, execution_id, resolve_object, dependencies=()):
+    validate_script_paths(dependencies, scripts)
     path, function = operations[operation]
 
     def literal(value):
@@ -96,15 +102,48 @@ def compile_call(operation, arguments, operations, scripts, execution_id, resolv
         '    metrics <- Filter(function(x) is.atomic(x) && length(x) == 1L, value[["summary"]])',
         '    if (length(metrics)) print(utils::head(unlist(metrics), 20L))',
         '  }',
+        '  preview_table <- function(x, rows, columns) {',
+        '    page <- utils::head(x, rows)[, seq_len(min(ncol(x), columns)), drop = FALSE]',
+        '    shorten <- function(y) {',
+        '      idx <- which(nchar(y, type = "chars") > 80L)',
+        '      if (length(idx)) y[idx] <- paste0(substr(y[idx], 1L, 77L), "...")',
+        '      y',
+        '    }',
+        '    if (is.data.frame(page)) page <- as.data.frame(page)',
+        '    if (is.matrix(page)) {',
+        '      if (is.character(page)) page[] <- shorten(page)',
+        '    } else for (i in seq_along(page)) {',
+        '      column <- page[[i]]',
+        '      if (is.character(column) || is.factor(column)) page[[i]] <- shorten(as.character(column))',
+        '      else if (is.list(column)) page[[i]] <- vapply(column, function(item) {',
+        '        if (!is.atomic(item) || !is.null(dim(item))) return(sprintf("<%s; %d items>", class(item)[1L], length(item)))',
+        '        shown <- paste(shorten(as.character(utils::head(item, 3L))), collapse = ", ")',
+        '        shorten(paste0("[", length(item), "] ", shown, if (length(item) > 3L) ", ..."))',
+        '      }, character(1L))',
+        '    }',
+        '    print(page)',
+        '  }',
         '  if (is.list(value) && !is.data.frame(value) && is.data.frame(value[["table"]])) {',
         '    tab <- value[["table"]]',
         '    cat("Result fields:", paste(names(value), collapse = ", "), "\\n")',
         '    cat("Table preview:", nrow(tab), "total rows,", ncol(tab), "total columns\\n")',
-        f'    print(utils::head(tab, {30 if function == "inspect_skill_result" else 8}L)[, seq_len(min(ncol(tab), 16L)), drop = FALSE])',
+        f'    preview_table(tab, {30 if function == "inspect_skill_result" else 20}L, 16L)',
+        '  } else if (is.list(value) && !is.data.frame(value) && is.list(value[["tables"]])) {',
+        '    cat("Result fields:", paste(names(value), collapse = ", "), "\\n")',
+        '    for (field in intersect(c("dataset", "design", "matrix_profiles"), names(value))) {',
+        '      cat(field, "\\n")',
+        '      utils::str(value[[field]], max.level = 2L, list.len = 12L, vec.len = 4L, give.attr = FALSE)',
+        '    }',
+        '    for (name in names(value[["tables"]])) {',
+        '      tab <- value[["tables"]][[name]]',
+        '      if (!is.data.frame(tab)) next',
+        '      cat("Table", name, ":", nrow(tab), "rows,", ncol(tab), "columns\\n")',
+        '      preview_table(tab, 20L, 12L)',
+        '    }',
         '  } else if (inherits(value, c("ggplot", "patchwork"))) print(value)',
         '  else if (is.data.frame(value) || is.matrix(value)) {',
-        '    if (nrow(value) > 30L || ncol(value) > 16L) cat("Preview of", nrow(value), "rows and", ncol(value), "columns; full object retained.\\n")',
-        '    print(utils::head(value, 30L)[, seq_len(min(ncol(value), 16L)), drop = FALSE])',
+        '    if (nrow(value) > 50L || ncol(value) > 16L) cat("Preview of", nrow(value), "rows and", ncol(value), "columns; full object retained.\\n")',
+        '    preview_table(value, 50L, 16L)',
         '  }',
         '  else if (is.atomic(value)) print(utils::head(value, 12L))',
         '  else utils::str(value, max.level = 1L, list.len = 18L, vec.len = 3L, give.attr = FALSE)',
@@ -210,7 +249,7 @@ def validate_sequence(steps, operations):
         if name in previous:
             raise ValueError(f"Duplicate step ID {name}")
         if step["operation"] not in operations:
-            raise ValueError(f"Unregistered operation in step {name}")
+            raise UnregisteredOperation(f"Step {name}: {operation_hint(step['operation'], operations)}")
         def validate_refs(value):
             if isinstance(value, dict):
                 ref = value.get("$ref")
@@ -259,3 +298,15 @@ def operation_provenance(invocation):
         field: value for field, value in arguments.items()
         if field in scalar_fields and type(value) in {str, bool, int, float}
     })
+
+
+
+class UnregisteredOperation(ValueError):
+    """Catalog operation needs correction by the caller."""
+
+
+def operation_hint(operation, operations):
+    prefix = operation.split("/", 1)[0].split("::", 1)[0]
+    available = sorted(key for key in operations if key.startswith(prefix + "/"))
+    message = f"Unregistered operation {operation}."
+    return message + (" Available: " + ", ".join(available) if available else " Use load_skill to inspect registered operations.")

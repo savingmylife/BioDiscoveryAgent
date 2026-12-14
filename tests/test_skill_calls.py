@@ -54,6 +54,70 @@ class StructuredSkills(TestCase):
             subprocess.run(["Rscript", "--vanilla", "-"], cwd=directory, input="\n".join(code),
                            text=True, check=True)
 
+    def test_model_tool_schema_has_no_script_enums_or_skill_call(self):
+        from types import SimpleNamespace
+
+        from biodiscovery.core.context import context_limits
+        from biodiscovery.core.workflow import build_scientific_session
+
+        skills = Skills()
+        scripts = {f"{name}/{path}": "" for name in skills.index for path in skills.resources(name)
+                   if skills.is_r_script(path)}
+        runtime = SimpleNamespace(mode="isolated", limits=SimpleNamespace(image_mb=1))
+        manifest = dict(context_limits=context_limits(), skill_scripts_sha256=scripts, run_id="offline", budget=10)
+        port = build_scientific_session(manifest, Path("."), runtime, skills, None)
+        properties = {tool["name"]: tool["input_schema"]["properties"] for tool in port.tools}
+        self.assertNotIn("skill_call", properties["execute_r"])
+        for paths in (
+            properties["execute_r"]["scripts"],
+            properties["run_skill"]["dependencies"],
+            properties["run_skill_sequence"]["steps"]["items"]["properties"]["dependencies"],
+        ):
+            self.assertEqual(paths["type"], "array")
+            self.assertEqual(paths["items"], {"type": "string"})
+            self.assertTrue(paths["uniqueItems"])
+
+    def test_tabular_previews_are_readable_and_preserve_full_objects(self):
+        with tempfile.TemporaryDirectory() as directory:
+            relative = "example/scripts/preview.R"
+            script = Path(directory) / "skills" / relative
+            script.parent.mkdir(parents=True)
+            script.write_text("""
+            make_preview <- function(shape) {
+                long <- paste0(strrep("x", 230L), "-full")
+                tab <- data.frame(id = sprintf("row-%02d", 1:51), text = long,
+                                  category = factor(long))
+                tab$matches <- rep(list(c(long, "next", "third", "fourth")), nrow(tab))
+                switch(shape, plain = tab, wrapped = list(table = tab),
+                       nested = list(tables = list(feature_rows = tab)),
+                       matrix = matrix(1:51, dimnames = list(tab$id, "value")))
+            }
+            """)
+            operation = f"{relative}::make_preview"
+            operations = {operation: (relative, "make_preview")}
+            cases = ["plain", "wrapped", "nested", "matrix"]
+            code = '\ncat("preview-case\\n")\n'.join(
+                compile_call(operation, {"shape": shape}, operations, [relative], shape, str) for shape in cases
+            )
+            capture = subprocess.run(
+                ["Rscript", "--vanilla", "-"], cwd=directory, input=code + """
+                for (tab in list(.bda_skill_results$plain, .bda_skill_results$wrapped$table,
+                                 .bda_skill_results$nested$tables$feature_rows)) {
+                    stopifnot(nrow(tab) == 51L, nchar(tab$text[1]) == 235L, is.factor(tab$category),
+                              length(tab$matches[[1]]) == 4L,
+                              identical(tab$matches[[1]][1], tab$text[1]))
+                }
+                stopifnot(nrow(.bda_skill_results$matrix) == 51L)
+                """, text=True, check=True, capture_output=True).stdout
+            self.assertEqual(capture.count("row-50"), 2)
+            self.assertEqual(capture.count("row-38"), 2)
+            self.assertNotIn("row-51", capture)
+            self.assertIn("Table feature_rows", capture)
+            self.assertIn("[4]", capture)
+            self.assertIn("x" * 77 + "...", capture)
+            self.assertNotIn("x" * 81, capture)
+            self.assertTrue(all(len(page) < 24_000 for page in capture.split("preview-case\n")))
+
     def test_explicit_failure_cannot_register_a_skill_object(self):
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / "skills/example/scripts/check.R"
@@ -125,3 +189,25 @@ class StructuredSkills(TestCase):
         check_named_arguments("plot", {"result": {}, "family": "Arial"}, signature)
         with self.assertRaisesRegex(ValueError, "Step plot.*composition"):
             check_named_arguments("plot", {"composition": {}}, signature)
+
+    def test_nested_table_preview_includes_twentieth_row_and_design(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "skills/example/scripts/profile.R"
+            path.parent.mkdir(parents=True)
+            path.write_text('profile <- function() list(design=list(unit="donor"), tables=list(metrics=data.frame(n=1:25)))\n')
+            key = "example/scripts/profile.R::profile"
+            program = compile_call(key, {}, {key: ("example/scripts/profile.R", "profile")}, (), "X01", str)
+            result = subprocess.run(["Rscript", "--vanilla", "-"], cwd=directory, input=program,
+                                    text=True, check=True, capture_output=True).stdout
+            self.assertIn("Table metrics : 25 rows, 1 columns", result)
+            self.assertIn('chr "donor"', result)
+            self.assertRegex(result, r"(?m)^20\s+20$")
+            self.assertNotRegex(result, r"(?m)^21\s+21$")
+
+    def test_unknown_sequence_operation_suggests_registered_names(self):
+        from biodiscovery.core.skill_calls import validate_sequence
+
+        registered = "example/scripts/fit.R::fit"
+        with self.assertRaisesRegex(ValueError, registered):
+            validate_sequence([dict(id="fit", operation="example/scripts/fit.R::guess", arguments={})],
+                              {registered: ("example/scripts/fit.R", "fit")})

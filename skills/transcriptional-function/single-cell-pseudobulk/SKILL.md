@@ -5,11 +5,13 @@ description: "Test sample- or donor-level differential expression by summing raw
 
 # Single-cell experimental design and pseudobulk
 
+Use column names and group labels verified in the dataset and declared design.
+
 ## Interface at a glance
 
-Use `pseudobulk_profiles(pb, strata = list(celltype = selected_type), scale = "logCPM")` to reuse existing aggregates in TF activity, WGCNA, or association analysis. Its `expression` is gene × aggregate and its `metadata` rows and `cells_per_aggregate` names match the expression columns exactly.
+Use `pseudobulk_profiles()` with verified `strata` and `scale = "logCPM"` to reuse existing aggregates in TF activity, WGCNA, or association analysis. Its `expression` is gene × aggregate and its `metadata` rows and `cells_per_aggregate` names match the expression columns exactly.
 
-`pseudobulk_seurat()` returns a list with gene × aggregate `counts`, aggregate `metadata` and `diagnostics`. Join `pb$diagnostics$cells_per_aggregate` to `pb$metadata` by aggregate ID. `pseudobulk_genes()` returns a data frame directly. `pseudobulk_expression()` returns a list with a long-format `table`.
+`pseudobulk_seurat()` returns a list with gene × aggregate `counts`, aggregate `metadata`, `diagnostics` and `feature_ids` (the full character vector of row names in `counts`, in matrix order). Join `pb$diagnostics$cells_per_aggregate` to `pb$metadata` by aggregate ID. `pseudobulk_genes()` returns a data frame directly. `pseudobulk_expression()` returns a list with a long-format `table`.
 
 [Inputs, return fields and result states](references/interfaces.md).
 
@@ -47,33 +49,6 @@ and [Crowell et al. (2020)](https://doi.org/10.1038/s41467-020-19894-4).
 
 ## Aggregation, edgeR and results
 
-The example assumes raw RNA counts and metadata columns `unit`, `condition`,
-and `celltype`. Replace the literal group and cell-type labels with observed labels.
-
-```r
-skill_root <- Sys.getenv("BDA_SKILL_ROOT", unset = "skills")
-source(file.path(skill_root, "single-cell-visualization/scripts/common.R"))
-source(file.path(skill_root, "single-cell-pseudobulk/scripts/pseudobulk.R"))
-# The R Kernel already provides bda_pseudobulk(). Outside the Agent, source
-# biodiscovery/core/pseudobulk.R from the repository before aggregating.
-pb <- pseudobulk_seurat(obj, "unit", "condition", "celltype")
-pseudobulk_overview(pb)
-aggregate_ids <- rownames(pb$metadata)
-aggregate_cells <- data.frame(
-  aggregate_id = aggregate_ids,
-  cells = unname(pb$diagnostics$cells_per_aggregate[aggregate_ids])
-)
-head(aggregate_cells)
-fit <- fit_pseudobulk_edger(pb, "unit", "condition", target = "target-group",
-                            reference = "reference group", strata = list(celltype = "Alpha"))
-pseudobulk_overview(fit)
-top <- pseudobulk_genes(fit, max_fdr = 0.05)
-if (nrow(top)) {
-  head(pseudobulk_expression(fit, head(top$gene, 2))$table)
-}
-if (nrow(fit$table)) save_sc_plot(plot_pseudobulk_effects(fit), "pseudobulk_ma")
-```
-
 Aggregation preserves raw counts and returns `counts`, `metadata` keyed by the same
 aggregate IDs, and `diagnostics`. The separate edgeR entry fits one contrast at a
 time. It uses filterByExpr, TMM normalization and a quasi-likelihood F-test. Set
@@ -92,31 +67,9 @@ fit's library normalization, with biological unit and group labels. With
 `log = TRUE` it reports edgeR log2 CPM. Missing or untested features are listed
 in `missing_genes`.
 
-To keep the model beyond the R session, use `saveRDS(fit, "fit.rds")` and
-include `fit.rds` in the same `execute_r` call's `files` list.
-
 ## Reuse existing aggregates
 
-Use the existing aggregate object `pb`. The example assumes metadata fields `celltype`, `condition`, and `unit`. Use the recorded labels and pass only the filters the research question requires.
-
-```r
-raw <- pseudobulk_profiles(pb, strata = list(celltype = selected_type,
-                                             condition = conditions_to_keep))
-profiles <- pseudobulk_profiles(pb, strata = list(celltype = selected_type),
-                                scale = "logCPM", normalization = "TMM")
-stopifnot(identical(colnames(profiles$expression), rownames(profiles$metadata)),
-          identical(colnames(profiles$expression), names(profiles$cells_per_aggregate)))
-head(profiles$metadata)
-head(profiles$cells_per_aggregate)
-
-# Pass the full normalized matrix to decoupleR, which matches regulon targets by gene ID.
-tf <- run_decoupler_tf(profiles$expression, network = matched_regulon)
-tf_rows <- decoupler_tf_results(tf)
-if (nrow(tf_rows)) {
-  tf_rows$study_group <- profiles$metadata[tf_rows$condition, "condition"]
-  tf_rows$donor <- profiles$metadata[tf_rows$condition, "unit"]
-}
-```
+Pass the existing aggregate reference to `pseudobulk_profiles()`. Filter by recorded metadata fields and observed labels.
 
 An existing edgeR fit stores its contrast design in `fit$design` and corresponding metadata in `fit$metadata`. The aggregate metadata retains the observed labels, so a profile ID never needs to be parsed. For WGCNA, select one profile per independent biological unit in an appropriate stratum and choose the features and explicit soft power before fitting. For paired designs, retain the pairing fields when interpreting downstream results.
 
@@ -128,3 +81,5 @@ F statistic, with positive values indicating higher expression in the target.
 Use gene sets with matching identifiers. An empty vector indicates that no
 features passed filtering. With structured calls, pass the rank object's ID
 directly as the `ranks` argument.
+
+Plot saved results with `plot_pseudobulk_effects()`.

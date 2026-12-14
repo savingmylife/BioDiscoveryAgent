@@ -11,8 +11,8 @@ from typing import TypedDict
 from jsonschema import ValidationError, validate
 from langgraph.graph import END, START, StateGraph
 
-from .skill_calls import (LOCAL_RESOURCES, bind_sequence_references, catalog, check_named_arguments, compile_call,
-                          operation_provenance, signatures, validate_design, validate_sequence)
+from .skill_calls import (LOCAL_RESOURCES, UnregisteredOperation, bind_sequence_references, catalog, check_named_arguments, compile_call,
+                          operation_provenance, operation_hint, signatures, validate_design, validate_script_paths, validate_sequence)
 from .model import (
     DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, THINKING_BLOCK_TYPES, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
@@ -22,7 +22,7 @@ from .model import (
 )
 from .context import ResearchContext, memory_summary, prepare_context
 from .artifacts import view_file
-from .runtime import ApprovalRequired, check_dataset, digest, execution_status
+from .runtime import ApprovalRequired, check_dataset, digest, execution_status, strip_progress
 
 
 DISCOVERY_INTENTS = {"environment", "documentation"}
@@ -51,10 +51,6 @@ class State(TypedDict, total=False):
     loaded: dict
     reference_ids: dict
     context_budget: dict
-
-
-def strip_progress(text):
-    return re.sub(r"(?m)(?:^|\r)[ \t]*\|[= \t]*\|[ \t]*[0-9]{1,3}%[ \t]*(?=\r|\n|$)", "", text)
 
 
 def cited_interpretations(blocks, evidence):
@@ -121,28 +117,21 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         properties = schemas["execute_r"]["properties"]
         properties["notes"] = {**deepcopy(schemas["write_research_notes"]["properties"]["notes"]),
                                "description": "New notes use only kind, text and existing evidence_ids. Never invent note IDs. Use note_id and reason together only to revise a saved note."}
-        if operations:
-            execute_tool = next(tool for tool in tools if tool["name"] == "execute_r")
-            schemas["execute_r"]["required"].remove("code")
-            properties["skill_call"] = dict(type="object", additionalProperties=False,
-                required=["operation", "arguments"], properties=dict(
-                    operation=dict(type="string", description="Operation ID from load_skill."),
-                    dependencies=dict(type="array", uniqueItems=True, items=dict(type="string", enum=sorted(scripts)),
-                                      description="Additional archived scripts required by the Skill guide."),
-                    arguments=dict(type="object", description='Named R parameters. Use {"$ref":"obj"} for the dataset or {"$ref":"X01","field":"expression"} for a prior Skill result or field.')),
-                description="Run an archived Skill operation. Supply this instead of code.")
+        archived_paths = dict(type="array", uniqueItems=True, items=dict(type="string"),
+                              description="Archived paths in Skill-name/scripts/file.R format.")
         if skills is not None and scripts:
-            properties["scripts"] = dict(type="array", uniqueItems=True, items=dict(type="string", enum=sorted(scripts)),
-                                         description="Load these archived Skill scripts before running code. The shared common.R is loaded automatically.")
+            properties["scripts"] = archived_paths
     if operations:
-        invocation_schema = properties["skill_call"]
-        fields = dict(invocation_schema["properties"], purpose=properties["purpose"], notes=properties["notes"])
+        schemas["execute_r"]["required"].remove("code")
+        fields = dict(operation=dict(type="string", description="Operation ID from load_skill."),
+                      dependencies=archived_paths,
+                      arguments=dict(type="object", description='Named R arguments. Use {"$ref":"obj"} or '
+                                     '{"$ref":"X01","field":"expression"} for stored objects.'),
+                      purpose=properties["purpose"], notes=properties["notes"])
         schemas["run_skill"] = dict(type="object", properties=fields, additionalProperties=False,
                                     required=["purpose", "operation", "arguments"])
         tools.insert(0, dict(name="run_skill", input_schema=schemas["run_skill"], description=(
-            "Primary interface for computation, result queries and plotting. Choose an operation from "
-            "load_skill. Pass existing results as {\"$ref\":\"X01\"}. Shared helpers and same-Skill scripts load automatically. "
-            "Record findings from earlier evidence in notes when moving to the next analysis.")))
+            "Run a catalog computation, query or plot listed by load_skill. Shared and same-Skill scripts load automatically.")))
         step_fields = {key: fields[key] for key in ("operation", "arguments", "dependencies", "purpose")}
         step_fields["id"] = dict(type="string", pattern="^[A-Za-z][A-Za-z0-9_]{0,31}$")
         schemas["run_skill_sequence"] = dict(type="object", additionalProperties=False, required=["steps"],
@@ -153,15 +142,16 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             description="Chain up to six catalog operations in order. Use $ref: @step_id for a prior step "
                         "and optionally field. Each successful step archives its own evidence; stop at first failure. "
                         "Use separate calls when a scientific decision depends on an intermediate result."))
-        properties["inputs"] = dict(type="object", patternProperties={
-            "^[A-Za-z][A-Za-z0-9_]*$": dict(type="string", pattern="^X[0-9]{2,9}$")
-        }, additionalProperties=False, description=(
-            'Reuse structured results in custom R without recomputing. '
-            'For inputs {"prior":"X01"}, use skill_inputs$prior or skill_inputs$prior$table in code.'))
+        properties["inputs"] = dict(type="array", items=dict(
+            type="object", additionalProperties=False, required=["name", "ref"], properties={
+                "name": dict(type="string", pattern="^[A-Za-z][A-Za-z0-9_]*$"),
+                "ref": dict(type="string", pattern="^X[0-9]{2,9}$"),
+            }), description='Bind existing objects in custom R, e.g. [{"name":"prior","ref":"X01"}] '
+                            'makes skill_inputs$prior available.')
         properties["capability_gap"] = dict(type="string", minLength=1,
             description="Specific capability missing from run_skill. Calling catalog functions manually does not qualify.")
-        execute_tool["description"] = ("Custom R for tasks outside the Skill catalog and environment checks. "
-                                       "Use run_skill for existing methods. " + EXECUTE["description"])
+        execute_tool = next(tool for tool in tools if tool["name"] == "execute_r")
+        execute_tool["description"] = "Custom R outside the Skill catalog. " + EXECUTE["description"]
     for schema in schemas.values():
         schema["properties"]["independent"] = dict(
             type="boolean", description="True only if the call can safely run without preceding calls in this response.")
@@ -246,7 +236,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 content = json.dumps(replace(json.loads(content)), ensure_ascii=False)
             return {**reply, "result": {**result, "content": content}}
 
-        visible_context = {key: value if key == "design" else replace(value) for key, value in context.items()}
+        visible_context = {key: value if key in {"design", "_wire_state"} else replace(value) for key, value in context.items()}
         return visible_context, [
             {**exchange, "replies": [replace_reply(reply) for reply in exchange["replies"]]} for exchange in exchanges
         ]
@@ -346,6 +336,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             excerpt_limit = max(1, page_size // limit)
             if not detailed or record["kind"] != "research_note":
                 excerpt_limit = min(excerpt_limit, 600 if detailed else 160)
+            body = record["content"]
+            if record["kind"] == "analysis" and "facts" not in body and body.get("evidence_id"):
+                evidence = verify_reference(state, body["evidence_id"])
+                record = {**record, "content": {**body, "facts": evidence["facts"]}}
             item = memory_summary(record, run_id, excerpt_limit)
             if record["kind"] == "research_note" and item.get("truncated"):
                 item["continuation"] = dict(tool="read_memory", record_id=record["id"],
@@ -378,6 +372,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 raise ValueError("Remove the configured API credential from the tool arguments.")
             if name not in offered:
                 raise ValueError("Tool was not offered for this request")
+            if name == "execute_r" and isinstance(args.get("inputs"), dict):
+                args["inputs"] = [{"name": alias, "ref": ref} for alias, ref in args["inputs"].items()]
+                raw_args = {**raw_args, "inputs": args["inputs"]}
             if name in {"execute_r", "run_skill"} and "notes" in args:
                 validate({key: value for key, value in raw_args.items() if key != "notes"}, schemas[name])
                 try:
@@ -400,11 +397,8 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 page = skills.resource(args["name"], "SKILL.md", limit=skill_size)
                 body = page["text"]
                 if operations:
-                    body = re.sub(r"```[rR]\b.*?(?:```|\Z)", "[R example available via read_skill_resource]",
-                                  body, flags=re.S)
-                    body = ("Call run_skill directly using the operations below. R examples show argument names "
-                            "and semantics for reference. Omit source(), use object references instead of R variables. "
-                            "Use the exact argument names in each signature. The dataset value is {\"$ref\": \"obj\"}.\n" + body)
+                    body = ("Use run_skill with the exact argument names below. "
+                            'Pass the dataset as {"$ref":"obj"} or a saved result as {"$ref":"X01"}.\n' + body)
                 resources = skills.resources(args["name"])
                 result = dict(body=body, resources=resources, next_offset=page["next_offset"],
                               resource_roles={path: ("standalone_script" if skills.is_r_script(path)
@@ -418,7 +412,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 if page["next_offset"] is not None:
                     result["continuation"] = dict(tool="read_skill_resource", name=args["name"],
                                                   path="SKILL.md", offset=page["next_offset"])
-                update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md"}}
+                update["loaded"] = {**state["loaded"], args["name"]: {"path": "SKILL.md", "operations": result.get("operations", {})}}
             elif name == "read_skill_resource":
                 if args["name"] not in state["loaded"]:
                     raise ValueError("Load the skill before reading its resources")
@@ -448,6 +442,8 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 validate_sequence(steps, operations)
                 declarations = {}
                 for step in steps:
+                    validate_script_paths(step.get("dependencies", ()), scripts)
+                    validate_design(step["operation"], step["arguments"], manifest["design"])
                     owner = step["operation"].split("/", 1)[0]
                     if owner not in declarations:
                         declarations[owner] = signatures(skills, operations, owner)
@@ -456,6 +452,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                         check_named_arguments(step["id"], step["arguments"], signature)
                 local = {}
                 outcomes = []
+                remaining_image_bytes = image_bytes
                 for step in steps:
                     combined = {**state, **update}
                     combined["reference_ids"] = reference_lists(combined)
@@ -473,8 +470,19 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                         outcome = {k: payload[k] for k in ("status", "object_ref", "skill_status",
                                    "evidence_ref", "execution_id", "notes_error", "artifacts", "reason") if k in payload}
                         if output:
-                            outcome["preview"] = output[:600]
-                            outcome["preview_truncated"] = len(output) > 600
+                            outcome["preview"] = output[:2400]
+                            outcome["preview_truncated"] = len(output) > 2400
+                        if payload.get("attached_images"):
+                            outcome["attached_images"] = payload["attached_images"]
+                            for block in content if isinstance(content, list) else ():
+                                if block["type"] != "image":
+                                    continue
+                                source = block["source"]
+                                data = source["data"]
+                                size = len(data) // 4 * 3 - (len(data) - len(data.rstrip("=")))
+                                if size <= remaining_image_bytes:
+                                    images.append((source["media_type"], data))
+                                    remaining_image_bytes -= size
                     else:
                         outcome = {"message": payload}
                     outcomes.append(dict(id=step["id"], **outcome))
@@ -557,8 +565,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 invocation = args.get("skill_call")
                 if name == "execute_r":
                     if ("code" in args) == (invocation is not None):
-                        raise ValueError("Supply either code or skill_call")
-                    if invocation and (invocation["operation"] not in operations or "scripts" in args):
+                        raise ValueError("Supply code to execute_r. Use run_skill for a catalog operation.")
+                    if invocation and invocation["operation"] not in operations:
+                        raise UnregisteredOperation(operation_hint(invocation["operation"], operations))
+                    if invocation and "scripts" in args:
                         raise ValueError("Select an operation listed by load_skill and omit scripts")
                     if invocation and args.get("intent") in DISCOVERY_INTENTS:
                         raise ValueError("Use analysis intent for structured Skill calls")
@@ -566,6 +576,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                             and not args.get("capability_gap", "").strip()):
                         raise ValueError("Use run_skill for catalog methods. Custom analysis requires capability_gap.")
                     paths = args.pop("scripts", [])
+                    validate_script_paths(paths, scripts)
                     if paths:
                         common = "single-cell-visualization/scripts/common.R"
                         paths = list(dict.fromkeys(([common] if common in scripts else []) + paths))
@@ -596,7 +607,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 if args.get("inputs"):
                     if invocation:
                         raise ValueError("Use $ref in structured arguments. inputs is for custom code.")
-                    bindings = {alias: resolve_object(ref) for alias, ref in args["inputs"].items()}
+                    bindings = {item["name"]: resolve_object(item["ref"]) for item in args["inputs"]}
+                    if len(bindings) != len(args["inputs"]):
+                        raise ValueError("Duplicate custom R input name")
                     assignments = [
                         f'skill_inputs[[{json.dumps(alias)}]] <- .bda_skill_results[[{json.dumps(key)}]]'
                         for alias, key in bindings.items()
@@ -614,7 +627,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                         code = (compile_call(invocation["operation"], invocation["arguments"], operations,
                                              scripts, op, resolve_object, invocation.get("dependencies", ())) if invocation else args["code"])
                         record = runtime.execute(code, args["purpose"], args.get("files", []),
-                                                 execution_id=op)
+                                                 execution_id=op, concise_errors=bool(invocation))
                     elif documentation:
                         record = runtime.read_documentation(args["package"], args["topic"], execution_id=op)
                     else:
@@ -685,8 +698,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     )
                     eid = memory.save_memory("evidence", record, [op], tags)
                     status = "code_error" if partial else "completed"
-                    memory.update_memory(op, dict(status=status, content=dict(request=args, evidence_id=eid, **record)),
-                                         "Recorded output " + eid)
+                    execution = dict(request=args, evidence_id=eid, **record)
+                    if not partial:
+                        execution.pop("facts")
+                    memory.update_memory(op, dict(status=status, content=execution), "Recorded output " + eid)
                     update["evidence"] = [*state["evidence"], eid]
                     result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
                     if partial:
@@ -726,7 +741,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     facts.update(output=output[:limit], truncated=truncated)
                     if truncated:
                         result["continuation"] = dict(tool="read_execution_output", execution_id=op,
-                                                      offset=len(facts["output"]))
+                                                      offset=0 if facts.get("output_filtered") else len(facts["output"]))
                     result.setdefault("status", "completed")
             elif name == "finish":
                 refs = args.setdefault("evidence", [])
@@ -757,7 +772,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             result = f"Invalid tool parameters at {field} ({error.validator}). Check the supplied tool schema."
         except (ValueError, KeyError) as error:
             is_error = True
-            result = str(error).split("\n")[0][:300]
+            result = str(error).split("\n")[0][:4096 if isinstance(error, UnregisteredOperation) else 300]
             images = []
         if note_feedback and isinstance(result, dict):
             result.update(note_feedback)
@@ -808,6 +823,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     settings, model_settings = manifest["context_limits"], manifest["model_limits"]
     research_budget = manifest["budget"] - manifest.get("finalization_budget", 0)
     thinking_by_turn = {}
+    wire_sync = {}
     tools, operations, context_builder = port.tools, port.operations, port.context
     public_references, resolve_reference = port.project, port.resolve
     apply_one, log_reply, reference_lists = port.apply_one, port.log_reply, port.reference_lists
@@ -837,16 +853,18 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             ), ())
         context = context_builder.build(state, configured, tools, research_budget - state["calls"],
                                         evidence_previews=evidence_previews, notebook_evidence=notebook_evidence)
-        if state.get("evidence"):
-            context["recording"] = (
-                "When results change your interpretation, write a short public assessment with explicit "
-                "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
-                "as model interpretations. Use notes for typed findings, limitations and corrections."
-            )
+        if configured and "environment" in context["runtime"]:
+            # Trusted mode can initialize R after the first model request.
+            context["runtime_environment"] = context["runtime"].pop("environment")
+        context["recording"] = (
+            "When results change your interpretation, write a short public assessment with explicit "
+            "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
+            "as model interpretations. Use notes for typed findings, limitations and corrections."
+        )
         if operations:
             context["execution_contract"] = (
                 "Use run_skill for all catalog methods, including queries and plots. "
-                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs={\"prior\":\"X01\"} binds skill_inputs$prior. "
+                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs=[{\"name\":\"prior\",\"ref\":\"X01\"}] binds skill_inputs$prior. "
                 "Notebook source() examples are for manual replay."
             )
             context["local_resources"] = {
@@ -877,12 +895,13 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     exchange = {**exchange, "blocks": blocks}
                 exchanges.append(exchange)
             request_state = {**state, "exchanges": exchanges}
-        diagnostics = {}
+        diagnostics, next_sync = {}, {}
         context, exchanges, _ = prepare_context(
             context, request_state, tools, settings["context_chars"], model_settings["context_tokens"],
             output_tokens, configured=configured,
             project=lambda candidate, history: public_references(state, candidate, history),
             diagnostics=diagnostics, soft_tokens=soft_tokens, evidence_previews=evidence_previews,
+            sync=wire_sync if configured else None, sync_update=next_sync,
         )
         attempt = state["calls"] + 1
         if context is None:
@@ -917,6 +936,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                     response = ModelResponse(action if isinstance(action, list) else [action], usage, "tool_use")
                 audit("driver_action", dict(content=response.blocks, usage=response.usage,
                                             stop_reason=response.stop_reason))
+            wire_sync.update(next_sync)
             actions, usage = response.calls, response.usage
             allowed = {"text", "tool_use", *THINKING_BLOCK_TYPES} if configured else {"text", "tool_use"}
             if not response.blocks or any(not isinstance(block, dict) or block.get("type") not in allowed
@@ -935,10 +955,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             usage = getattr(error, "usage", usage)
             update = dict(calls=attempt, usage=[*state["usage"], usage], actions=[], response_ready=False)
             if isinstance(error, ModelProtocolError) and (invalid := error.response) is not None:
+                wire_sync.update(next_sync)
                 public_text = [block for block in invalid.blocks
                                if isinstance(block, dict) and block.get("type") == "text" and block["text"].strip()]
                 if public_text and configured:
-                    incomplete_exchange = dict(blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
+                    incomplete_exchange = dict(turn=attempt, blocks=public_text, replies=[], stop_reason=invalid.stop_reason,
                                                incomplete=True)
                     update["exchanges"] = [*state.get("exchanges", []), incomplete_exchange]
             error_type = type(error).__name__

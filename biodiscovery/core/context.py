@@ -1,18 +1,24 @@
 """Bounded read-only views of research records and native model exchanges."""
+from copy import deepcopy
 import json
 import os
 import re
 
 from .environment import ScientificEnvironment
-from .model import THINKING_BLOCK_TYPES, request_messages
+from .model import RESEARCH_STATE_KEYS, THINKING_BLOCK_TYPES, request_messages
 from .prompts import research_prompt
 
 
-def estimate_request_tokens(system, tools, messages, *, images=0):
+# Recent V5 requests measured about 1.5–1.7x lower than the text heuristic.
+# Apply that calibration to text only, keeping message and image allowances.
+V5_TEXT_TOKEN_SCALE = 0.67
+
+
+def estimate_request_tokens(system, tools, messages, *, images=0, text_scale=1):
     """Provider-independent estimate. Messages omit image data but keep their text."""
     text = json.dumps([system, tools, messages], ensure_ascii=False)
     non_ascii = sum(not ch.isascii() for ch in text)
-    return (len(text) - non_ascii + 2) // 3 + non_ascii + 12 * len(messages) + 2048 * images + 64
+    return int(text_scale * ((len(text) - non_ascii + 2) // 3 + non_ascii)) + 12 * len(messages) + 2048 * images + 64
 
 
 R_EXECUTION_TOOLS = {"run_skill_sequence", "run_skill", "execute_r", "read_r_documentation", "inspect_design", "compare_yield"}
@@ -98,7 +104,7 @@ def archive_preview(exchange, offered):
                 if field == "text":
                     facts["next_offset"] = execution["offset"] + 240
                 else:
-                    preview["continuation"] = dict(execution, offset=240)
+                    preview["continuation"] = dict(execution, offset=0 if facts.get("output_filtered") else 240)
                 preview["output_preview"] = execution
             if isinstance(facts.get("error"), str) and len(facts["error"]) > 240:
                 facts["error"] = facts["error"][:240]
@@ -110,8 +116,46 @@ def archive_preview(exchange, offered):
     return {**exchange, "replies": replies}
 
 
+def incremental_state(view, exchanges, sync, *, omitted=0, previews=()):
+    """Freeze sent blocks and synchronize again when a retained exchange is lost."""
+    turns = {exchange.get("turn") for exchange in exchanges}
+    by_turn = {turn: deltas for turn, deltas in sync.get("by_turn", {}).items() if turn in turns}
+    snapshot = ("initial" not in sync or bool(sync.get("by_turn", {}).keys() - turns)
+                or omitted > sync.get("omitted", 0) or tuple(previews) != sync.get("previews", ()))
+    previous = {} if snapshot else sync["state"]
+    current = {key: view[key] for key in view if key in RESEARCH_STATE_KEYS}
+    delta = {"remaining_calls": current["remaining_calls"]}
+    for key, value in current.items():
+        if key == "remaining_calls" or not value:
+            continue
+        old = previous.get(key)
+        if key in {"evidence", "guides", "objects", "evidence_previews"}:
+            value = {entry: item for entry, item in value.items() if (old or {}).get(entry) != item}
+        elif key in {"research_notes", "history"}:
+            seen = {json.dumps(item, sort_keys=True) for item in old or ()}
+            value = [item for item in value if json.dumps(item, sort_keys=True) not in seen]
+        elif old == value and key != "request_feedback":
+            continue
+        if value:
+            delta[key] = value
+    if snapshot:
+        delta["state_snapshot"] = True
+    initial = sync.get("initial", delta)
+    pending = delta if "initial" in sync else None
+    initial_followups = sync.get("initial_followups", [])
+    wire = {"initial": initial, "initial_followups": initial_followups, "by_turn": by_turn, "pending": pending}
+    if pending and exchanges:
+        turn = exchanges[-1].get("turn")
+        by_turn = {**by_turn, turn: [*by_turn.get(turn, ()), pending]}
+    if pending and not exchanges:
+        initial_followups = [*initial_followups, pending]
+    updated = dict(initial=initial, initial_followups=initial_followups, by_turn=by_turn, state=current,
+                   omitted=omitted, previews=tuple(previews))
+    return {**view, "_wire_state": wire}, updated
+
+
 def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None,
-                    diagnostics=None, soft_tokens=0, evidence_previews=None):
+                    diagnostics=None, soft_tokens=0, evidence_previews=None, sync=None, sync_update=None):
     """Fit whole recent exchanges and keep a read-only index of archived evidence."""
     exchanges = state.get("exchanges", []) if configured else []
     if not configured and (last := state.get("last")):
@@ -124,6 +168,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                 if not configured or any(needs_replay(reply, offered) for reply in exchange["replies"])}
     system = research_prompt() if configured else ""
     wire_cache = {}
+    text_scale = V5_TEXT_TOKEN_SCALE if sync is not None else 1
 
     def wire(exchange):
         key = id(exchange)
@@ -142,15 +187,24 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
             wire_cache[key] = exchange, text, images
         return wire_cache[key][1:]
 
+    def outbound(public, selected):
+        if sync is None:
+            return public, None
+        previews = [i for i, exchange in selected.items() if exchange is not exchanges[i]]
+        return incremental_state(public, [exchange for _, exchange in sorted(selected.items())],
+                                 sync, omitted=len(exchanges) - len(selected), previews=sorted(previews))
+
     def measure(view, selected):
         measured = [wire(exchange) for _, exchange in sorted(selected.items())]
         if not configured:
             previous = measured[0][0]["replies"] if measured else None
             return len(json.dumps([view, tools, previous], ensure_ascii=False)), None
         public = project(view, [])[0] if project else view
+        public, _ = outbound(public, selected)
         messages = request_messages(public, [exchange for exchange, _ in measured])
-        chars = len(json.dumps([public, tools, messages[1:]], ensure_ascii=False, separators=(",", ":")))
-        return chars, estimate_request_tokens(system, tools, messages, images=sum(n for _, n in measured))
+        chars = len(json.dumps([tools, messages], ensure_ascii=False, separators=(",", ":")))
+        return chars, estimate_request_tokens(system, tools, messages, images=sum(n for _, n in measured),
+                                              text_scale=text_scale)
 
     def exceeded(chars, tokens):
         return ([name for name, hit in (
@@ -232,7 +286,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         if diagnostics is not None:
             final_chars, final_tokens = measure(view, selected) if view is not None else (None, None)
             diagnostics.update(char_limit=char_limit, token_limit=token_limit, reserved_output_tokens=output_tokens,
-                               full_chars=chars, full_estimated_input_tokens=tokens,
+                               full_chars=chars, full_estimated_input_tokens=tokens, text_token_scale=text_scale,
                                sent_chars=final_chars, estimated_input_tokens=final_tokens,
                                limits_hit=limits_hit, total_exchanges=len(exchanges), retained_exchanges=len(selected),
                                omitted_exchanges=len(exchanges) - len(selected), previewed_exchanges=list(previews),
@@ -242,7 +296,14 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                                soft_input_tokens=soft_tokens, soft_input_target_hit=soft_hit,
                                soft_input_target_exceeded=bool(soft_tokens and final_tokens is not None
                                                                and final_tokens > soft_tokens))
-        return view, [exchange for _, exchange in sorted(selected.items())], len(exchanges) - len(selected)
+        retained = [exchange for _, exchange in sorted(selected.items())]
+        if view is not None and sync is not None:
+            public = project(view, [])[0] if project else view
+            public, updated = outbound(public, selected)
+            if sync_update is not None:
+                sync_update.update(deepcopy(updated))
+            view = {**view, "_wire_state": public["_wire_state"]}
+        return view, retained, len(exchanges) - len(selected)
 
     if not limits_hit and not soft_hit:
         return finish(full, complete)
@@ -378,7 +439,7 @@ def memory_summary(record, run_id, excerpt_limit):
             entry["truncated"] = len(detail) > excerpt_limit or bool(facts.get("truncated"))
             if entry["truncated"] and source.get("execution_id"):
                 entry["continuation"] = dict(tool="read_execution_output", execution_id=source["execution_id"],
-                                            offset=len(entry["excerpt"]) if "output" in facts else 0)
+                                            offset=len(entry["excerpt"]) if "output" in facts and not facts.get("output_filtered") else 0)
             if "limitations" in facts:
                 entry["limitations"] = facts["limitations"]
         if body.get("partial_result"):
@@ -398,7 +459,7 @@ def memory_summary(record, run_id, excerpt_limit):
 
 
 def context_limits():
-    defaults = dict(context_chars=196608, output_chars=24000, skill_chars=16000,
+    defaults = dict(context_chars=1048576, output_chars=24000, skill_chars=16000,
                     page_rows=250, memory_page_records=25)
     limits = {key: int(os.getenv(f"BDA_{key.upper()}", default)) for key, default in defaults.items()}
     if min(limits.values()) < 1 or limits["memory_page_records"] >= 100:
@@ -477,7 +538,7 @@ class ResearchContext:
         context = dict(goal=manifest["goal"], background=manifest.get("background",""),
                        constraints=manifest.get("constraints",""), history=state.get("history", []),
                        design=manifest["design"], phase="research",
-                       remaining_calls=remaining_calls,
+                       remaining_calls=remaining_calls, research_budget=manifest["budget"] - self.reserved,
                        research_notes=notes,
                        memory_access={
                            "read_memory": "List notes, evidence, execution IDs and revisions, including omitted records.",
@@ -503,7 +564,7 @@ class ResearchContext:
             }
             if skills is not None:
                 context["r_session"]["skill_resources"] = "read_skill_resource reads controller-held Skill text."
-        context["capabilities"] = self.environment.catalog(offered, include_packages=state.get("calls", 0) == 0)
+        context["capabilities"] = self.environment.catalog(offered, include_packages=False)
         if environment := getattr(runtime, "environment", None):
             context["runtime"]["environment"] = environment
         if state.get("request_feedback"):

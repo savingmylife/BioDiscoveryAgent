@@ -3,6 +3,7 @@ import hashlib
 import json
 import mimetypes
 import os
+import re
 import shutil
 import stat
 import base64
@@ -28,6 +29,29 @@ class StartupError(ValueError):
 
 class ApprovalRequired(Exception):
     pass
+
+
+def strip_progress(text):
+    if "\r" not in text and "|" not in text and "\n\n" not in text and not text.startswith("\n"):
+        return text
+    text = text.replace("\r\n", "\n")
+    text = re.sub(r"(?:^|(?<=[\r\n]))[ \t]*\|[ \t]+\r", "", text)
+    text = re.sub(r"(?:^|(?<=[\r\n]))[ \t]*\|[=+> #.\t]*\|[ \t]*[0-9]{1,3}%[ \t]*(?:\r|\n|$)", "", text)
+    return re.sub(r"\n{3,}", "\n\n", text.replace("\r", "\n")).lstrip("\n")
+
+
+def concise_skill_error(output):
+    message = output.get("evalue", "").strip()
+    if not message.startswith("Error:"):
+        message = f"Error: {message}"
+    frames = []
+    for frame in output.get("traceback", []):
+        frame = frame.strip()
+        if ("\n" not in frame and len(frame) <= 200 and re.match(r"^\d+[.:] ", frame)
+                and not re.search(r"\b(?:eval|quote|local|tryCatch|stop|withCallingHandlers)\s*\(", frame)):
+            if frame not in frames:
+                frames.append(frame)
+    return "\n".join([message, *frames[:3]])
 
 
 def execution_status(error):
@@ -273,7 +297,7 @@ class RRuntime:
         self._start(dataset, design_path, skill_snapshot=skill_snapshot)
         seed = manifest.get("r_seed", 1)
         environment, recorded = self._cell(
-            f'set.seed({seed}L)\nprint(sessionInfo())\nprint(.libPaths())\n'
+            f'options(width = 200L)\nset.seed({seed}L)\nprint(sessionInfo())\nprint(.libPaths())\n'
             'print(packageVersion("IRkernel"))\nprint(packageVersion("jsonlite"))\nprint(R.home("bin"))\n'
             'local({\n'
             '  proc <- function(path, pattern) {\n'
@@ -371,7 +395,7 @@ class RRuntime:
         return self.execute(code, f"Read local R help for {package}::{topic}", [], execution_id=execution_id,
                             origin="controller")
 
-    def execute(self, code, purpose, files, *, execution_id=None, origin="model"):
+    def execute(self, code, purpose, files, *, execution_id=None, origin="model", concise_errors=False):
         if self.mode == "trusted":
             raise ApprovalRequired("Free execution requires isolation or individual approval")
         if self.mode == "reviewed" and (self.approve is None or not self.approve(code, purpose, files)):
@@ -419,7 +443,7 @@ class RRuntime:
         finally:
             os.close(directory)
         error = cell.metadata.get("error")
-        text, observed_text, visible_output, images, output_index = self._capture_outputs(cell)
+        text, observed_text, visible_output, images, output_index = self._capture_outputs(cell, concise_errors=concise_errors)
         for item in [*images, *snapshots]:
             media_type = mimetypes.guess_type(item["name"])[0] or "application/octet-stream"
             item.update(execution_id=cell.metadata["execution_id"], cell_id=cell.id,
@@ -432,6 +456,8 @@ class RRuntime:
         output = observed_text if partial_result else text
         facts = dict(output=output[:self.output_chars], truncated=len(output) > self.output_chars, error=error, file_errors=issues,
                      files=[{k: v for k,v in a.items() if k != "path"} for a in snapshots])
+        if output_index.pop("preview_filtered"):
+            facts["output_filtered"] = True
         artifact = Path("artifacts") / (uuid4().hex + ".json")
         write_json(self.root / artifact, facts)
         visible_output = visible_output or bool(snapshots)
@@ -445,9 +471,9 @@ class RRuntime:
                     operation="execute_r", scope="R output before the recorded error" if partial_result else "recorded R output",
                     sha256=digest(self.root / artifact), inputs=self.inputs, facts=facts)
 
-    def _capture_outputs(self, cell):
+    def _capture_outputs(self, cell, *, concise_errors=False):
         outputs = cell.outputs
-        parts, images = [], []
+        parts, preview_parts, images = [], [], []
         before_error = True
         observed_parts = 0
         visible_output = False
@@ -459,9 +485,11 @@ class RRuntime:
                 value = "\n".join([out.get("evalue", ""), *out["traceback"]])
             if value:
                 parts.append(str(value))
+                preview_parts.append(concise_skill_error(out) if concise_errors and not before_error
+                                     and out["output_type"] == "error" else strip_progress(str(value)))
             if before_error:
-                observed_parts = len(parts)
-                if out.get("name") != "stderr" and value and str(value).strip():
+                observed_parts = len(preview_parts)
+                if out.get("name") != "stderr" and value and preview_parts[-1].strip():
                     visible_output = True
             if not before_error:
                 continue
@@ -487,10 +515,14 @@ class RRuntime:
             stream.write(text)
         blocks = transcript.with_suffix(".outputs.json")
         write_json(self.root / blocks, outputs)
+        preview = strip_progress("\n".join(part for part in preview_parts if part))
         output_index = dict(transcript=str(transcript), output_blocks=str(blocks),
                             transcript_sha256=digest(self.root / transcript),
-                            output_blocks_sha256=digest(self.root / blocks))
-        return text, "\n".join(parts[:observed_parts]), visible_output or bool(images), images, output_index
+                            output_blocks_sha256=digest(self.root / blocks),
+                            preview_filtered=text != preview)
+        return (preview,
+                strip_progress("\n".join(part for part in preview_parts[:observed_parts] if part)),
+                visible_output or bool(images), images, output_index)
 
     def observe(self, operation, purpose, *, execution_id=None):
         expression = self.operations[operation]
@@ -504,6 +536,7 @@ class RRuntime:
         output = self.root / artifact
         facts = json.loads(output.read_text())
         _, _, _, _, output_index = self._capture_outputs(cell)
+        output_index.pop("preview_filtered")
         cell.metadata.update(artifact=str(artifact), **output_index)
         self.notebook.save()
         return dict(**cell.metadata, cell_id=cell.id, operation=operation, scope="observed cell metadata only",

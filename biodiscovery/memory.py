@@ -61,8 +61,15 @@ class Memory:
             AND (:kind IS NULL OR kind=:kind)
             AND (:status IS NULL OR json_extract(body, '$.status')=:status)
             AND (:tag IS NULL OR :tag IN (SELECT value FROM json_each(body, '$.tags')))
-            AND instr(lower(id || body || coalesce(json_extract(body, '$.content.text'), '')
+            AND (instr(lower(id || body || coalesce(json_extract(body, '$.content.text'), '')
                             || coalesce(reason, '')), lower(:query))>0
+                 OR (r.kind='analysis' AND json_type(r.body, '$.content.facts') IS NULL AND EXISTS (
+                     SELECT 1 FROM records e
+                     WHERE e.id=json_extract(r.body, '$.content.evidence_id')
+                       AND e.kind='evidence' AND e.version=1
+                       AND json_extract(e.body, '$.content.execution_id')=r.id
+                       AND instr(lower(json_extract(e.body, '$.content.facts')), lower(:query))>0
+                 )))
             ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
             dict(key=key, version=version, kind=kind, status=status, tag=tag,
                  query=query, limit=limit, offset=offset))

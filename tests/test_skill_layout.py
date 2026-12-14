@@ -78,3 +78,28 @@ class SkillLayoutTest(TestCase):
         self.assertEqual(categories, {"data-understanding", "cellular-heterogeneity", "transcriptional-function",
                                       "cell-fate-dynamics", "communication-regulation",
                                       "spatial-microenvironment", "visualization"})
+
+    def test_workspace_guides_preserve_operations_and_reference_links(self):
+        import re
+
+        from biodiscovery.core.skill_calls import catalog, signatures
+
+        skills = Skills()
+        scripts = [f"{name}/{path}" for name in skills.index for path in skills.resources(name)
+                   if skills.is_r_script(path)]
+        operations = catalog(skills, scripts)
+        listed = set()
+        for name, description in skills.index.items():
+            with self.subTest(name=name):
+                guide = skills.resource(name, "SKILL.md", limit=16_000)
+                self.assertFalse(guide["truncated"])
+                self.assertTrue(description.strip())
+                self.assertNotIn("source(", guide["text"])
+                self.assertNotIn("output-schema.md", guide["text"])
+                for reference in re.findall(r"\]\((references/[^)]+)\)", guide["text"]):
+                    self.assertIn(reference, skills.resources(name))
+                skill_operations = signatures(skills, operations, name)
+                self.assertTrue(skill_operations)
+                listed.update(skill_operations)
+        self.assertEqual(listed, set(operations))
+        self.assertEqual(len(listed), 181)

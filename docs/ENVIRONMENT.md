@@ -48,13 +48,15 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 | `BDA_MODEL_OUTPUT_TOKENS` | 8192 | 研究请求的常规输出预算 |
 | `BDA_MODEL_SUMMARY_OUTPUT_TOKENS` | 同研究额度 | 预算耗尽后总结的常规输出上限 |
 | `BDA_MODEL_MAX_OUTPUT_TOKENS` | 16384 | 截断重试时的输出预算上限 |
-| `BDA_MODEL_CONTEXT_TOKENS` | 65536 | 模型服务的上下文容量，用于本地保守估算 |
+| `BDA_MODEL_CONTEXT_TOKENS` | 256000 | 本地 Token 容量上限，按实际模型窗口覆盖 |
 | `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |
-| `BDA_CONTEXT_CHARS` | 196608 | 请求文本的本地字符限制 |
+| `BDA_CONTEXT_CHARS` | 1048576 | 请求文本的本地字符限制 |
 | `BDA_RESEARCH_CONTEXT_SOFT_TOKENS` | 0（关闭） | 科研请求的估算输入软目标，首次实验可设为 `32000` |
 | `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 24000 / 16000 | 输出分页和 Skill 资源页的字符限制 |
 | `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 250 / 25 | 表格页和科研记录页的条数限制 |
 | `BDA_MODEL_TIMEOUT_SECONDS` | 300 | 每次 API 调用的 SDK 超时配置 |
+
+可在启动命令前设置 `BDA_MODEL_CONTEXT_TOKENS=256000 BDA_CONTEXT_CHARS=1048576`，覆盖已有的 `.env` 值。
 
 配置输出与上下文预算时使用服务支持的容量。上下文 token 为本地估算，实际使用量以服务响应为准。R 资源使用 `--timeout`（默认 180 秒每 cell）、`--cpu-seconds`（900 秒）、`--memory-mb`（4096）、`--threads`（1）、`--file-mb`（128）、`--capture-mb`（8）及 `--image-mb`（4）配置。
 

@@ -5,7 +5,7 @@ from unittest import TestCase
 from unittest.mock import patch
 
 from biodiscovery.core.context import archive_preview, context_limits, prepare_context
-from biodiscovery.core.model import request_messages
+from biodiscovery.core.model import model_limits, request_messages
 from biodiscovery.core.report import synthesis_context
 
 
@@ -106,6 +106,30 @@ class ResearchInputBudget(TestCase):
         self.assertEqual(preview["next_offset"], 363)
         self.assertTrue(preview["partial_result"])
 
+    def test_context_defaults_and_shell_overrides(self):
+        with patch.dict(os.environ, {}, clear=True):
+            self.assertEqual(model_limits()["context_tokens"], 256_000)
+            self.assertEqual(context_limits()["context_chars"], 1_048_576)
+        with patch.dict(os.environ, {"BDA_MODEL_CONTEXT_TOKENS": "90000", "BDA_CONTEXT_CHARS": "300000"}):
+            self.assertEqual(model_limits()["context_tokens"], 90_000)
+            self.assertEqual(context_limits()["context_chars"], 300_000)
+
+    def test_late_research_turn_fits_under_new_defaults(self):
+        batches = [exchange(i, [("load_skill", {}, {"body": "x" * 25_000})]) for i in range(1, 29)]
+        ctx = dict(phase="research", remaining_calls=2, history=[], evidence={}, research_notes=[])
+        diagnostics = {}
+        with patch.dict(os.environ, {}, clear=True):
+            _, active, omitted = prepare_context(
+                ctx, {"exchanges": batches}, [{"name": "load_skill"}],
+                context_limits()["context_chars"], model_limits()["context_tokens"], 8192,
+                configured=True, sync={}, diagnostics=diagnostics,
+            )
+        self.assertGreater(diagnostics["full_chars"], 524_288)
+        self.assertGreater(diagnostics["full_estimated_input_tokens"] + 8192, 131_072)
+        self.assertEqual(diagnostics["limits_hit"], [])
+        self.assertEqual(active, batches)
+        self.assertEqual(omitted, 0)
+
     def test_setting_can_be_enabled_and_disabled(self):
         for value in ("0", "32000"):
             with patch.dict(os.environ, {"BDA_RESEARCH_CONTEXT_SOFT_TOKENS": value}):
@@ -143,3 +167,116 @@ class SummaryPriority(TestCase):
         self.assertEqual(view["evidence"][0]["facts"], {"output": "estimate = 3"})
         self.assertTrue(view["evidence"][0]["partial_result"])
         self.assertLess(len(view["recent_feedback"]), 60)
+
+
+class StableResearchPrefix(TestCase):
+    def test_dynamic_research_state_follows_native_results(self):
+        context = dict(phase="research", goal="Check", research_budget=4, remaining_calls=4, history=[])
+        first = request_messages(context)
+        native = exchange(1, [("execute_r", {}, {"text": "result"})])
+        second = request_messages(dict(context, remaining_calls=3, evidence={"E01": {}},
+                                       guides={"example": {"operations": {"op": "x"}}}), [native])
+        self.assertEqual(first[0], second[0])
+        self.assertNotIn("remaining_calls", json.loads(first[0]["content"]))
+        self.assertEqual(second[-1]["content"][:-1], [native["replies"][0]["result"]])
+        self.assertEqual(json.loads(second[-1]["content"][-1]["text"])["remaining_calls"], 3)
+        self.assertEqual(len(native["replies"]), 1)
+        retry = request_messages(dict(context, request_feedback="Retry"))
+        self.assertEqual(retry[0], first[0])
+        self.assertEqual(json.loads(retry[1]["content"]), {"request_feedback": "Retry"})
+        summary = {"evidence": {"E01": {}}}
+        self.assertEqual(json.loads(request_messages(summary)[0]["content"]), summary)
+
+
+    def test_incremental_state_preserves_prefix_and_resynchronizes_on_clip(self):
+        note = dict(record_id="N01", version=1, kind="finding", text="Initial finding")
+        evidence = {"E01": {"execution_id": "X01"}}
+        guides = {"s": {"operations": {"op": "signature"}}}
+        objects = {"X01": {"operation": "op"}}
+        context = dict(phase="research", goal="Check", remaining_calls=9, history=[],
+                       research_notes=[note], evidence=evidence, guides=guides, objects=objects)
+        sync = {}
+
+        def send(active, **limits):
+            nonlocal sync
+            updated = {}
+            view, kept, omitted = prepare_context(
+                context, {"exchanges": active}, [{"name": "load_skill"}],
+                limits.get("chars", 500_000), 131_072, 4096, configured=True,
+                sync=sync, sync_update=updated,
+            )
+            sync = updated
+            messages = request_messages(view, kept)
+            block = messages[-1]["content"]
+            return messages, json.loads(block[-1]["text"] if isinstance(block, list) else block), omitted
+
+        first, state, _ = send([])
+        self.assertEqual(state["remaining_calls"], 9)
+        self.assertTrue(state["state_snapshot"])
+        a = exchange(1, [("load_skill", {}, {"body": "documentation " * 800})])
+        b = exchange(2, [("load_skill", {}, {"body": "small"})])
+        c = exchange(3, [("load_skill", {}, {"body": "smaller"})])
+        context["remaining_calls"] = 8
+        context["evidence"] = {**evidence, "E02": {"execution_id": "X02"}}
+        second, delta, _ = send([a])
+        self.assertEqual(second[:len(first)], first)
+        self.assertEqual(delta, {"remaining_calls": 8, "evidence": {"E02": {"execution_id": "X02"}}})
+        context["remaining_calls"] = 7
+        context["runtime_environment"] = {"version": "after lazy startup"}
+        context["research_notes"] = [{**note, "version": 2, "text": "Updated finding"}]
+        third, delta, _ = send([a, b])
+        self.assertEqual(third[:len(second)], second)
+        self.assertEqual(delta["research_notes"], context["research_notes"])
+        self.assertEqual(delta["runtime_environment"], context["runtime_environment"])
+        self.assertNotIn("guides", delta)
+        context["remaining_calls"] = 6
+        clipped, snapshot, omitted = send([a, b, c], chars=3500)
+        self.assertEqual(omitted, 1)
+        self.assertTrue(snapshot["state_snapshot"])
+        for key in ("research_notes", "evidence", "guides", "objects"):
+            self.assertEqual(snapshot[key], context[key])
+        self.assertEqual(clipped[-2]["content"], c["blocks"])
+        context["remaining_calls"] = 5
+        d = exchange(4, [("load_skill", {}, {"body": "another"})])
+        following, delta, omitted = send([a, b, c, d], chars=3500)
+        self.assertEqual(omitted, 1)
+        self.assertEqual(following[:len(clipped)], clipped)
+        self.assertEqual(delta, {"remaining_calls": 5})
+
+    def test_calibrated_estimate_keeps_realistic_75000_token_replay(self):
+        # 320K characters plus protocol and system text yields ~75K after
+        # calibration. Reserve enough output capacity to expose the old cut.
+        batches = [exchange(i, [("load_skill", {}, {"body": "x" * 12_800})])
+                   for i in range(1, 26)]
+        ctx = dict(phase="research", remaining_calls=10, history=[], research_notes=[], evidence={})
+        diagnostics = {}
+        view, kept, omitted = prepare_context(ctx, {"exchanges": batches}, [{"name": "load_skill"}],
+                                              1_000_000, 131_072, 24_000, configured=True,
+                                              sync={}, diagnostics=diagnostics)
+        self.assertIsNotNone(view)
+        self.assertEqual(kept, batches)
+        self.assertEqual(omitted, 0)
+        self.assertEqual(diagnostics["limits_hit"], [])
+        self.assertAlmostEqual(diagnostics["estimated_input_tokens"], 75_000, delta=4000)
+        uncalibrated = {}
+        prepare_context(ctx, {"exchanges": batches}, [{"name": "load_skill"}],
+                        1_000_000, 131_072, 24_000, configured=True, diagnostics=uncalibrated)
+        self.assertIn("tokens", uncalibrated["limits_hit"])
+
+    def test_wire_audit_and_snapshot_accept_split_research_state(self):
+        from pathlib import Path
+        from tempfile import TemporaryDirectory
+        from biodiscovery.core.model import append_model_trace
+
+        native = exchange(1, [("execute_r", {}, {"text": "result"})])
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            events = []
+            for turn in (2, 3):
+                event = dict(turn=turn, kind="request", payload=dict(system="research", tools=[],
+                    messages=request_messages(dict(phase="research", goal="audit", research_budget=4,
+                                                   remaining_calls=4-turn), [native])))
+                append_model_trace(root, event)
+                events.append(event)
+            self.assertEqual(events[0]["prompt_sha256"], events[1]["prompt_sha256"])
+            self.assertGreater(events[0]["request_bytes"]["history"], 0)

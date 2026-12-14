@@ -10,6 +10,7 @@ pseudobulk_seurat <- function(object, unit_col, group_col, cell_type_col = NULL,
     sc_input("The counts layer does not cover all selected cells; subset the object explicitly.")
   }
   result <- bda_pseudobulk(counts, md, fields)
+  result$feature_ids <- rownames(result$counts)
   result$aggregation <- list(group_by = fields, unit_col = unit_col, group_col = group_col,
                              cell_type_col = cell_type_col, covariates = covariates, assay = assay)
   result
@@ -78,7 +79,13 @@ fit_pseudobulk_edger <- function(aggregated, unit_col, group_col, target, refere
   }
   md <- md[colnames(counts), , drop = FALSE]
   fields <- c(unit_col, group_col, covariates)
-  if (anyDuplicated(fields) || !all(c(fields, names(strata)) %in% names(md)) ||
+  missing_fields <- setdiff(c(fields, names(strata)), names(md))
+  if (length(missing_fields)) {
+    sc_input(paste0("Missing aggregate metadata columns: ", paste(missing_fields, collapse = ", "),
+                    ". Available columns: ", paste(names(md), collapse = ", "),
+                    ". Pass the required covariates to pseudobulk_seurat() before fitting."))
+  }
+  if (anyDuplicated(fields) ||
       !is.list(strata) || (length(strata) && is.null(names(strata))) ||
       anyDuplicated(names(strata)) || !is.logical(paired) || length(paired) != 1L || is.na(paired) ||
       !is.logical(robust) || length(robust) != 1L || is.na(robust) ||
