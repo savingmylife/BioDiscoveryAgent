@@ -52,6 +52,10 @@ def archived_sources(reply, body, offered):
         if name == "read_artifact" and body.get("artifact_id"):
             names = [reply["call"]["input"]["name"]]
         images = [dict(tool="read_artifact", evidence_id=body["evidence_id"], name=filename) for filename in names]
+    elif name == "run_skill_sequence" and "read_artifact" in offered:
+        images = [dict(tool="read_artifact", evidence_id=step["evidence_ref"], name=image["name"])
+                  for step in body.get("steps", []) if step.get("evidence_ref")
+                  for image in step.get("attached_images", [])]
     return execution, images
 
 
@@ -60,21 +64,25 @@ def needs_replay(reply, offered):
     execution, images = archived_sources(reply, body, offered)
     if attachments and (len(images) != len(attachments) or any(block["type"] != "image" for block in attachments)):
         return True
-    if execution:
-        return False
     name = reply["call"]["name"]
-    if name in {"read_artifact", "read_memory", "read_notebook", "load_skill", "read_skill_resource"}:
-        return False
+    if reply["result"]["is_error"] and name in R_OUTPUT_TOOLS:
+        return True
     if isinstance(body, dict):
-        if name in R_OUTPUT_TOOLS and (
-            reply["result"]["is_error"] or any(key in body for key in ("facts", "text", "output", "evidence_id"))
-        ):
+        facts = body.get("facts", {})
+        steps = body.get("steps", []) if name == "run_skill_sequence" else []
+        if any(record.get("warning") or record.get("warnings") for record in (body, facts, *steps)):
             return True
-        if body.get("warning") or body.get("warnings"):
+        outputs = (facts.get("output"), body.get("text"), *(step.get("preview") for step in steps))
+        if any(isinstance(text, str) and re.search(r"(?im)^\s*(?:warnings?(?: messages?)?\s*:|警告)", text)
+               for text in outputs):
             return True
-    content = reply["result"]["content"]
-    text = content[0]["text"] if isinstance(content, list) and content else content
-    return isinstance(text, str) and re.search(r"\bwarn(?:ing|ings)\b|警告", text, re.I) is not None
+        if execution:
+            return False
+        if name == "run_skill_sequence" and "read_execution_output" in offered:
+            return not steps or any(not step.get("execution_id") for step in steps)
+        if name in R_OUTPUT_TOOLS and any(key in body for key in ("facts", "text", "output", "evidence_id")):
+            return True
+    return False
 
 
 def archive_preview(exchange, offered):
@@ -83,10 +91,21 @@ def archive_preview(exchange, offered):
     for reply in exchange["replies"]:
         body, attachments = reply_payload(reply)
         execution, images = archived_sources(reply, body, offered)
-        if needs_replay(reply, offered) or not (execution or images):
+        sequence = reply["call"]["name"] == "run_skill_sequence" and isinstance(body, dict) and body.get("steps")
+        if needs_replay(reply, offered) or not (execution or images or sequence):
             replies.append(reply)
             continue
         preview = dict(body)
+        if sequence:
+            preview["steps"] = []
+            for original in sequence:
+                step = {k: v for k, v in original.items() if k != "attached_images"}
+                if len(step.get("preview", "")) > 240 or step.get("preview_truncated"):
+                    step["preview"] = step["preview"][:240]
+                    step["preview_truncated"] = True
+                    step["output_preview"] = dict(tool="read_execution_output",
+                                                  execution_id=step["execution_id"], offset=0)
+                preview["steps"].append(step)
         if images and attachments:
             preview["images_in_archive"] = images
             preview.pop("attached_images", None)
@@ -117,13 +136,24 @@ def archive_preview(exchange, offered):
 
 
 def incremental_state(view, exchanges, sync, *, omitted=0, previews=()):
-    """Freeze sent blocks and synchronize again when a retained exchange is lost."""
+    """Keep sent state blocks unchanged and repair only state carried by evicted turns."""
     turns = {exchange.get("turn") for exchange in exchanges}
-    by_turn = {turn: deltas for turn, deltas in sync.get("by_turn", {}).items() if turn in turns}
-    snapshot = ("initial" not in sync or bool(sync.get("by_turn", {}).keys() - turns)
-                or omitted > sync.get("omitted", 0) or tuple(previews) != sync.get("previews", ()))
-    previous = {} if snapshot else sync["state"]
+    old_turns = sync.get("by_turn", {})
+    by_turn = {turn: deltas for turn, deltas in old_turns.items() if turn in turns}
+    snapshot = "initial" not in sync
     current = {key: view[key] for key in view if key in RESEARCH_STATE_KEYS}
+    previous = sync.get("state", {})
+    if old_turns.keys() - turns:
+        previous = {}
+        for entry in [sync["initial"], *sync.get("initial_followups", ()),
+                      *(delta for turn in sorted(by_turn) for delta in by_turn[turn])]:
+            for key, value in entry.items():
+                if key in {"evidence", "guides", "objects", "evidence_previews"}:
+                    previous.setdefault(key, {}).update(value)
+                elif key in {"research_notes", "history"}:
+                    previous.setdefault(key, []).extend(value)
+                else:
+                    previous[key] = value
     delta = {"remaining_calls": current["remaining_calls"]}
     for key, value in current.items():
         if key == "remaining_calls" or not value:
@@ -141,16 +171,16 @@ def incremental_state(view, exchanges, sync, *, omitted=0, previews=()):
     if snapshot:
         delta["state_snapshot"] = True
     initial = sync.get("initial", delta)
-    pending = delta if "initial" in sync else None
-    initial_followups = sync.get("initial_followups", [])
-    wire = {"initial": initial, "initial_followups": initial_followups, "by_turn": by_turn, "pending": pending}
+    static = sync.get("static", {key: val for key, val in view.items() if key not in RESEARCH_STATE_KEYS})
+    pending = None if snapshot else delta
+    followups = sync.get("initial_followups", [])
+    wire = dict(static=static, initial=initial, initial_followups=followups, by_turn=by_turn, pending=pending)
     if pending and exchanges:
         turn = exchanges[-1].get("turn")
         by_turn = {**by_turn, turn: [*by_turn.get(turn, ()), pending]}
-    if pending and not exchanges:
-        initial_followups = [*initial_followups, pending]
-    updated = dict(initial=initial, initial_followups=initial_followups, by_turn=by_turn, state=current,
-                   omitted=omitted, previews=tuple(previews))
+    elif pending:
+        followups = [*followups, pending]
+    updated = dict(static=static, initial=initial, initial_followups=followups, by_turn=by_turn, state=current)
     return {**view, "_wire_state": wire}, updated
 
 
@@ -164,6 +194,7 @@ def literature_index(content):
 
 
 def compact_literature(exchange, passage_budget=0):
+    """Produce an explicit index view of a literature exchange without changing the source."""
     replies = []
     remaining = passage_budget
     for reply in exchange["replies"]:
@@ -183,19 +214,25 @@ def compact_literature(exchange, passage_budget=0):
 
 def prepare_context(context, state, tools, char_limit, token_limit, output_tokens, *, configured, project=None,
                     diagnostics=None, soft_tokens=0, evidence_previews=None, sync=None, sync_update=None):
-    """Fit whole recent exchanges and keep a read-only index of archived evidence."""
+    """Fit a replay window without editing the checkpoint or re-expanding evicted content."""
     exchanges = state.get("exchanges", []) if configured else []
     if not configured and (last := state.get("last")):
         replies = last if isinstance(last, list) else [last]
         exchanges = [dict(blocks=[reply["call"] for reply in replies], replies=replies)]
-    if exchanges:
-        exchanges = [compact_literature(exchange) for exchange in exchanges[:-1]] + [
-            compact_literature(exchanges[-1], passage_budget=5000)]
     offered = {tool["name"] for tool in tools}
-    soft_tokens = soft_tokens if configured else 0
+    soft_tokens = research_soft_limit(token_limit, soft_tokens) if configured else 0
+    previous_previews = (sync or {}).get("preview_turns", ())
+    dropped = set((sync or {}).get("dropped_turns", ()))
+    all_exchanges = exchanges
+    originals = [exchange for exchange in exchanges if exchange.get("turn") not in dropped]
+    exchanges = [archive_preview(exchange, offered) if exchange.get("turn") in previous_previews else exchange
+                 for exchange in originals]
     evidence_previews = evidence_previews or {}
+    recent_r_indices = {i for i in range(max(0, len(exchanges) - 2), len(exchanges))
+                        if any(reply["call"]["name"] in R_EXECUTION_TOOLS for reply in exchanges[i]["replies"])}
     required = {i: exchange for i, exchange in enumerate(exchanges)
-                if not configured or any(needs_replay(reply, offered) for reply in exchange["replies"])}
+                if not configured or i in recent_r_indices
+                or any(needs_replay(reply, offered) for reply in exchange["replies"])}
     system = research_prompt() if configured else ""
     wire_cache = {}
     text_scale = V5_TEXT_TOKEN_SCALE if sync is not None else 1
@@ -220,9 +257,14 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
     def outbound(public, selected):
         if sync is None:
             return public, None
-        previews = [i for i, exchange in selected.items() if exchange is not exchanges[i]]
-        return incremental_state(public, [exchange for _, exchange in sorted(selected.items())],
-                                 sync, omitted=len(exchanges) - len(selected), previews=sorted(previews))
+        active = [exchange for _, exchange in sorted(selected.items())]
+        public, updated = incremental_state(public, active, sync)
+        updated["preview_turns"] = [exchange.get("turn") for i, exchange in selected.items()
+                                    if exchange is not originals[i]]
+        updated["dropped_turns"] = sorted(dropped | {
+            exchange["turn"] for i, exchange in enumerate(originals) if i not in selected and "turn" in exchange
+        })
+        return public, updated
 
     def measure(view, selected):
         measured = [wire(exchange) for _, exchange in sorted(selected.items())]
@@ -258,7 +300,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                                          if key not in visible}
             if not view["evidence_previews"]:
                 view.pop("evidence_previews")
-        if omitted := len(exchanges) - len(selected):
+        if omitted := len(all_exchanges) - len(selected):
             view["omitted_tool_exchanges"] = omitted
         return view
 
@@ -318,8 +360,8 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
             diagnostics.update(char_limit=char_limit, token_limit=token_limit, reserved_output_tokens=output_tokens,
                                full_chars=chars, full_estimated_input_tokens=tokens, text_token_scale=text_scale,
                                sent_chars=final_chars, estimated_input_tokens=final_tokens,
-                               limits_hit=limits_hit, total_exchanges=len(exchanges), retained_exchanges=len(selected),
-                               omitted_exchanges=len(exchanges) - len(selected), previewed_exchanges=list(previews),
+                               limits_hit=limits_hit, total_exchanges=len(all_exchanges), retained_exchanges=len(selected),
+                               omitted_exchanges=len(all_exchanges) - len(selected), previewed_exchanges=list(previews),
                                omitted_records=view.get("omitted_records", {}) if view else {},
                                omission_reason=failure or ("request_budget" if limits_hit else
                                                            "soft_input_target" if soft_hit else None),
@@ -333,7 +375,7 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
             if sync_update is not None:
                 sync_update.update(deepcopy(updated))
             view = {**view, "_wire_state": public["_wire_state"]}
-        return view, retained, len(exchanges) - len(selected)
+        return view, retained, len(all_exchanges) - len(selected)
 
     if not limits_hit and not soft_hit:
         return finish(full, complete)
@@ -345,14 +387,6 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         latest = len(exchanges) - 1
         selected[latest] = exchanges[latest]
         base = fit_seed(selected)
-        if base is None:
-            selected[latest] = archive_preview(exchanges[latest], offered)
-            base = fit_seed(selected)
-            if base is None:
-                selected[latest] = compact_literature(selected[latest])
-                base = fit_seed(selected)
-            if base is not None and selected[latest] != exchanges[latest]:
-                previews.append(latest + 1)
         if base is None and exchanges[latest]["replies"] and any(
             block["type"] in THINKING_BLOCK_TYPES for block in exchanges[latest]["blocks"]
         ):
@@ -384,11 +418,6 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
             candidate = {**selected, i: exchanges[i]}
             if fits(view_for(base, candidate), candidate):
                 selected = candidate
-            else:
-                candidate[i] = archive_preview(exchanges[i], offered)
-                if candidate[i] != exchanges[i] and fits(view_for(base, candidate), candidate):
-                    selected = candidate
-                    previews.append(i + 1)
 
         notes = base["research_notes"]
         for i in reversed(range(1, len(notes))):
@@ -429,15 +458,11 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
         candidate = {**selected, i: exchanges[i]}
         if fits_history(candidate):
             selected = candidate
-        elif limits_hit:
+        else:
             candidate[i] = archive_preview(exchanges[i], offered)
             if candidate[i] != exchanges[i] and fits_history(candidate):
                 selected = candidate
                 previews.append(i + 1)
-            elif i != recent_r:
-                break
-        elif i != recent_r:
-            break
 
     return finish(view_for(base, selected), selected, previews=previews)
 
@@ -496,6 +521,10 @@ def memory_summary(record, run_id, excerpt_limit):
     return entry
 
 
+def research_soft_limit(token_limit, configured_limit=0):
+    return configured_limit or min(48_000, max(1, int(token_limit * 0.4)))
+
+
 def context_limits():
     defaults = dict(context_chars=1048576, output_chars=24000, skill_chars=16000,
                     page_rows=250, memory_page_records=25)
@@ -505,17 +534,20 @@ def context_limits():
     limits["research_context_soft_tokens"] = int(os.getenv("BDA_RESEARCH_CONTEXT_SOFT_TOKENS", "0"))
     if limits["research_context_soft_tokens"] < 0:
         raise ValueError("BDA_RESEARCH_CONTEXT_SOFT_TOKENS must be nonnegative")
+    limits["research_context_soft_tokens"] = research_soft_limit(
+        int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "256000")), limits["research_context_soft_tokens"])
     return limits
 
 
 class ResearchContext:
-    def __init__(self, manifest, runtime, skills, memory, short_reference, artifact_refs):
+    def __init__(self, manifest, runtime, skills, memory, short_reference, artifact_refs, *, skill_index=None):
         self.manifest, self.runtime, self.skills, self.memory = manifest, runtime, skills, memory
         self.run_id = manifest["run_id"]
         self.reserved = manifest.get("finalization_budget", 0)
         self.page_size = manifest["context_limits"]["output_chars"]
         self.short_reference, self.artifact_refs = short_reference, artifact_refs
         self.environment = ScientificEnvironment(runtime, skills)
+        self.skill_index = skill_index
 
     def recent_notes(self):
         filters = dict(kind="research_note", status="active")
@@ -594,7 +626,8 @@ class ResearchContext:
                        limits=manifest["limits"],
                        runtime=dict(language="R", mode=runtime.mode, kernel=manifest["kernel"]))
         if skills is not None:
-            context.update(skill_index=skills.index, guides=state["loaded"])
+            context.update(skill_index=self.skill_index if self.skill_index is not None else skills.index,
+                           guides=state["loaded"])
         if runtime.mode != "trusted":
             context["r_session"] = {
                 "obj": "The Seurat object is bound in the persistent R session.",

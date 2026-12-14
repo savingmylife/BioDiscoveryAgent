@@ -198,9 +198,26 @@ DESIGN_FIELDS = {
 }
 
 
+def pseudobulk_within_unit_or_stratum(arguments, declared_group):
+    group = arguments.get("group_col")
+    if not isinstance(group, str) or not group.strip():
+        return False
+    # The R fit validates the metadata column and exactly one aggregate per side of each pair.
+    if arguments.get("paired") is True:
+        return True
+    strata = arguments.get("strata")
+    level = strata.get(declared_group) if isinstance(strata, dict) else None
+    if isinstance(level, list) and len(level) == 1:
+        level = level[0]
+    return isinstance(level, str) and bool(level.strip())
+
+
 def validate_design(operation, arguments, design):
     for argument, declared in DESIGN_FIELDS.get(operation, {}).items():
         if declared in design and arguments.get(argument) != design[declared]:
+            if (operation == "single-cell-pseudobulk/scripts/pseudobulk.R::fit_pseudobulk_edger"
+                    and argument == "group_col" and pseudobulk_within_unit_or_stratum(arguments, design[declared])):
+                continue
             raise ValueError(
                 f"{argument} must match the study design's {declared} ({design[declared]}). "
                 "Use the declared biological units and grouping column."

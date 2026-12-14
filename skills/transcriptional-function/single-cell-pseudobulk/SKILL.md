@@ -55,6 +55,15 @@ time. It uses filterByExpr, TMM normalization and a quasi-likelihood F-test. Set
 `paired = TRUE` only for complete within-unit pairs. Supply any intended covariates
 to both steps. Invalid designs raise an error before fitting.
 
+Use the declared biological unit for both aggregation and fitting. For a condition contrast
+such as tumor versus normal within one subtype, aggregate by donor, condition and subtype,
+then fix the subtype in `strata` and contrast the condition column. For a within-condition
+comparison, use the same aggregates, fix the condition (for example `strata = list(region = "border")`),
+set `group_col = "Cell_subtype"` and `paired = TRUE`, and contrast states such as
+`SPP1+B` versus `Anti-inflammatory`. Check that each included donor has one aggregate
+per state. Use all tested genes for ranking and follow up with `gene-set-enrichment`
+or `transcription-factor-activity` while retaining the donor and condition labels.
+
 The fit keeps its design, metadata, fitted/test objects, tested-gene universe
 and complete results. Positive `logFC` means target above reference. `logCPM`
 is average log2 counts per million; `PValue` and BH `FDR` belong to the specified

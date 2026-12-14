@@ -155,6 +155,20 @@ class StructuredSkills(TestCase):
             validate_design(operation, dict(unit_col="sample", group_col="condition"), design)
         validate_design(operation, dict(unit_col="donor", group_col="condition"), design)
 
+    def test_pseudobulk_allows_state_contrast_without_relaxing_unit_guard(self):
+        from biodiscovery.core.skill_calls import validate_design
+
+        operation = "single-cell-pseudobulk/scripts/pseudobulk.R::fit_pseudobulk_edger"
+        design = dict(unit_field="donor_id", group_field="region")
+        args = dict(unit_col="donor_id", group_col="Cell_subtype")
+        validate_design(operation, dict(args, strata={"region": "border"}, paired=True), design)
+        validate_design(operation, dict(args, strata={"region": ["border"]}), design)
+        validate_design(operation, dict(args, paired=True), design)
+        with self.assertRaisesRegex(ValueError, "group_field"):
+            validate_design(operation, dict(args, strata={"region": ["border", "core"]}), design)
+        with self.assertRaisesRegex(ValueError, "unit_field"):
+            validate_design(operation, dict(args, unit_col="cell_id", paired=True), design)
+
     def test_sequence_rejects_forward_references_and_duplicate_ids(self):
         from biodiscovery.core.skill_calls import bind_sequence_references, validate_sequence
 

@@ -66,6 +66,17 @@ stopifnot(grepl("Missing aggregate metadata columns: sex", missing, fixed = TRUE
 check_table(pseudobulk_genes(fit), "gene logFC logCPM F PValue FDR")
 check_table(pseudobulk_expression(fit, "g1")$table, "gene aggregate_id unit group value")
 stopifnot(fit$table$logFC[match("g1", fit$table$gene)] > 0)
+# Contrast two states within one condition using one aggregate per donor and state.
+paired_obj <- obj
+paired_obj$donor_id <- obj$unit
+paired_obj$region <- ifelse(obj$condition == "baseline", "border", "core")
+paired_obj$Cell_subtype <- ifelse(obj$celltype == "Alpha", "SPP1+B", "Anti-inflammatory")
+paired_pb <- pseudobulk_seurat(paired_obj, "donor_id", "region", "Cell_subtype")
+paired_fit <- fit_pseudobulk_edger(paired_pb, "donor_id", "Cell_subtype", target = "SPP1+B",
+                                   reference = "Anti-inflammatory", strata = list(region = "border"), paired = TRUE)
+stopifnot(paired_fit$paired, all(paired_fit$metadata$region == "border"),
+          all(paired_fit$units == 4L), ncol(paired_fit$design) == 5L, nrow(paired_fit$table) > 1L,
+          all(table(paired_fit$metadata$donor_id, paired_fit$metadata$Cell_subtype) == 1L))
 pb_sparse <- pb
 pb_sparse$counts[] <- 0
 for (i in seq_len(ncol(pb_sparse$counts))) pb_sparse$counts[i, i] <- 1

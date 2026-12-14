@@ -45,6 +45,17 @@ class Skills:
             self.paths[name] = path
             self.index[name] = meta["description"]
 
+    def operation_index(self, declarations):
+        """Advertise a few documented entry points per Skill, keyed by callable operation ID."""
+        index = {}
+        for name, description in self.index.items():
+            signatures = declarations.get(name, {})
+            core = sorted(signatures, key=lambda op: op.split("::", 1)[1].startswith(
+                ("plot_", "inspect_", "read_", "save_", "list_")))
+            index[name] = dict(description=description, operations={
+                op: signatures[op] for op in core[:3]})
+        return index
+
     def resources(self, name):
         root = self.paths[name].parent
         files = []

@@ -141,6 +141,34 @@ class RunReliability(TestCase):
                + "results\n\n\n| data | 3 |\n")
         self.assertEqual(strip_progress(raw), "results\n\n| data | 3 |\n")
 
+    def test_initial_skill_index_supports_direct_native_execution(self):
+        import subprocess
+
+        class Driver:
+            name = "offline-index"
+
+            def turn(self, context, tools, previous):
+                entry = context["skill_index"]["cell-composition"]
+                operation = "cell-composition/scripts/composition.R::cell_composition"
+                assert "group_col" in entry["operations"][operation]
+                assert not context["guides"]
+                return dict(type="tool_use", id="first", name="run_skill", input=dict(
+                    operation=operation, purpose="Compute proportions",
+                    arguments=dict(object={"$ref": "obj"}, group_col="condition",
+                                   cell_type_col="celltype", sample_col="unit"))), None
+
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            dataset = root / "fixture.rds"
+            subprocess.run(["Rscript", "scripts/make_harness_fixture.R", str(dataset)], check=True)
+            report = run_study(dataset, root / "run", "Offline Skill index",
+                               {"unit_field": "unit", "group_field": "condition"}, Driver(), budget=1)
+            if report.get("error_type") == "StartupError":
+                self.skipTest(report["reason"])
+            self.assertEqual(len(report["evidence"]), 1, report["reason"])
+            rows = (root / "run" / "tool_calls.jsonl").read_text().splitlines()
+            self.assertEqual([json.loads(row)["call"]["name"] for row in rows], ["run_skill"])
+
     def test_skill_guides_preflight_images_and_custom_inputs(self):
         import subprocess
 
@@ -184,8 +212,8 @@ class RunReliability(TestCase):
                     ("run_skill", dict(operation=self.composition, purpose="Rejected dependency",
                                        arguments=comp["arguments"], dependencies=["../bad.R"])),
                     ("run_skill_sequence", dict(steps=[comp, {**plot, "dependencies": ["../bad.R"]}])),
-                    ("finish", dict(status="COMPLETED", outcome="DESCRIPTIVE", interpretation="E01",
-                                    limitations="Fixture", unresolved_questions=[], evidence=["E01"])),
+                    ("finish", dict(status="COMPLETED", outcome="DESCRIPTIVE", interpretation="E04",
+                                    limitations="Fixture", unresolved_questions=[], evidence=["E04"])),
                 ]
                 name, args = actions[self.index - 1]
                 return dict(type="tool_use", id=f"c{self.index}", name=name, input=args), None
@@ -232,6 +260,9 @@ class RunReliability(TestCase):
             if report.get("error_type") == "StartupError":
                 self.skipTest(report["reason"])
             self.assertEqual(report["status"], "COMPLETED", report["reason"])
+            cited = report["conclusion"]["evidence"]
+            self.assertEqual(len(cited), 1)
+            self.assertEqual(report["evidence"][cited[0]]["provenance"]["path"], "custom_r")
             with sqlite3.connect(root / "run" / "memory.sqlite") as database:
                 outputs = database.execute(
                     "SELECT json_extract(body, '$.content.facts.output') FROM records WHERE kind='evidence'"

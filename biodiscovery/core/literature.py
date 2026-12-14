@@ -29,15 +29,16 @@ def pace_ncbi(has_key):
         _NCBI_LAST_REQUEST = monotonic()
 
 
-SEARCH = schema("search_literature", "Send public scientific terms only to public literature services. Returns abstract pages.",
+SEARCH = schema("search_literature", "Search public literature using only 2–4 core English biological terms per query. Returns abstract pages.",
                 dict(query={**TEXT, "maxLength": 500}, purpose=TEXT,
                      limit=dict(type="integer", minimum=1, maximum=5)), optional=("limit",))
-READ_PAPER = schema("read_literature", "Use a returned paper_id. Default abstract, section=contents lists OA sections, then use section ID.",
-                    dict(paper_id=TEXT, purpose=TEXT, section=TEXT, offset=PAGE), optional=("section", "offset"))
+READ_PAPER = schema("read_literature", "Use a returned paper_id. The default is the abstract. Use section=contents to find Results, Figures & Tables, then read a returned section ID.",
+                    dict(paper_id=TEXT, purpose=TEXT, section={"anyOf": [TEXT, {"type": "null"}]}, offset=PAGE), optional=("section", "offset"))
 
 
 def fetch(path, *, audit=None, service="Europe PMC", base=BASE, **params):
-    for attempt, read_timeout in enumerate((12, 20), 1):
+    timeouts = (6, 8) if service == "Europe PMC" else (12, 20)
+    for attempt, read_timeout in enumerate(timeouts, 1):
         if base == NCBI:
             pace_ncbi(bool(params.get("api_key")))
         started = monotonic()
@@ -92,7 +93,7 @@ def fetch(path, *, audit=None, service="Europe PMC", base=BASE, **params):
             if status == 429:
                 retry_after = exc.response.headers.get("Retry-After", "") if isinstance(exc, httpx.HTTPStatusError) else ""
                 delay = int(retry_after) if retry_after.isascii() and retry_after.isdigit() and len(retry_after) <= 6 else 1
-                if delay > 20:
+                if delay > (1 if service == "Europe PMC" else 20):
                     raise ValueError(f"{service} rate limit exceeded") from exc
                 sleep(max(1, delay))
         except ValueError as exc:
@@ -283,14 +284,44 @@ def citation(source):
     location = source.get("heading", source["section"])
     if "start" in source:
         location += f" [{source['start']}, {source['end']})"
+    query = escape(source["query"])
+    if broadened := source.get("broadened_query"):
+        query += f" → {escape(broadened)}"
     return (f"- [文献来源]({source['url']}) · {escape(source['title'])} · {escape(identifiers)}  \n"
             f"  {escape(location)} · {source.get('content_provider', source.get('provider', 'Europe PMC'))} · {source['fetched_at']}  \n"
-            f"  检索词 {escape(source['query'])} · {source['searched_at']}")
+            f"  检索词 {query} · {source['searched_at']}")
+
+
+
+_QUERY_MODIFIERS = re.compile(
+    r"\b(?:tumou?r[ -]+microenvironment|single[ -]+cell|scrna[ -]?seq|transcriptomics|analysis|"
+    r"positive|associated|cells?|and|or|not)\b", re.I)
+
+
+def broaden_query(query):
+    plain = re.sub(r"\[[^\]]+\]", " ", query)
+    tokens = re.compile(r"[A-Za-z0-9]+(?:[-/][A-Za-z0-9]+)*")
+    words = tokens.findall(plain)
+    if sum(w.lower() not in {"and", "or", "not"} for w in words) <= 4:
+        return None
+    core = []
+    seen = set()
+    for term in tokens.findall(_QUERY_MODIFIERS.sub(" ", plain)):
+        if term.lower() not in seen:
+            seen.add(term.lower())
+            core.append(term)
+        if len(core) == 3:
+            break
+    return " ".join(core) if core else None
+
+def literature_passage_budget(output_chars):
+    """Bound text before creating source IDs and continuation offsets."""
+    return min(3600, output_chars)
 
 
 class Literature:
     def __init__(self, budget):
-        self.budget = min(5000, budget)
+        self.budget = literature_passage_budget(budget)
         self.audit = []
         request = partial(fetch, audit=self.audit)
         self.backup_search = partial(search, request=request)
@@ -310,15 +341,32 @@ class Literature:
                                   detail="Literature provider could not supply usable content")
 
     def find(self, query, limit):
+        effective_query = query
+        primary_empty = False
         start = len(self.audit)
         try:
             results = self.ncbi.search(query, limit)
-        except Exception as exc:
-            self.note_failure(start, exc)
-        else:
             if results:
                 return results
-        return [(canonical(meta), text) for meta, text in self.backup_search(query, limit)]
+            primary_empty = True
+            if shorter := broaden_query(query):
+                effective_query = shorter
+                results = self.ncbi.search(shorter, limit)
+                if results:
+                    return [(dict(meta, query=query, broadened_query=shorter), text)
+                            for meta, text in results]
+        except Exception as exc:
+            self.note_failure(start, exc)
+        start = len(self.audit)
+        try:
+            rows = self.backup_search(effective_query, limit)
+        except Exception as exc:
+            self.note_failure(start, exc)
+            if primary_empty:
+                return []
+            raise
+        return [(dict(canonical(meta), query=query, broadened_query=effective_query)
+                 if effective_query != query else canonical(meta), text) for meta, text in rows]
 
     def find_ids(self, pmid, doi):
         start = len(self.audit)
@@ -349,7 +397,8 @@ class Literature:
             return
         meta = canonical({k: v for k, v in row.items() if k not in {
             "paper_id", "source_id", "section", "contents", "passage", "start", "end",
-            "next_offset", "fetched_at", "content_provider", "heading", "unavailable"}})
+            "next_offset", "fetched_at", "content_provider", "heading", "unavailable",
+            "fulltext_available", "next_step_hint"}})
         if not {"source", "id", "searched_at"} <= meta.keys():
             return
         abstract = (row["passage"] if row.get("section") == "abstract" and row.get("start") == 0
@@ -367,7 +416,8 @@ class Literature:
         if paper in self.papers:
             prior, prior_abstract = self.papers[paper]
             for key, value in prior.items():
-                meta.setdefault(key, value)
+                if key != "broadened_query":
+                    meta.setdefault(key, value)
             if prior_abstract:
                 abstract = prior_abstract
                 for key in ("abstract_provider", "abstract_fetched_at"):
@@ -382,6 +432,9 @@ class Literature:
         result = dict(meta, paper_id=paper, section=section,
                       fetched_at=meta.get("abstract_fetched_at", meta["searched_at"]),
                       content_provider=meta.get("abstract_provider", meta.get("provider")))
+        if section == "abstract" and re.fullmatch(r"PMC[0-9]+", meta.get("pmcid", "")):
+            result.update(fulltext_available=True, next_step_hint=(
+                "Call read_literature with section='contents' to inspect Results, Figures & Tables."))
         if section == "abstract" and content is None and meta.get("pmid"):
             if meta.get("abstract_provider") != "Europe PMC":
                 rows = self.search(f'{meta["pmid"]}[uid]', 1)
@@ -468,5 +521,7 @@ class Literature:
                 size = min(1200, max(0, (budget - sum(len(row.get("passage", "")) for row in results))
                                               // (limit - len(results))))
                 results.append(self.page(paper, "abstract", 0, size))
+            if not results:
+                return dict(results=[], query=query, hint="No matches found. Retry with 2-4 core English biological terms.")
             return dict(results=results)
-        return self.page(args["paper_id"], args.get("section", "abstract"), args.get("offset", 0), budget)
+        return self.page(args["paper_id"], args.get("section") or "abstract", args.get("offset", 0), budget)

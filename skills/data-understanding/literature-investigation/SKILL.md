@@ -3,12 +3,12 @@ name: literature-investigation
 description: Decide when external evidence changes a hypothesis, compare competing explanations and audit novelty with public literature databases.
 ---
 
-Start with a decision. Which plausible answer would change the next analysis or the wording of a claim? Reuse relevant L notes first. Stop when another search would leave the decision unchanged.
+Search during exploration when a key state, contradictory finding, or technical confounder could change the next analysis. Start with a decision and reuse relevant L notes. Stop when another search would leave the decision unchanged.
 
-Combine public names for the phenomenon, population and measurement. Group synonyms with OR and intersect concepts with AND. Broaden one constraint if sparse. Look for null results, alternative mechanisms and measurement artifacts. Check primary work behind reviews and avoid counting overlapping cohorts twice. Never transmit private data.
+Use 2–4 core English biological terms per query. Broaden one term if sparse. Look for null results, alternative mechanisms, and measurement artifacts. Check primary work behind reviews and avoid counting overlapping cohorts twice. Send only public information.
 
-Use search_literature for screening. Pass a returned paper_id to read_literature with section=contents for an open article. Select a returned section number and continue with next_offset if needed. Check design, biological unit, controls, effect direction, uncertainty and generalizability. An abstract may omit exclusions or subgroup definitions. Do not attribute unread results or assume an inaccessible study was negative.
+Screen abstracts with `search_literature`. For a relevant paper with a PMCID, pass its `paper_id` to `read_literature` with `section="contents"`. Read relevant Results and Figures & Tables pages and follow `next_offset` as needed. Check design, biological unit, controls, effect direction, and uncertainty.
 
-Save a decision-relevant finding, method, contradiction or gap with write_research_notes. Give one returned source_id per extraction, kind, text with a precise locator, basis (reported or inference) and impact describing the changed decision or discriminating prediction. Separate a reported result from extrapolation. After receiving L IDs, use evidence_ids to link L and E in a comparison note.
+Extract reported upstream TFs, downstream target sets, or technical confounder diagnostics. Translate a finding into a discriminating prediction and run a relevant R test on the current dataset, such as donor-aware TF activity, enrichment, gene-set scoring, or a contamination diagnostic. Save the finding with `source_id`, locator and basis, and put the concrete next R action in `impact`. Link L and E IDs in a separate comparison note after the test.
 
 For novelty compare the closest prior designs, settings and endpoints. State the narrow difference, search coverage, date and residual uncertainty. A search miss cannot establish priority. Verify citations against the retrieved pages and qualify any unresolved conflict.

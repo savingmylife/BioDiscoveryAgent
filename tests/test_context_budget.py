@@ -48,12 +48,15 @@ class ResearchInputBudget(TestCase):
         view, active, _ = prepare_context(context, {"exchanges": exchanges}, tools, 500_000, 160_000, 8192,
                                           configured=True, soft_tokens=20_000, evidence_previews=previews,
                                           diagnostics=diagnostics)
-        self.assertEqual(active, [analysis, reread, environment])
+        self.assertEqual([item["turn"] for item in active], [1, 3, 4, 5])
+        old = json.loads(active[0]["replies"][0]["result"]["content"])
+        self.assertEqual(old["facts"]["output"], ("old statistic " * 3500)[:240])
+        self.assertEqual(old["output_preview"]["execution_id"], "X01")
         self.assertEqual(view["goal"], context["goal"])
         self.assertEqual(view["design"], context["design"])
         self.assertEqual(view["research_notes"], context["research_notes"])
-        self.assertEqual(view["evidence_previews"], {"E01": previews["E01"]})
-        self.assertEqual(view["history"][0]["execution_id"], "X01")
+        self.assertNotIn("evidence_previews", view)
+        self.assertEqual(view["history"], [])
         self.assertEqual(diagnostics["limits_hit"], [])
         self.assertTrue(diagnostics["soft_input_target_hit"])
         self.assertLessEqual(diagnostics["estimated_input_tokens"], 20_000)
@@ -62,7 +65,7 @@ class ResearchInputBudget(TestCase):
         self.assertEqual([block["id"] for block in messages[-2]["content"][1:]],
                          [block["tool_use_id"] for block in messages[-1]["content"]])
         _, disabled, _ = prepare_context(context, {"exchanges": exchanges}, tools, 500_000, 160_000, 8192,
-                                         configured=True, soft_tokens=0)
+                                         configured=True, soft_tokens=150_000)
         self.assertEqual(disabled, exchanges)
         self.assertEqual(exchanges, original)
 
@@ -127,13 +130,15 @@ class ResearchInputBudget(TestCase):
         self.assertGreater(diagnostics["full_chars"], 524_288)
         self.assertGreater(diagnostics["full_estimated_input_tokens"] + 8192, 131_072)
         self.assertEqual(diagnostics["limits_hit"], [])
-        self.assertEqual(active, batches)
-        self.assertEqual(omitted, 0)
+        self.assertLess(len(active), len(batches))
+        self.assertGreater(omitted, 0)
+        self.assertLessEqual(diagnostics["estimated_input_tokens"], 48_000)
 
-    def test_setting_can_be_enabled_and_disabled(self):
-        for value in ("0", "32000"):
-            with patch.dict(os.environ, {"BDA_RESEARCH_CONTEXT_SOFT_TOKENS": value}):
-                self.assertEqual(context_limits()["research_context_soft_tokens"], int(value))
+    def test_setting_defaults_to_a_ratio_and_accepts_override(self):
+        for value, expected in (("0", 36_000), ("32000", 32_000)):
+            with patch.dict(os.environ, {"BDA_RESEARCH_CONTEXT_SOFT_TOKENS": value,
+                                        "BDA_MODEL_CONTEXT_TOKENS": "90000"}):
+                self.assertEqual(context_limits()["research_context_soft_tokens"], expected)
         with patch.dict(os.environ, {"BDA_RESEARCH_CONTEXT_SOFT_TOKENS": "-1"}):
             with self.assertRaisesRegex(ValueError, "nonnegative"):
                 context_limits()
@@ -188,7 +193,7 @@ class StableResearchPrefix(TestCase):
         self.assertEqual(json.loads(request_messages(summary)[0]["content"]), summary)
 
 
-    def test_incremental_state_preserves_prefix_and_resynchronizes_on_clip(self):
+    def test_incremental_state_preserves_prefix_without_repeating_guides_on_clip(self):
         note = dict(record_id="N01", version=1, kind="finding", text="Initial finding")
         evidence = {"E01": {"execution_id": "X01"}}
         guides = {"s": {"operations": {"op": "signature"}}}
@@ -232,9 +237,11 @@ class StableResearchPrefix(TestCase):
         context["remaining_calls"] = 6
         clipped, snapshot, omitted = send([a, b, c], chars=3500)
         self.assertEqual(omitted, 1)
-        self.assertTrue(snapshot["state_snapshot"])
-        for key in ("research_notes", "evidence", "guides", "objects"):
-            self.assertEqual(snapshot[key], context[key])
+        self.assertNotIn("state_snapshot", snapshot)
+        self.assertNotIn("guides", snapshot)
+        self.assertNotIn("objects", snapshot)
+        self.assertEqual(snapshot["evidence"], {"E02": context["evidence"]["E02"]})
+        self.assertEqual(snapshot["omitted_tool_exchanges"], 1)
         self.assertEqual(clipped[-2]["content"], c["blocks"])
         context["remaining_calls"] = 5
         d = exchange(4, [("load_skill", {}, {"body": "another"})])
@@ -242,6 +249,48 @@ class StableResearchPrefix(TestCase):
         self.assertEqual(omitted, 1)
         self.assertEqual(following[:len(clipped)], clipped)
         self.assertEqual(delta, {"remaining_calls": 5})
+
+    def test_literature_prefix_stays_byte_stable_as_new_turns_arrive(self):
+        ctx = dict(phase="research", goal="Test", remaining_calls=8, history=[],
+                   evidence={}, research_notes=[])
+        lit = exchange(1, [("read_literature", {}, dict(
+            passage="source passage", paper_id="p", source_id="s", section="1", next_offset=14))])
+        calls = [lit, exchange(2, [("write_research_notes", {}, {"record_id": "L01"})])]
+        sync = {}
+        sent = []
+        for i in (1, 2):
+            updated = {}
+            view, active, _ = prepare_context(dict(ctx, remaining_calls=8-i),
+                {"exchanges": calls[:i]}, [], 500_000, 100_000, 1024,
+                configured=True, sync=sync, sync_update=updated)
+            sent.append(request_messages(view, active))
+            sync = updated
+        self.assertEqual(json.dumps(sent[0], ensure_ascii=False),
+                         json.dumps(sent[1][:len(sent[0])], ensure_ascii=False))
+        self.assertIn("source passage", json.dumps(sent[1]))
+
+    def test_soft_window_compacts_archived_success_but_retains_error_warning_and_recent(self):
+        def result(turn, **facts):
+            return exchange(turn, [("execute_r", {}, dict(execution_id=f"X{turn:02d}", cell_id=f"cell-{turn}",
+                evidence_id=f"E{turn:02d}", facts=dict(output="x" * 16000, **facts)))])
+        early, error, warning, fresh, latest = result(1), result(2), result(3, warnings=["Warning"]), result(4), result(5)
+        error["replies"][0]["result"]["is_error"] = True
+        source = [early, error, warning, fresh, latest]
+        original = deepcopy(source)
+        ctx = dict(phase="research", remaining_calls=5, history=[], evidence={}, research_notes=[])
+        sync = {}
+        tools = [{"name": "read_execution_output"}]
+        view, active, _ = prepare_context(ctx, {"exchanges": source}, tools, 400_000, 100_000, 2048,
+                                           configured=True, soft_tokens=18_000, sync={}, sync_update=sync)
+        self.assertEqual(active[1:], source[1:])
+        preview = json.loads(active[0]["replies"][0]["result"]["content"])
+        self.assertEqual(preview["evidence_id"], "E01")
+        self.assertEqual(len(preview["facts"]["output"]), 240)
+        self.assertEqual(preview["output_preview"]["execution_id"], "X01")
+        self.assertEqual(source, original)
+        _, later, _ = prepare_context(ctx, {"exchanges": source}, tools, 400_000, 100_000, 2048,
+                                       configured=True, soft_tokens=50_000, sync=sync)
+        self.assertEqual(later, active)
 
     def test_calibrated_estimate_keeps_realistic_75000_token_replay(self):
         # 320K characters plus protocol and system text yields ~75K after
@@ -252,7 +301,7 @@ class StableResearchPrefix(TestCase):
         diagnostics = {}
         view, kept, omitted = prepare_context(ctx, {"exchanges": batches}, [{"name": "load_skill"}],
                                               1_000_000, 131_072, 24_000, configured=True,
-                                              sync={}, diagnostics=diagnostics)
+                                              sync={}, diagnostics=diagnostics, soft_tokens=125_000)
         self.assertIsNotNone(view)
         self.assertEqual(kept, batches)
         self.assertEqual(omitted, 0)

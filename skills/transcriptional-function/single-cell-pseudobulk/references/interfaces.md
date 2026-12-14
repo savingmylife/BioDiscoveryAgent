@@ -10,6 +10,15 @@ The result is a list with feature × aggregate numeric `counts` and a data frame
 
 `fit_pseudobulk_edger(aggregated, unit_col, group_col, target, reference, strata = list(), paired = FALSE, covariates = character(), fdr = 0.05, robust = FALSE)` requires the aggregate list or a matching `counts`/ `metadata` pair. Use named `strata` to restrict cell types or other fields. The selected design needs at least two biological units per group. Complete pairs use a shared unit ID with one aggregate in each group.
 
+The controller requires the declared unit column. A contrast can use the study condition
+as `group_col` and fix a subtype, or fix a single study condition while contrasting a
+different metadata column. For example, with aggregates grouped by `donor_id`, `region`
+and `Cell_subtype`, use `unit_col = "donor_id"`, `group_col = "Cell_subtype"`,
+`strata = list(region = "border")`, `target = "SPP1+B"`, `reference = "Anti-inflammatory"`
+and `paired = TRUE`. The fit checks metadata fields, exact pairing and design rank.
+Carry all tested genes into ranking for `gene-set-enrichment`. Use `transcription-factor-activity`
+with suitable ranking or donor-aligned profiles.
+
 The fit list contains `status`, `table`, `tested_genes` (character IDs), selected aggregate `metadata`, numeric aggregate × coefficient `design`, labels and settings, the named `units` counts, and edgeR `dge`. `fit` and `test` are available once features pass filtering. `ok` has a hit at the fit's `fdr`. `no_significant_results` retains all tested rows. `no_testable_features` returns an empty typed table. Invalid designs and failed fits raise errors.
 
 | Query | Return |

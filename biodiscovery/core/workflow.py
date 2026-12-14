@@ -20,7 +20,7 @@ from .model import (
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
-from .literature import Literature, SEARCH, READ_PAPER, citation
+from .literature import Literature, SEARCH, READ_PAPER, citation, literature_passage_budget
 from .context import ResearchContext, memory_summary, prepare_context
 from .artifacts import view_file
 from .runtime import ApprovalRequired, check_dataset, digest, execution_status, strip_progress
@@ -115,20 +115,24 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
     notes_schema = schemas["write_research_notes"]["properties"]["notes"]
     properties = notes_schema["items"]["properties"]
     properties["record_id"] = {**properties["note_id"], "description": "Alias for note_id when revising a note."}
-    notes_schema["description"] += " L notes may be revised using their L ID. Omitted source, basis and impact are retained."
+    notes_schema["description"] = (
+        "Submit computation and literature notes together. Computation notes may cite E and L in evidence_ids "
+        "and optionally include basis and impact. For new literature notes use source_id, basis and impact "
+        "without evidence_ids. Revise an existing note with note_id (or record_id), kind, text and reason. "
+        "Literature revisions retain omitted source, basis and impact."
+    )
     scripts = manifest.get("skill_scripts_sha256", {})
     operations = catalog(skills, scripts) if skills and scripts and "execute_r" in schemas else {}
     if "execute_r" in schemas:
         properties = schemas["execute_r"]["properties"]
-        properties["notes"] = {**deepcopy(schemas["write_research_notes"]["properties"]["notes"]),
-                               "description": "New notes use only kind, text and existing evidence_ids. Never invent note IDs. Use note_id and reason together only to revise a saved note."}
+        properties["notes"] = deepcopy(notes_schema)
         archived_paths = dict(type="array", uniqueItems=True, items=dict(type="string"),
                               description="Archived paths in Skill-name/scripts/file.R format.")
         if skills is not None and scripts:
             properties["scripts"] = archived_paths
     if operations:
         schemas["execute_r"]["required"].remove("code")
-        fields = dict(operation=dict(type="string", description="Operation ID from load_skill."),
+        fields = dict(operation=dict(type="string", description="Operation ID from skill_index or load_skill."),
                       dependencies=archived_paths,
                       arguments=dict(type="object", description='Named R arguments. Use {"$ref":"obj"} or '
                                      '{"$ref":"X01","field":"expression"} for stored objects.'),
@@ -136,7 +140,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         schemas["run_skill"] = dict(type="object", properties=fields, additionalProperties=False,
                                     required=["purpose", "operation", "arguments"])
         tools.insert(0, dict(name="run_skill", input_schema=schemas["run_skill"], description=(
-            "Run a catalog computation, query or plot listed by load_skill. Shared and same-Skill scripts load automatically.")))
+            "Run a catalog computation, query or plot listed in skill_index or load_skill. Shared and same-Skill scripts load automatically.")))
         step_fields = {key: fields[key] for key in ("operation", "arguments", "dependencies", "purpose")}
         step_fields["id"] = dict(type="string", pattern="^[A-Za-z][A-Za-z0-9_]{0,31}$")
         schemas["run_skill_sequence"] = dict(type="object", additionalProperties=False, required=["steps"],
@@ -273,7 +277,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 return [replace(item) for item in value]
             if isinstance(value, dict):
                 return {labels.get(key, key): replace(item) if key != "rows" else item
-                        for key, item in value.items() if key not in {"evidence_ref", "artifact_ref"}}
+                        for key, item in value.items()
+                        if key not in {"evidence_ref", "artifact_ref"}
+                        or (key == "evidence_ref" and "evidence_id" not in value)}
             return value
 
         def replace_reply(reply):
@@ -296,7 +302,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             raise ValueError("Evidence must belong to this run")
         return verify(memory, root, key)
 
-    context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs)
+    declarations = {name: signatures(skills, operations, name) for name in skills.index} if operations else {}
+    skill_index = skills.operation_index(declarations) if operations else None
+    context_builder = ResearchContext(manifest, runtime, skills, memory, short_reference, artifact_refs,
+                                      skill_index=skill_index)
 
     def log_reply(call, result, is_error, images=(), *, http_audit=()):
         content = json.dumps(result, ensure_ascii=False)
@@ -341,8 +350,8 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             if linked:
                 body["literature_ids"] = [short_reference(external, ref, "L") for ref in linked]
             if key in external:
-                if key in linked:
-                    raise ValueError("A literature note cannot cite itself")
+                if "evidence_ids" in note:
+                    raise ValueError("Literature notes do not accept evidence_ids. Use a separate computation note.")
                 prior = memory.read_memory(key)["content"]
                 source = literature.sources.get(note["source_id"]) if "source_id" in note else prior["literature"]
                 impact = note.get("impact", prior["impact"])
@@ -353,11 +362,13 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     for field in ("evidence_ids", "literature_ids"):
                         if field in prior:
                             body[field] = prior[field]
-            elif {"source_id", "basis", "impact"} & note.keys():
+            elif "source_id" in note:
                 source = literature.sources.get(note.get("source_id"))
-                if not source or not note.get("basis") or not note.get("impact", "").strip() or key or evidence_ids or linked:
+                if not source or not note.get("basis") or not note.get("impact", "").strip() or key or "evidence_ids" in note:
                     raise ValueError("New external knowledge needs a returned passage source_id, basis and impact only alongside kind and text")
                 body.update(literature=source, basis=note["basis"], impact=note["impact"])
+            else:
+                body.update({field: note[field] for field in ("basis", "impact") if field in note})
             prepared.append((key, body, reason))
         return prepared
 
@@ -509,7 +520,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                         f'{args["name"]}/{path}' for path in resources if skills.is_r_script(path)
                     ]
                     result["source_root"] = "BDA_SKILL_ROOT"
-                    result["operations"] = signatures(skills, operations, args["name"])
+                    result["operations"] = declarations.get(args["name"], {})
                 if page["next_offset"] is not None:
                     result["continuation"] = dict(tool="read_skill_resource", name=args["name"],
                                                   path="SKILL.md", offset=page["next_offset"])
@@ -540,14 +551,11 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             elif name == "run_skill_sequence":
                 steps = args["steps"]
                 validate_sequence(steps, operations)
-                declarations = {}
                 for step in steps:
                     validate_script_paths(step.get("dependencies", ()), scripts)
                     validate_design(step["operation"], step["arguments"], manifest["design"])
                     owner = step["operation"].split("/", 1)[0]
-                    if owner not in declarations:
-                        declarations[owner] = signatures(skills, operations, owner)
-                    signature = declarations[owner].get(step["operation"])
+                    signature = declarations.get(owner, {}).get(step["operation"])
                     if signature is not None:
                         check_named_arguments(step["id"], step["arguments"], signature)
                 local = {}
@@ -669,7 +677,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     if invocation and invocation["operation"] not in operations:
                         raise UnregisteredOperation(operation_hint(invocation["operation"], operations))
                     if invocation and "scripts" in args:
-                        raise ValueError("Select an operation listed by load_skill and omit scripts")
+                        raise ValueError("Select an operation listed in skill_index or load_skill and omit scripts")
                     if invocation and args.get("intent") in DISCOVERY_INTENTS:
                         raise ValueError("Use analysis intent for structured Skill calls")
                     if (operations and not invocation and args.get("intent") not in DISCOVERY_INTENTS
@@ -847,11 +855,6 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 refs = args.setdefault("evidence", [])
                 for key in refs:
                     verify_reference(state, key)
-                if operations and args["status"] == "COMPLETED" and refs and all(
-                    memory.read_memory(key)["content"].get("provenance", {}).get("path") == "custom_r"
-                    for key in refs
-                ):
-                    raise ValueError("Custom R results are exploratory. For COMPLETED, include evidence from a catalog operation or controller check, or use PARTIAL.")
                 if args["status"] == "COMPLETED" and (not refs or args["outcome"] == "UNRESOLVED"):
                     raise ValueError("Completion requires an evidence-backed result")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
@@ -961,9 +964,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             # Trusted mode can initialize R after the first model request.
             context["runtime_environment"] = context["runtime"].pop("environment")
         context["recording"] = (
-            "When results change your interpretation, write a short public assessment with explicit "
-            "evidence IDs (e.g. E01) before the next tool call. Cited public paragraphs are saved "
-            "as model interpretations. Use notes for typed findings, limitations and corrections."
+            "Continue exploration and diagnostics. Use write_research_notes to record key findings, "
+            "hypotheses, counterevidence and limitations."
         )
         if operations:
             context["execution_contract"] = (
@@ -1098,7 +1100,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     def apply(state):
         state = {**state, "reference_ids": reference_lists(state)}
         literature_calls = sum(call["name"] in {"search_literature", "read_literature"} for call in state["actions"])
-        passage_budget = min(5000, settings["output_chars"]) // max(1, literature_calls)
+        passage_budget = literature_passage_budget(settings["output_chars"]) // max(1, literature_calls)
         update = {}
         replies = []
         failed = False

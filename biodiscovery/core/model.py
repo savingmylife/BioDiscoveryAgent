@@ -243,6 +243,7 @@ def request_messages(context, exchanges=()):
     messages = [{"role": "user", "content": json.dumps(static, ensure_ascii=False)},
                 *(message for exchange in exchanges for message in exchange_messages(exchange))]
     if research and (wire := context.get("_wire_state")) is not None:
+        messages[0]["content"] = json.dumps(wire.get("static", static), ensure_ascii=False)
         intro = [wire["initial"], *wire["initial_followups"]]
         messages[1:1] = [{"role": "user", "content": json.dumps(delta, ensure_ascii=False)} for delta in intro]
         for index, exchange in enumerate(exchanges):

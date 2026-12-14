@@ -95,6 +95,55 @@ class LiteratureSession(TestCase):
         self.call("finish", error=True, evidence=["L01"], interpretation="L01", **args)
         self.call("finish", error=True, interpretation="L02", **args)
 
+    def test_mixed_calculation_and_literature_notes_save_together(self):
+        article = self.search()
+        with patch("biodiscovery.core.workflow.verify"):
+            saved = self.call("write_research_notes", notes=[
+                dict(kind="finding", text="Dataset pattern", evidence_ids=["E01"],
+                     basis="inference", impact="Check donor consistency"),
+                dict(kind="methodology", text="External method", source_id=article["source_id"],
+                     basis="reported", impact="Fit the donor-blocked model"),
+            ])["research_notes"]
+        self.assertTrue(saved[0]["record_id"])
+        self.assertEqual(saved[1]["literature_id"], "L01")
+        evidence_note = self.call("read_memory", record_id="N01")["records"][0]
+        self.assertEqual(evidence_note["basis"], "inference")
+        self.assertEqual(evidence_note["impact"], "Check donor consistency")
+        self.assertEqual(evidence_note["evidence_ids"], ["computed"])
+
+    def test_empty_primary_and_empty_or_timed_out_backup_are_not_tool_errors(self):
+        self.ncbi_search.side_effect = None
+        self.ncbi_search.return_value = []
+        self.response.iter_bytes.return_value = [b'{"resultList":{"result":[]}}']
+        empty = self.call("search_literature", query="public", purpose="compare")
+        self.assertEqual(empty["results"], [])
+        self.assertEqual(empty["query"], "public")
+        self.stream.side_effect = [httpx.ReadTimeout("timeout"), httpx.ReadTimeout("timeout")]
+        query = "macrophage fibrosis hypoxia single cell transcriptomics analysis"
+        empty = self.call("search_literature", query=query, purpose="compare")
+        self.assertEqual(empty, dict(results=[], query=query,
+                                    hint="No matches found. Retry with 2-4 core English biological terms."))
+        self.assertEqual(self.ncbi_search.call_args.args[0], "macrophage fibrosis hypoxia")
+        self.assertEqual(self.stream.call_args.kwargs["params"]["query"], "macrophage fibrosis hypoxia")
+        audit = json.loads((self.book.root / "tool_calls.jsonl").read_text().splitlines()[-1])["literature_http"]
+        self.assertEqual([a["read_timeout_seconds"] for a in audit], [6, 8])
+
+    def test_long_query_broadens_on_ncbi_before_backup_and_hints_at_fulltext(self):
+        query = "macrophage fibrosis hypoxia tumor microenvironment single cell scRNA-seq analysis"
+        meta = dict(source="MED", id="123", pmid="123", pmcid="PMC123", title="Title",
+                    query="macrophage fibrosis hypoxia", searched_at="t1", provider="NCBI PubMed")
+        self.ncbi_search.side_effect = [[], [(meta, "Primary abstract")]]
+        result = self.call("search_literature", query=query, purpose="compare")["results"][0]
+        self.assertEqual([c.args[0] for c in self.ncbi_search.call_args_list],
+                         [query, "macrophage fibrosis hypoxia"])
+        self.stream.assert_not_called()
+        self.assertEqual(result["query"], query)
+        self.assertEqual(result["broadened_query"], "macrophage fibrosis hypoxia")
+        abstract = self.call("read_literature", paper_id=result["paper_id"], section=None, purpose="verify")
+        for row in (result, abstract):
+            self.assertTrue(row["fulltext_available"])
+            self.assertIn("section='contents'", row["next_step_hint"])
+
     def test_rebuilt_session_recovers_ids_and_saved_sources(self):
         row = self.search()
         note = dict(kind="finding", text="Extract", source_id=row["source_id"],
