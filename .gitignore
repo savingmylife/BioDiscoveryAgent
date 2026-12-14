@@ -35,3 +35,4 @@ outputs/
 
 # Windows metadata
 *:Zone.Identifier
+example/GSE144735/*.txt.gz
