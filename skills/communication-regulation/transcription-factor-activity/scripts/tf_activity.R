@@ -46,10 +46,68 @@ plot_tf_activity <- function(result, regulator, family=sc_font()) {
     ggplot2::labs(title=regulator,x=NULL,y="Regulon coefficient t-statistic") + theme_sc_minimal(family=family)
 }
 
-summarize_tf_activity <- function(result, regulator, metadata = NULL, group_col = NULL, unit_col = NULL,
+tf_activity_contrasts <- function(table, regulators, native, metadata, group_col, unit_col,
+                                  reference, target, statistic, filters, limit) {
+  if (!all(vapply(list(group_col, unit_col, reference, target), sc_scalar, logical(1))) ||
+      reference == target || group_col == unit_col) {
+    sc_input("For batch TF contrasts supply grouping and biological-unit columns and two distinct groups.")
+  }
+  regulator_col <- if (native) "source" else "regulator"
+  id_col <- if (native) "condition" else "sample"
+  score_col <- if (native) "score" else "activity"
+  available <- unique(as.character(table[[regulator_col]]))
+  if (is.null(regulators)) regulators <- available
+  if (!is.character(regulators) || !length(regulators) || !sc_strings(regulators) ||
+      !all(regulators %in% available)) sc_input("Choose scored regulator IDs or omit regulator.")
+  table <- table[table[[regulator_col]] %in% regulators, , drop = FALSE]
+  if (native) {
+    if (is.null(statistic) && length(unique(table$statistic)) != 1L) sc_input("Choose one native score statistic.")
+    if (!is.null(statistic)) table <- table[table$statistic == statistic, , drop = FALSE]
+  }
+  if (!nrow(table)) sc_input("No scored profiles match the statistic.")
+  ids <- unique(as.character(table[[id_col]]))
+  md <- sc_query_metadata(ids, metadata, unique(c(group_col, unit_col, names(filters))))
+  keep <- md[[group_col]] %in% c(reference, target) & sc_select_cells(md, filters)
+  md <- md[keep, , drop = FALSE]
+  if (!all(c(reference, target) %in% md[[group_col]])) sc_input("Both groups must occur after filtering.")
+  table <- table[table[[id_col]] %in% rownames(md), , drop = FALSE]
+  by_tf <- split(table, factor(table[[regulator_col]], levels = regulators))
+  rows <- lapply(names(by_tf), function(id) {
+    d <- by_tf[[id]]
+    profile <- as.character(d[[id_col]])
+    if (anyDuplicated(profile)) sc_input("Choose one scored statistic with unique profile IDs.")
+    units <- if (length(profile)) {
+      sc_profile_summary(d[[score_col]], profile, md, group_col, unit_col)$units
+    } else data.frame(group = character(), unit = character(), value = numeric())
+    ref <- units[which(units$group == reference & is.finite(units$value)), , drop = FALSE]
+    tgt <- units[which(units$group == target & is.finite(units$value)), , drop = FALSE]
+    shared <- intersect(ref$unit, tgt$unit)
+    paired <- length(shared) > 0L && nrow(ref) == length(shared) && nrow(tgt) == length(shared)
+    delta <- if (nrow(ref) && nrow(tgt)) mean(tgt$value) - mean(ref$value) else NA_real_
+    method <- if (paired) "paired_t" else if (!length(shared)) "welch_t" else "partial_pairs"
+    p <- NA_real_
+    if (nrow(ref) >= 2L && nrow(tgt) >= 2L && method != "partial_pairs") {
+      x <- if (paired) tgt$value[match(ref$unit, tgt$unit)] else tgt$value
+      p <- tryCatch(stats::t.test(x, ref$value, paired = paired)$p.value,
+                    error = function(e) NA_real_)
+    }
+    data.frame(regulator = id, reference_n = NROW(ref), target_n = NROW(tgt),
+               n_pairs = length(shared), mean_delta = delta, p_value = p, method = method)
+  })
+  out <- do.call(rbind, rows)
+  out$FDR <- stats::p.adjust(out$p_value, method = "BH")
+  sc_top(out, order(out$p_value, out$regulator, na.last = TRUE), limit)
+}
+
+summarize_tf_activity <- function(result, regulator = NULL, metadata = NULL, group_col = NULL, unit_col = NULL,
                                   reference = NULL, target = NULL, statistic = NULL, filters = NULL,
                                   limit = 20L) {
   native <- all(c("source", "condition", "statistic") %in% names(result$table))
+  if (is.null(regulator) || length(regulator) > 1L) {
+    if (!is.null(statistic) && !sc_scalar(statistic)) sc_input("Choose one native score statistic.")
+    return(tf_activity_contrasts(result$table, regulator, native, metadata, group_col, unit_col,
+                                 reference, target, statistic, filters, limit))
+  }
   if (!sc_scalar(regulator)) sc_input("Choose one scored regulator.")
   if (native) {
     d <- result$table[result$table$source == regulator, , drop = FALSE]

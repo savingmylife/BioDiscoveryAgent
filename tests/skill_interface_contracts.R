@@ -77,6 +77,50 @@ paired_fit <- fit_pseudobulk_edger(paired_pb, "donor_id", "Cell_subtype", target
 stopifnot(paired_fit$paired, all(paired_fit$metadata$region == "border"),
           all(paired_fit$units == 4L), ncol(paired_fit$design) == 5L, nrow(paired_fit$table) > 1L,
           all(table(paired_fit$metadata$donor_id, paired_fit$metadata$Cell_subtype) == 1L))
+rank_fixture <- list(tested_genes = c("a", "b", "c", "d"),
+                     table = data.frame(gene = c("a", "b", "c", "d"),
+                                        logFC = c(1, NA, -1, -1), F = c(9, 4, Inf, 4)))
+warnings <- character()
+ranks <- withCallingHandlers(pseudobulk_ranks(rank_fixture), warning = function(w) {
+  warnings <<- c(warnings, conditionMessage(w))
+  invokeRestart("muffleWarning")
+})
+stopifnot(identical(ranks, c(a = 3, d = -2)), any(grepl("2 genes excluded", warnings, fixed = TRUE)))
+rank_fixture$table$F[] <- NA_real_
+stopifnot(inherits(tryCatch(pseudobulk_ranks(rank_fixture), error = identity), "error"))
+
+load_script("transcription-factor-activity", "tf_activity")
+tf_ids <- paste0("p", seq_len(8))
+tf_md <- data.frame(group = rep(c("ref", "target"), each = 4),
+                    donor = rep(paste0("d", 1:4), 2), row.names = tf_ids)
+tf <- list(table = data.frame(regulator = rep(c("A", "B"), each = 8), sample = rep(tf_ids, 2),
+                              activity = c(1, 2, 3, 4, 2, 4, 6, 9, 1, 2, 3, 4, 3, 1, 3, 5)),
+           regulon = data.frame(regulator = c("A", "B"), target = c("g1", "g2"), weight = c(1, -1)),
+           coverage = c(A = 1L, B = 1L))
+single <- summarize_tf_activity(tf, "A", tf_md, "group", "donor", "ref", "target")
+stopifnot(identical(names(single), c("summary", "units", "contrast", "targets", "target_rows",
+                                     "covered_targets", "prior_targets", "coverage_fraction",
+                                     "unit_rows", "group_rows", "regulator", "statistic")))
+batch <- summarize_tf_activity(tf, metadata = tf_md, group_col = "group", unit_col = "donor",
+                               reference = "ref", target = "target")
+check_table(batch, "regulator reference_n target_n n_pairs mean_delta p_value method FDR")
+stopifnot(all(batch$n_pairs == 4L), all(batch$method == "paired_t"),
+          identical(batch$FDR, p.adjust(batch$p_value, "BH")),
+          isTRUE(all.equal(batch$p_value[batch$regulator == "A"],
+                           t.test(c(2, 4, 6, 9), 1:4, paired = TRUE)$p.value)),
+          identical(summarize_tf_activity(tf, c("B", "A"), tf_md, "group", "donor",
+                                          "ref", "target", limit = 1L)$FDR, batch$FDR[1L]))
+native_tf <- list(table = data.frame(source = tf$table$regulator, condition = tf$table$sample,
+                                     statistic = "ulm", score = tf$table$activity))
+native_batch <- summarize_tf_activity(native_tf, NULL, tf_md, "group", "donor", "ref", "target")
+stopifnot(identical(batch, native_batch))
+partial_md <- tf_md
+partial_md[8, "donor"] <- "unmatched"
+partial <- summarize_tf_activity(tf, NULL, partial_md, "group", "donor", "ref", "target")
+stopifnot(all(partial$n_pairs == 3L), all(partial$method == "partial_pairs"), all(is.na(partial$p_value)))
+tf_md$donor <- tf_ids
+welch <- summarize_tf_activity(tf, NULL, tf_md, "group", "donor", "ref", "target")
+stopifnot(all(welch$n_pairs == 0L), all(welch$method == "welch_t"), all(is.finite(welch$FDR)))
 pb_sparse <- pb
 pb_sparse$counts[] <- 0
 for (i in seq_len(ncol(pb_sparse$counts))) pb_sparse$counts[i, i] <- 1

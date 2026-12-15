@@ -144,6 +144,23 @@ class LiteratureSession(TestCase):
             self.assertTrue(row["fulltext_available"])
             self.assertIn("section='contents'", row["next_step_hint"])
 
+    def test_reasoning_notes_can_cite_e_l_and_earlier_n_but_not_x(self):
+        row = self.search()
+        self.call("write_research_notes", notes=[dict(kind="finding", text="Literature",
+            source_id=row["source_id"], basis="reported", impact="Check controls")])
+        with patch("biodiscovery.core.workflow.verify"):
+            self.call("write_research_notes", notes=[dict(kind="observation", text="Observation",
+                evidence_ids=["E01", "L01"])])
+            self.call("write_research_notes", notes=[dict(kind="hypothesis", text="Hypothesis",
+                evidence_ids=["E01", "L01", "N01"])])
+        note = self.call("read_memory", record_id="N02")["records"][0]
+        self.assertEqual(note["evidence_ids"], ["computed"])
+        self.assertEqual(note["literature_ids"], ["L01"])
+        self.assertEqual(note["note_ids"], ["N01"])
+        rejected = self.call("write_research_notes", error=True, notes=[
+            dict(kind="finding", text="Invalid", evidence_ids=["X01"])])
+        self.assertIn("record_evidence", rejected)
+
     def test_rebuilt_session_recovers_ids_and_saved_sources(self):
         row = self.search()
         note = dict(kind="finding", text="Extract", source_id=row["source_id"],

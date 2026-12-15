@@ -67,9 +67,10 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
     limits = limits or Limits()
     skills = None if no_skills else skills or Skills()
     stamp = dataset_stamp(dataset)
+    model_settings = model_limits()
     manifest = dict(workflow="biodiscovery-v5", run_id=uuid4().hex, dataset=str(dataset), dataset_stamp=stamp,
                     sha256=digest(dataset), format=fmt, goal=goal, design=design, kernel=kernel,
-                    model=model.name, budget=budget, model_limits=model_limits(), context_limits=context_limits(), execution=mode, limits=asdict(limits), r_seed=1,
+                    model=model.name, budget=budget, model_limits=model_settings, context_limits=context_limits(model_settings["context_tokens"]), execution=mode, limits=asdict(limits), r_seed=1,
                     background=background, constraints=constraints, skills_enabled=skills is not None,
                     finalization_budget=finalization_budget,
                     python=platform.python_version(), packages={p: version(p) for p in (
@@ -148,16 +149,18 @@ def run_study(dataset, output, goal, design, model, *, kernel="ir", budget=24, s
         notes = {}
         if memory is not None:
             offset = 0
-            while page := memory.search_memory(kind="research_note", limit=100, offset=offset):
+            while page := memory.search_memory(kind="research_note", limit=100, offset=offset, creation_order=True):
                 for item in page:
                     key, revision = item["id"], item["version"]
                     notes[key] = dict(**item["content"], status=item["status"], version=revision,
                                       reason=item["reason"])
                 offset += len(page)
+        labels = {key: f"X{i:02d}" for i, key in enumerate(state.get("reference_ids", {}).get("X", []), 1)}
         report = dict(run_id=manifest["run_id"], goal=goal, status=state["status"], reason=state["reason"],
                       research_notes=notes, conclusion=state.get("conclusion"),
                       evidence=evidence,
-                      executions=[dict(**cell.metadata, cell_id=cell.id) for cell in notebook.executions.values()],
+                      executions=[dict(cell.metadata, cell_id=cell.id, execution_ref=labels.get(key))
+                                  for key, cell in notebook.executions.items()],
                       cleanup_error=cleanup_error, reference_ids=state.get("reference_ids", {}),
                       **{key: state[key] for key in ("stop_phase", "error_type", "context_budget") if key in state})
         usage = dict(model=model.name, calls=state.get("calls", 0), responses=state.get("usage", []))

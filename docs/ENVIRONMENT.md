@@ -1,4 +1,4 @@
-# BioDiscoveryAgent V0 运行环境
+# BioDiscoveryAgent 运行环境
 
 在带有 systemd 用户会话、cgroup v2 及 Bubblewrap 的 Linux 主机上，从已激活的 Conda 环境运行。Python 和 `$CONDA_PREFIX/bin/R` 使用同一个 Conda 前缀。该前缀需包含项目 Python 依赖以及 R 包 `Seurat`、`SeuratObject`、`IRkernel` 和 `jsonlite`。现有版本记录为 [Python](../requirements-python-linux-64.txt) 和 [R](../requirements-r-linux-64.txt)。使用 `conda activate` 激活已安装的环境。
 
@@ -51,7 +51,8 @@ CLI 和 Python API 的 RDS 默认采用 `isolated`，H5AD 默认采用 `trusted`
 | `BDA_MODEL_CONTEXT_TOKENS` | 256000 | 本地 Token 容量上限，按实际模型窗口覆盖 |
 | `BDA_MODEL_RETRIES` | 2 | 连续可恢复模型请求的额外尝试次数 |
 | `BDA_CONTEXT_CHARS` | 1048576 | 请求文本的本地字符限制 |
-| `BDA_RESEARCH_CONTEXT_SOFT_TOKENS` | 0（关闭） | 科研请求的估算输入软目标，首次实验可设为 `32000` |
+| `BDA_RESEARCH_CONTEXT_SOFT_TOKENS` | 模型硬上限的 40%，最多 48000 | 设为 0 使用默认值。正整数覆盖值须低于模型硬上限 |
+| `BDA_CONSOLE_PROGRESS` | 1 | 向 stderr 输出逐轮与工具进度。设为 0 关闭。pytest 下仅显式设为 1 时输出 |
 | `BDA_OUTPUT_CHARS` / `BDA_SKILL_CHARS` | 24000 / 16000 | 输出分页和 Skill 资源页的字符限制 |
 | `BDA_PAGE_ROWS` / `BDA_MEMORY_PAGE_RECORDS` | 250 / 25 | 表格页和科研记录页的条数限制 |
 | `BDA_MODEL_TIMEOUT_SECONDS` | 300 | 每次 API 调用的 SDK 超时配置 |

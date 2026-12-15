@@ -1,12 +1,13 @@
 # Skill Library V3
 
-The repository groups 23 Skills by capability. Discovery continues to use each
+The repository groups 24 Skills by capability. Discovery continues to use each
 Skill name. The isolated Kernel and Notebook replay use the same flat run
 snapshot, with paths such as /skills/cell-composition/scripts/composition.R.
 
 ## data-understanding
 
 - [dataset-profiling](data-understanding/dataset-profiling/SKILL.md)
+- [literature-investigation](data-understanding/literature-investigation/SKILL.md) — Search public literature to identify well-studied questions, refine hypotheses, and explore alternative mechanisms.
 - [metadata-query](data-understanding/metadata-query/SKILL.md)
 - [expression-query](data-understanding/expression-query/SKILL.md)
 - [single-cell-preprocessing](data-understanding/single-cell-preprocessing/SKILL.md)

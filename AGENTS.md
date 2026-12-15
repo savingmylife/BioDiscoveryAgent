@@ -1,4 +1,4 @@
-# BioDiscoveryAgent V0
+# BioDiscoveryAgent
 
 ## 项目目标
 
@@ -22,9 +22,9 @@ python -m biodiscovery.agent DATASET NEW_RUN --research RESEARCH.json --use-conf
 
 | 路径 | 职责 |
 | --- | --- |
-| `biodiscovery/agent.py` | CLI、运行生命周期及最终报告 |
+| `biodiscovery/agent.py`、`biodiscovery/core/report.py` | CLI、运行生命周期及最终报告 |
 | `biodiscovery/core/workflow.py`、`context.py` | 调度、工具注册、证据校验和有界请求视图 |
-| `biodiscovery/core/model.py`、`prompts/` | 模型客户端、工具 Schema、科研与总结指令 |
+| `biodiscovery/core/model.py`、`prompts.py`、`prompts/` | 模型客户端、工具 Schema、科研与总结指令 |
 | `biodiscovery/core/runtime.py`、`isolation.py`、同目录 R 文件 | R 初始化、工具计算和权限边界 |
 | `biodiscovery/core/notebook.py`、`artifacts.py` | 执行记录、产物归档和分页读取 |
 | `biodiscovery/core/skills.py`、`skills/` | Skill 索引及按需加载 |

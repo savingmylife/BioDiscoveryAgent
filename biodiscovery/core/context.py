@@ -47,15 +47,17 @@ def archived_sources(reply, body, offered):
         if body.get("output_source") == "output_blocks":
             execution["format"] = "notebook_json"
     images = []
-    if body.get("evidence_id") and "read_artifact" in offered:
-        names = [item["name"] for item in body.get("attached_images", [])]
-        if name == "read_artifact" and body.get("artifact_id"):
-            names = [reply["call"]["input"]["name"]]
-        images = [dict(tool="read_artifact", evidence_id=body["evidence_id"], name=filename) for filename in names]
-    elif name == "run_skill_sequence" and "read_artifact" in offered:
-        images = [dict(tool="read_artifact", evidence_id=step["evidence_ref"], name=image["name"])
-                  for step in body.get("steps", []) if step.get("evidence_ref")
-                  for image in step.get("attached_images", [])]
+    if "read_artifact" in offered:
+        if parent := body.get("execution_id") or body.get("evidence_id"):
+            key = "execution_id" if body.get("execution_id") else "evidence_id"
+            names = [item["name"] for item in body.get("attached_images", [])]
+            if name == "read_artifact" and body.get("artifact_id"):
+                names = [reply["call"]["input"]["name"]]
+            images = [dict(tool="read_artifact", name=filename, **{key: parent}) for filename in names]
+        elif name == "run_skill_sequence":
+            images = [dict(tool="read_artifact", execution_id=step["execution_id"], name=image["name"])
+                      for step in body.get("steps", []) if step.get("execution_id")
+                      for image in step.get("attached_images", [])]
     return execution, images
 
 
@@ -336,8 +338,8 @@ def prepare_context(context, state, tools, char_limit, token_limit, output_token
                 if routine is not None:
                     notes.pop(routine)
                     category = "research_notes"
-                elif evidence:
-                    evidence.pop(next(iter(evidence)))
+                elif any("claim" not in item for item in evidence.values()):
+                    evidence.pop(next(key for key, item in evidence.items() if "claim" not in item))
                     category = "evidence"
                 elif notes:
                     notes.pop()
@@ -475,6 +477,11 @@ def memory_summary(record, run_id, excerpt_limit):
                  created=record["created"], refs=record["refs"], source=source)
     if record["reason"]:
         entry["revision_reason"] = record["reason"]
+    if kind == "evidence" and "execution_ids" in body:
+        entry.update({field: body[field] for field in
+                      ("evidence_ref", "kind", "claim", "execution_ids", "artifacts", "related_ids")})
+        source["evidence_id"] = key
+        return entry
     if kind in {"analysis", "evidence"}:
         source.update({name: body[name] for name in (
             "execution_id", "cell_id", "script", "artifact", "transcript", "previous_execution_id",
@@ -510,7 +517,7 @@ def memory_summary(record, run_id, excerpt_limit):
         if kind == "research_note":
             if "literature" in body:
                 entry["literature_id"] = record["tags"][-1]
-            for field in ("literature", "basis", "impact", "literature_ids"):
+            for field in ("literature", "basis", "impact", "literature_ids", "note_ids"):
                 if field in body:
                     entry[field] = body[field]
             text = body["text"]
@@ -522,20 +529,25 @@ def memory_summary(record, run_id, excerpt_limit):
 
 
 def research_soft_limit(token_limit, configured_limit=0):
-    return configured_limit or min(48_000, max(1, int(token_limit * 0.4)))
+    return configured_limit if 0 < configured_limit < token_limit else min(48_000, int(token_limit * 0.4))
 
 
-def context_limits():
+def configured_research_soft_limit(token_limit):
+    override = int(os.getenv("BDA_RESEARCH_CONTEXT_SOFT_TOKENS", "0"))
+    if override < 0:
+        raise ValueError("BDA_RESEARCH_CONTEXT_SOFT_TOKENS must be nonnegative")
+    return research_soft_limit(token_limit, override)
+
+
+def context_limits(token_limit=None):
     defaults = dict(context_chars=1048576, output_chars=24000, skill_chars=16000,
                     page_rows=250, memory_page_records=25)
     limits = {key: int(os.getenv(f"BDA_{key.upper()}", default)) for key, default in defaults.items()}
     if min(limits.values()) < 1 or limits["memory_page_records"] >= 100:
         raise ValueError("Invalid context or page limit")
-    limits["research_context_soft_tokens"] = int(os.getenv("BDA_RESEARCH_CONTEXT_SOFT_TOKENS", "0"))
-    if limits["research_context_soft_tokens"] < 0:
-        raise ValueError("BDA_RESEARCH_CONTEXT_SOFT_TOKENS must be nonnegative")
-    limits["research_context_soft_tokens"] = research_soft_limit(
-        int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "256000")), limits["research_context_soft_tokens"])
+    if token_limit is None:
+        token_limit = int(os.getenv("BDA_MODEL_CONTEXT_TOKENS", "256000"))
+    limits["research_context_soft_tokens"] = configured_research_soft_limit(token_limit)
     return limits
 
 
@@ -562,6 +574,10 @@ class ResearchContext:
         result = {}
         for key in state["evidence"]:
             record = self.memory.read_memory(key)["content"]
+            if "execution_ids" in record:
+                result[key] = {field: record[field] for field in
+                               ("kind", "claim", "execution_ids", "related_ids")}
+                continue
             facts = record["facts"]
             brief = dict(evidence_ref=self.short_reference(state["evidence"], key, "E"),
                          operation=record["operation"], purpose=record["purpose"],
@@ -613,7 +629,7 @@ class ResearchContext:
                        memory_access={
                            "read_memory": "List notes, evidence, execution IDs and revisions, including omitted records.",
                            "read_execution_output": "Read original execution output by execution ID.",
-                           "read_artifact": "Read archived images and files by evidence ID and artifact name.",
+                           "read_artifact": "Read archived images and files by X execution ID and artifact name.",
                            "read_notebook": "Read recorded cells, including code and execution IDs.",
                        },
                        data_contract={
