@@ -36,3 +36,7 @@ outputs/
 # Windows metadata
 *:Zone.Identifier
 example/GSE144735/*.txt.gz
+
+# Local reference files
+/biodiscovery_core.txt
+/ultimate_codes.r

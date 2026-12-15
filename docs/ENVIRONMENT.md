@@ -1,4 +1,4 @@
-# BioDiscoveryAgent V0 运行环境
+# BioDiscoveryAgent 运行环境
 
 在带有 systemd 用户会话、cgroup v2 及 Bubblewrap 的 Linux 主机上，从已激活的 Conda 环境运行。Python 和 `$CONDA_PREFIX/bin/R` 使用同一个 Conda 前缀。该前缀需包含项目 Python 依赖以及 R 包 `Seurat`、`SeuratObject`、`IRkernel` 和 `jsonlite`。现有版本记录为 [Python](../requirements-python-linux-64.txt) 和 [R](../requirements-r-linux-64.txt)。使用 `conda activate` 激活已安装的环境。
 
