@@ -1,7 +1,10 @@
 """A single checkpointed graph. Only controller-owned tools can produce facts."""
 import csv
 import json
+import os
 import re
+import sys
+from time import monotonic
 from copy import deepcopy
 from hashlib import sha256
 from pathlib import Path
@@ -14,14 +17,14 @@ from langgraph.graph import END, START, StateGraph
 from .skill_calls import (LOCAL_RESOURCES, UnregisteredOperation, bind_sequence_references, catalog, check_named_arguments, compile_call,
                           operation_provenance, operation_hint, signatures, validate_design, validate_script_paths, validate_sequence)
 from .model import (
-    DOCUMENTATION, EXECUTE, FINISH, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
+    DOCUMENTATION, EXECUTE, FINISH, RECORD_EVIDENCE, MEMORY, NOTE_TYPES, OBSERVE, OUTPUT, READ, READ_NOTEBOOK, WRITE_MARKDOWN,
     SKILL, SKILL_RESOURCE, THINKING_BLOCK_TYPES, WRITE_NOTES, ConfiguredModel, ModelProtocolError, ModelResponse,
     ThinkingReplayRejected,
     append_model_trace, append_trace, redact_credentials,
     retryable_request,
 )
 from .literature import Literature, SEARCH, READ_PAPER, citation, literature_passage_budget
-from .context import ResearchContext, memory_summary, prepare_context
+from .context import ResearchContext, configured_research_soft_limit, memory_summary, prepare_context
 from .artifacts import view_file
 from .runtime import ApprovalRequired, check_dataset, digest, execution_status, strip_progress
 
@@ -71,11 +74,48 @@ class IntegrityError(Exception):
     pass
 
 
-def verify(memory, root, key):
-    record = memory.read_memory(key)
+def verify_archive(root, data):
+    sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
+    sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
+    for field in ("transcript", "output_blocks"):
+        if field in data:
+            sources[data[field]] = data[field + "_sha256"]
+    if any(not (root / path).is_file() or digest(root / path) != checksum
+           for path, checksum in sources.items()):
+        raise IntegrityError("Registered computation or evidence has changed")
+    if "facts" in data and json.loads((root / data["artifact"]).read_text()) != data["facts"]:
+        raise IntegrityError("Registered computation or evidence has changed")
+
+
+def verify_execution(memory, root, key):
+    row = memory.read_memory(key)
+    data = row["content"]
+    if (row["kind"] != "analysis" or row["status"] != "completed" or data.get("partial_result") or
+            data.get("facts", {}).get("error") or data.get("request", {}).get("intent") in DISCOVERY_INTENTS):
+        raise ValueError("Evidence requires completed scientific executions without partial errors")
+    verify_archive(root, data)
+    return data
+
+
+def verify(memory, root, key, version=None):
+    record = memory.read_memory(key, version)
     if record["kind"] != "evidence" or "verified" not in record["tags"]:
         raise ValueError("Expected a verified evidence ID")
     data = record["content"]
+    if "execution_ids" in data:
+        ids = data["execution_ids"]
+        if not ids or len(set(ids)) != len(ids) or record["refs"] != [*ids, *data.get("related_ids", [])]:
+            raise IntegrityError("Selected evidence has invalid provenance")
+        executions = []
+        files = []
+        for execution_id in ids:
+            execution = verify_execution(memory, root, execution_id)
+            files.extend(execution.get("files", []))
+            executions.append({"execution_id": execution_id, **{field: execution[field] for field in
+                               ("artifact", "cell_id", "script", "transcript", "provenance") if field in execution}})
+        if any(file not in files for file in data.get("artifacts", [])):
+            raise IntegrityError("Selected artifacts do not belong to the supporting executions")
+        return {**data, "version": record["version"], "executions": executions}
     execution_id = data.get("execution_id")
     if not execution_id:
         raise IntegrityError("Evidence is missing its recorded execution")
@@ -93,15 +133,7 @@ def verify(memory, root, key):
                 "cell_id", "script", "artifact", "sha256",
             ))):
         raise IntegrityError("Evidence does not match its recorded execution")
-    path = root / data["artifact"]
-    sources = {**data["inputs"], data["script"]: data["script_sha256"], data["artifact"]: data["sha256"]}
-    sources.update({f["path"]: f["sha256"] for f in data.get("files", [])})
-    for field in ("transcript", "output_blocks"):
-        if field in data:
-            sources[data[field]] = data[field + "_sha256"]
-    if (any(not (root / p).is_file() or digest(root / p) != h for p, h in sources.items())
-            or json.loads(path.read_text()) != data["facts"]):
-        raise IntegrityError("Registered computation or evidence has changed")
+    verify_archive(root, data)
     return data
 
 
@@ -110,13 +142,13 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
     tools = deepcopy([*([SKILL, SKILL_RESOURCE] if skills is not None else []),
                       *(OBSERVE if runtime.mode == "trusted" else [EXECUTE, DOCUMENTATION]),
                       SEARCH, READ_PAPER, MEMORY, WRITE_NOTES, READ, OUTPUT, READ_NOTEBOOK,
-                      FINISH, WRITE_MARKDOWN])
+                      FINISH, WRITE_MARKDOWN, RECORD_EVIDENCE])
     schemas = {tool["name"]: tool["input_schema"] for tool in tools}
     notes_schema = schemas["write_research_notes"]["properties"]["notes"]
     properties = notes_schema["items"]["properties"]
     properties["record_id"] = {**properties["note_id"], "description": "Alias for note_id when revising a note."}
     notes_schema["description"] = (
-        "Submit computation and literature notes together. Computation notes may cite E and L in evidence_ids "
+        "Submit computation and literature notes together. Computation notes may cite E, L and earlier N in evidence_ids "
         "and optionally include basis and impact. For new literature notes use source_id, basis and impact "
         "without evidence_ids. Revise an existing note with note_id (or record_id), kind, text and reason. "
         "Literature revisions retain omitted source, basis and impact."
@@ -184,27 +216,25 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         return f"{prefix}{keys.index(key) + 1:02d}"
 
     restored = False
+    recovered_evidence = []
 
     def restore_references(state):
         nonlocal restored
-        if restored or not ("reference_ids" in state or state.get("exchanges")):
+        if restored:
             return
         for prefix, keys in references.items():
             if not keys:
                 keys.extend(state.get("reference_ids", {}).get(prefix, []))
         if memory is not None:
             # SQLite can commit before the corresponding graph checkpoint.
-            stored = []
-            offset = 0
-            while page := memory.search_memory(kind="research_note", limit=100, offset=offset):
-                for record in page:
-                    tags = record["tags"]
-                    if "literature" in record["content"] and tags and re.fullmatch(r"L[0-9]+", tags[-1]):
-                        stored.append((int(tags[-1][1:]), record["id"]))
-                offset += len(page)
-            for index, key in sorted(stored):
-                if index == len(references["L"]) + 1 and key not in references["L"]:
-                    references["L"].append(key)
+            recovered_evidence.extend(state.get("reference_ids", {}).get("E", state.get("evidence", [])))
+            maps = {**references, "E": recovered_evidence}
+            for label, key in sorted(memory.numbered_records(), key=lambda tagged: (
+                    tagged[0][0], int(tagged[0][1:]) if tagged[0][1:].isdigit() else 0)):
+                if re.fullmatch(r"[EXLN][0-9]{2,9}", label):
+                    keys = maps[label[0]]
+                    if int(label[1:]) == len(keys) + 1 and key not in keys:
+                        keys.append(key)
             for key in references["L"]:
                 offset = 0
                 while page := memory.search_memory(key=key, limit=100, offset=offset):
@@ -227,7 +257,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
 
     def reference_lists(state):
         restore_references(state)
-        return {**{prefix: list(keys) for prefix, keys in references.items()}, "E": state["evidence"]}
+        return {**{prefix: list(keys) for prefix, keys in references.items()}, "E": list(dict.fromkeys([*state["evidence"], *recovered_evidence]))}
 
     def resolve_reference(state, value, prefixes):
         restore_references(state)
@@ -251,7 +281,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 args[field] = resolve_reference(state, args[field], prefixes)
         for field in ("evidence", "evidence_ids"):
             if field in args:
-                refs = [resolve_reference(state, value, "EL" if field == "evidence_ids" else "E") for value in args[field]]
+                if field == "evidence_ids" and any(value in state.get("reference_ids", {}).get("X", [])
+                        or re.fullmatch(r"X[0-9]{2,9}", value) for value in args[field]):
+                    raise ValueError("Use record_evidence to promote valuable X executions before citing them in notes.")
+                refs = [resolve_reference(state, value, "ELN" if field == "evidence_ids" else "E") for value in args[field]]
                 if len(set(refs)) != len(refs):
                     raise ValueError("Duplicate evidence references resolve to the same ID")
                 args[field] = refs
@@ -333,7 +366,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             evidence_ids = note.get("evidence_ids", [])
             external = reference_state.get("reference_ids", {}).get("L", [])
             linked = [key for key in evidence_ids if key in external]
-            evidence_ids = [key for key in evidence_ids if key not in external]
+            note_keys = reference_state.get("reference_ids", {}).get("N", [])
+            linked_notes = [key for key in evidence_ids if key in note_keys]
+            evidence_ids = [key for key in evidence_ids if key not in external and key not in note_keys]
             for key in evidence_ids:
                 verify_reference(reference_state, key)
             key, reason = note.get("note_id"), note.get("reason")
@@ -347,6 +382,13 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             elif reason is not None:
                 raise ValueError("Provide a revision reason only with an existing note ID")
             body = dict(kind=note["kind"], text=note["text"], evidence_ids=evidence_ids, attribution="model")
+            if key and note["kind"] == "interpretation":
+                if memory.read_memory(key)["content"].get("origin") == "write_markdown":
+                    body["origin"] = "write_markdown"
+            if linked_notes:
+                if key in note_keys and any(note_keys.index(ref) >= note_keys.index(key) for ref in linked_notes):
+                    raise ValueError("A revised N note may only cite earlier N notes.")
+                body["note_ids"] = [short_reference(note_keys, ref, "N") for ref in linked_notes]
             if linked:
                 body["literature_ids"] = [short_reference(external, ref, "L") for ref in linked]
             if key in external:
@@ -377,10 +419,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         for key, body, reason in notes:
             refs, tags = list(body["evidence_ids"]), [body["kind"]]
             refs.extend(references["L"][int(label[1:])-1] for label in body.get("literature_ids", []))
+            refs.extend(references["N"][int(label[1:])-1] for label in body.get("note_ids", []))
             prefix = "L" if "literature" in body else "N"
-            if prefix == "L":
-                label = short_reference(references["L"], key, "L") if key else f"L{len(references['L']) + 1:02d}"
-                tags.append(label)
+            label = short_reference(references[prefix], key, prefix) if key else f"{prefix}{len(references[prefix]) + 1:02d}"
+            tags.append(label)
             if key:
                 record = memory.update_memory(key, dict(content=body, refs=refs, tags=tags), reason)
                 version = record["version"]
@@ -403,6 +445,71 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
             if prefix == "L":
                 saved[-1]["literature_id"] = label
         return saved
+
+    def archived_artifact(executions, name):
+        parent, separator, filename = name.partition("/")
+        if not separator or not re.fullmatch(r"X[0-9]{2,9}", parent):
+            parent, filename = None, name
+        choices = [file for label, archive in executions if parent is None or parent == label
+                   for i, file in enumerate(archive.get("files", []), 1)
+                   if filename in {f"A{i:02d}", file["name"], file["artifact_id"]}]
+        if len(choices) != 1:
+            raise ValueError("Unknown or ambiguous artifact. Use its file UUID or a qualified reference such as X01/A01.")
+        return choices[0]
+
+    def promote_evidence(state, items):
+        keys = list(state["evidence"])
+        executions = state.get("reference_ids", {}).get("X", [])
+        prepared = []
+        revisions = set()
+        for item in items:
+            claim = item["claim"].strip()
+            ids = [resolve_reference(state, ref, "X") for ref in item["execution_ids"]]
+            if not claim or len(set(ids)) != len(ids):
+                raise ValueError("Supply a nonblank claim and distinct execution IDs.")
+            if any(key not in executions for key in ids):
+                raise ValueError("All supporting X executions must exist in this run.")
+            sources = [(short_reference(executions, key, "X"), verify_execution(memory, root, key)) for key in ids]
+            prior = {}
+            revision = None
+            if "note_id" in item:
+                revision = resolve_reference(state, item["note_id"], "E")
+                if revision not in keys:
+                    raise ValueError("Revise an existing selected E reference from this run.")
+                prior = verify_reference(state, revision)
+            artifact_names = item.get("artifacts", [file["artifact_id"] for file in prior.get("artifacts", [])])
+            artifacts = [archived_artifact(sources, name) for name in artifact_names]
+            if len({entry["artifact_id"] for entry in artifacts}) != len(artifacts):
+                raise ValueError("Duplicate artifact references.")
+            related = [resolve_reference(state, ref, "EL")
+                       for ref in item.get("related_ids", prior.get("related_ids", []))]
+            external = state.get("reference_ids", {}).get("L", [])
+            if len(set(related)) != len(related) or any(ref not in [*keys, *external] for ref in related):
+                raise ValueError("Related references must be distinct E or L IDs in this run.")
+            for ref in related:
+                if ref in keys:
+                    verify_reference(state, ref)
+            key = revision
+            reason = item.get("reason", "").strip()
+            if key:
+                if (key not in keys or key in revisions or not reason or
+                        "execution_ids" not in prior or
+                        any(ref in keys and keys.index(ref) >= keys.index(key) for ref in related)):
+                    raise ValueError("Revise one selected E per item with a reason and earlier related E references.")
+                revisions.add(key)
+            elif "reason" in item:
+                raise ValueError("Provide a revision reason only with note_id.")
+            prepared.append((key, reason, dict(kind=item["kind"], claim=claim, execution_ids=ids,
+                                               artifacts=artifacts, related_ids=related)))
+        saved = []
+        for key, reason, body in prepared:
+            label = short_reference(keys, key, "E") if key else f"E{len(keys) + 1:02d}"
+            body["evidence_ref"] = label
+            record_id, version = memory.record_evidence(body, key=key, reason=reason)
+            if key is None:
+                keys.append(record_id)
+            saved.append(dict(evidence_id=record_id, evidence_ref=label, version=version))
+        return keys, saved
 
     def read_memory(state, args):
         category = args.get("kind")
@@ -434,7 +541,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                                     version=args.get("version"), tag=tag, offset=offset)
         for record in rows[:limit]:
             if record["kind"] == "evidence":
-                verify_reference(state, record["id"])
+                if record["id"] not in state["evidence"]:
+                    raise ValueError("Evidence must belong to this run")
+                verify(memory, root, record["id"], record["version"])
         records = []
         for record in rows[:limit]:
             detailed = args.get("detail", key is not None)
@@ -535,12 +644,17 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     raise ValueError("Skill resource unavailable") from exc
             elif name == "read_memory":
                 result = read_memory(state, args)
+            elif name == "record_evidence":
+                keys, saved = promote_evidence(reference_state, args["items"])
+                update["evidence"] = keys
+                result = dict(items=saved)
             elif name == "write_research_notes":
                 result = dict(research_notes=save_notes(prepare_notes(reference_state, args["notes"])))
             elif name == "write_markdown":
                 refs = args.get("evidence_ids", [])
                 prepared = prepare_notes(reference_state, [dict(kind="interpretation", text=args["markdown"],
                                                                 evidence_ids=refs)])
+                prepared[0][1]["origin"] = "write_markdown"
                 result = runtime.notebook.write_markdown(args["markdown"], prepared[0][1]["evidence_ids"])
                 result["research_notes"] = save_notes(prepared)
             elif name == "read_notebook":
@@ -576,7 +690,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     if isinstance(payload, dict):
                         output = payload.get("facts", {}).get("output", payload.get("output", ""))
                         outcome = {k: payload[k] for k in ("status", "object_ref", "skill_status",
-                                   "evidence_ref", "execution_id", "notes_error", "artifacts", "reason") if k in payload}
+                                   "execution_id", "notes_error", "artifacts", "reason") if k in payload}
                         if output:
                             outcome["preview"] = output[:2400]
                             outcome["preview_truncated"] = len(output) > 2400
@@ -648,16 +762,24 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     result["intent"] = rec["request"]["intent"]
                     result["observation_scope"] = "at_execution"
                 if rec.get("partial_result"):
-                    result.update(partial_result=True, evidence_id=rec["evidence_id"])
+                    result["partial_result"] = True
             elif name == "read_artifact":
-                parent = verify_reference(state, args["evidence_id"])
-                files = parent.get("files", [])
-                if re.fullmatch(r"A[0-9]{2,9}", args["name"]):
-                    item = next((x for i, x in enumerate(files, 1) if args["name"] == f"A{i:02d}"), None)
+                if ("execution_id" in args) == ("evidence_id" in args):
+                    raise ValueError("Supply exactly one execution_id or evidence_id.")
+                keys = reference_state.get("reference_ids", {}).get("X", [])
+                if "execution_id" in args:
+                    key = args["execution_id"]
+                    if key not in keys:
+                        raise ValueError("Unknown archived execution.")
+                    parent = memory.read_memory(key)
+                    if parent["kind"] != "analysis":
+                        raise ValueError("Expected an execution archive.")
+                    item = archived_artifact([(short_reference(keys, key, "X"), parent["content"])], args["name"])
                 else:
-                    item = next((x for x in files if args["name"] in (x["name"], x["artifact_id"])), None)
-                if not item:
-                    raise ValueError("Unknown artifact for this evidence. Use an A reference or filename listed for that evidence.")
+                    parent = verify_reference(state, args["evidence_id"])
+                    sources = [(short_reference(keys, key, "X"), memory.read_memory(key)["content"])
+                               for key in parent.get("execution_ids", [])]
+                    item = archived_artifact(sources or [(None, parent)], args["name"])
                 try:
                     page, picture = view_file(root, item, args.get("offset", 0),
                                               args.get("limit", min(25, settings["page_rows"])), args.get("columns", []),
@@ -665,8 +787,10 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 except csv.Error as exc:
                     raise ValueError("The archived table exceeds the supported CSV field size or is malformed. "
                                      "Use R to export a smaller table.") from exc
-                result = dict(evidence_id=args["evidence_id"], execution_id=item["execution_id"],
-                              artifact_id=item["artifact_id"], cell_id=item["cell_id"], facts=page)
+                result = dict(execution_id=item["execution_id"], artifact_id=item["artifact_id"],
+                              cell_id=item["cell_id"], facts=page)
+                if "evidence_id" in args:
+                    result["evidence_id"] = args["evidence_id"]
                 if picture:
                     images.append((page["media_type"], picture))
             elif name in runtime.operations or name in {"execute_r", "read_r_documentation"}:
@@ -700,7 +824,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     args["intent"] = "documentation"
                     args["purpose"] = f"Read local R help for {args['package']}::{args['topic']}"
                 discovery = args.get("intent") in DISCOVERY_INTENTS
-                tags = ["execution_started"]
+                if "result_object" in args and (discovery or not args["result_object"].strip()):
+                    raise ValueError("Use a nonblank result_object name for custom R analysis.")
+                tags = ["execution_started", f"X{len(references['X']) + 1:02d}"]
                 if discovery:
                     tags.append(args["intent"])
                 def resolve_object(ref):
@@ -708,8 +834,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     if key not in reference_state.get("reference_ids", {}).get("X", []):
                         raise ValueError("Unknown Skill result reference")
                     previous = memory.read_memory(key)
-                    if previous["status"] != "completed" or not previous["content"].get("request", {}).get("skill_call"):
-                        raise ValueError("Reference must be a completed structured Skill call")
+                    saved = previous["content"].get("request", {})
+                    if previous["status"] != "completed" or not (saved.get("skill_call") or saved.get("result_object")):
+                        raise ValueError("Reference must own a reusable object from a completed Skill or custom R result_object")
                     return key
 
                 if args.get("inputs"):
@@ -734,6 +861,13 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                     if name == "execute_r":
                         code = (compile_call(invocation["operation"], invocation["arguments"], operations,
                                              scripts, op, resolve_object, invocation.get("dependencies", ())) if invocation else args["code"])
+                        if result_object := args.get("result_object"):
+                            expression = json.dumps(result_object, ensure_ascii=False)
+                            code += ('\nif (!exists(".bda_skill_results", inherits = FALSE)) '
+                                     '.bda_skill_results <- new.env(parent = emptyenv())\n'
+                                     f'assign("{op}", get({expression}, envir = globalenv(), inherits = FALSE), '
+                                     'envir = .bda_skill_results)\n'
+                                     'cat("Reusable R object archived.\\n")')
                         record = runtime.execute(code, args["purpose"], args.get("files", []),
                                                  execution_id=op, concise_errors=bool(invocation))
                     elif documentation:
@@ -799,35 +933,29 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                                   note="No visible output. Variables may have changed; inspect a compact summary in this session.")
                 else:
                     partial = record.get("partial_result", False)
-                    tags = ["verified", "partial_output"] if partial else ["verified"]
                     record["provenance"] = (
                         operation_provenance(invocation)
                         if invocation else {"path": "custom_r" if name == "execute_r" else "controller"}
                     )
-                    eid = memory.save_memory("evidence", record, [op], tags)
                     status = "code_error" if partial else "completed"
-                    execution = dict(request=args, evidence_id=eid, **record)
-                    if not partial:
-                        execution.pop("facts")
-                    memory.update_memory(op, dict(status=status, content=execution), "Recorded output " + eid)
-                    update["evidence"] = [*state["evidence"], eid]
-                    result = dict(evidence_id=eid, execution_id=op, facts=verify(memory, root, eid)["facts"])
+                    memory.update_memory(op, dict(status=status, content=dict(request=args, **record)),
+                                         "Archived R execution")
+                    result = dict(status=status, execution_id=op, facts=deepcopy(record["facts"]))
                     if partial:
                         is_error = True
-                        result.update(status=status, partial_result=True, note=(
-                            "Cite this evidence only for output produced before the recorded error. "
-                            "The execution failed and may have left partial assignments."
+                        result.update(partial_result=True, note=(
+                            "This output precedes an error and cannot be promoted to evidence."
                         ))
                 cell = runtime.notebook.executions[op]
-                runtime.notebook.record_result(cell, result.get("evidence_id"))
+                runtime.notebook.record_result(cell)
                 if skill_status:
                     result["skill_status"] = skill_status
-                if invocation and result.get("evidence_id") and not is_error:
+                if (invocation or args.get("result_object")) and result.get("status") == "completed" and not is_error:
                     result["object_ref"] = short_reference(references["X"], op, "X")
-                    result["skill_operation"] = invocation["operation"]
+                    result["skill_operation"] = invocation["operation"] if invocation else "custom_r"
                 result["cell_id"] = cell.id
-                if result.get("evidence_id"):
-                    result["artifacts"] = artifact_refs(record.get("files", []))
+                if record.get("files"):
+                    result["artifacts"] = artifact_refs(record["files"])
                     remaining = image_bytes
                     attached = []
                     for image in record.get("files", []):
@@ -855,8 +983,9 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
                 refs = args.setdefault("evidence", [])
                 for key in refs:
                     verify_reference(state, key)
-                if args["status"] == "COMPLETED" and (not refs or args["outcome"] == "UNRESOLVED"):
-                    raise ValueError("Completion requires an evidence-backed result")
+                if args["status"] == "COMPLETED" and (args["outcome"] == "UNRESOLVED" or not any(
+                        "execution_ids" in memory.read_memory(key)["content"] for key in refs)):
+                    raise ValueError("Completion requires selected Exx from record_evidence and a resolved outcome.")
                 if args["status"] == "INSUFFICIENT_DATA" and args["outcome"] != "UNRESOLVED":
                     raise ValueError("Insufficient data requires an unresolved outcome")
                 for label in re.findall(r"(?<![A-Za-z0-9])L[0-9]{2,9}(?![A-Za-z0-9])", json.dumps(args, ensure_ascii=False)):
@@ -890,7 +1019,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         if audit_call_ids:
             entry["call_id"] = call["id"]
         if isinstance(result, dict):
-            for field in ("execution_id", "status", "object_ref", "skill_operation", "skill_status"):
+            for field in ("execution_id", "status", "intent", "object_ref", "skill_operation", "skill_status"):
                 if field in result:
                     entry[field] = result[field]
             if result.get("continuation"):
@@ -909,6 +1038,7 @@ def build_scientific_session(manifest, root, runtime, skills, memory, *, audit_c
         if state.get("status"):
             return log_reply(call, "Study already finished.", True)
         state["reference_ids"] = reference_lists(state)
+        state["evidence"] = state["reference_ids"]["E"]
         delta = apply_one(state, call, state)
         reply = delta.pop("last")
         state.update(delta)
@@ -934,6 +1064,19 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
     apply_one, log_reply, reference_lists = port.apply_one, port.log_reply, port.reference_lists
     prepare_notes, save_notes = port.prepare_notes, port.save_notes
 
+    progress_setting = os.getenv("BDA_CONSOLE_PROGRESS")
+    progress_enabled = (progress_setting != "0" and
+                        (progress_setting == "1" or "PYTEST_CURRENT_TEST" not in os.environ))
+    soft_target = configured_research_soft_limit(model_settings["context_tokens"])
+
+    def progress(text):
+        if progress_enabled:
+            print(text, file=sys.stderr, flush=True)
+
+    def brief(text, limit):
+        line = redact_credentials(str(text)).strip().splitlines()
+        return "".join(char for char in (line[0] if line else "") if char.isprintable())[:limit]
+
     def budget_end(reason):
         return dict(status="BUDGET_EXHAUSTED", reason=reason)
 
@@ -944,16 +1087,17 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
 
     def request_decision(state):
         state = {**state, "reference_ids": reference_lists(state)}
+        state["evidence"] = state["reference_ids"]["E"]
         check_dataset(manifest)
         configured = isinstance(model, ConfiguredModel)
         output_tokens = state.get("retry_output_tokens") or state.get("research_output_tokens") or model_settings["output_tokens"]
-        soft_tokens = settings.get("research_context_soft_tokens", 0) if configured else 0
+        soft_tokens = soft_target if configured else 0
         evidence_previews = {} if soft_tokens else None
         notebook_evidence = ()
         if soft_tokens:
             notebook_evidence = next((
                 tuple(ref for key in reply["call"]["input"]["evidence_ids"]
-                      if (ref := resolve_reference(state, key, "EL")) in state["evidence"])
+                      if (ref := resolve_reference(state, key, "ELN")) in state["evidence"])
                 for exchange in reversed(state.get("exchanges", [])) for reply in reversed(exchange["replies"])
                 if reply["call"]["name"] == "write_markdown" and not reply["result"]["is_error"]
                 and reply["call"]["input"].get("evidence_ids")
@@ -964,13 +1108,23 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
             # Trusted mode can initialize R after the first model request.
             context["runtime_environment"] = context["runtime"].pop("environment")
         context["recording"] = (
-            "Continue exploration and diagnostics. Use write_research_notes to record key findings, "
-            "hypotheses, counterevidence and limitations."
+            "Review archived X results as you explore. Use record_evidence for valuable findings and "
+            "write_research_notes to connect selected E, external L and earlier N records."
         )
+        pending_executions = set()
+        for entry in reversed(state.get("history", [])):
+            if entry["action"] == "record_evidence" and not entry.get("error"):
+                break
+            if (entry.get("status") == "completed" and entry.get("execution_id")
+                    and entry.get("intent") not in DISCOVERY_INTENTS and entry["action"] in {"run_skill", "execute_r", *runtime.operations}):
+                pending_executions.add(entry["execution_id"])
+        if len(pending_executions) >= 4:
+            context["evidence_review"] = "Review recent successful X results. Promote valuable findings with record_evidence before extending the branch."
         if operations:
             context["execution_contract"] = (
-                "Use run_skill for all catalog methods, including queries and plots. "
-                "For custom R, provide capability_gap and reuse results via inputs, e.g. inputs=[{\"name\":\"prior\",\"ref\":\"X01\"}] binds skill_inputs$prior. "
+                "Use run_skill for catalog methods. Pass Seurat parameters (obj, object, seurat_obj) and prior results "
+                'as reference objects such as {"$ref":"obj"} or {"$ref":"X01"}, never a bare string. '
+                "For custom R, provide capability_gap, use inputs for prior objects and result_object to register a named result. "
                 "Notebook source() examples are for manual replay."
             )
             context["local_resources"] = {
@@ -982,9 +1136,8 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                 context["inspect_result"] = dict(operation=inspection, access="run_skill",
                     arguments="result reference (optionally a field), offset, limit (1–30), columns. "
                               "Use to page values by row instead of rereading a long transcript.")
-            labels = {key: f"E{i:02d}" for i, key in enumerate(state["evidence"], 1)}
             context["objects"] = {
-                row["object_ref"]: dict(operation=row["skill_operation"], evidence=labels.get(row["evidence"]),
+                row["object_ref"]: dict(operation=row["skill_operation"],
                                         status=row.get("skill_status") or row.get("status"))
                 for row in state.get("history", []) if row.get("object_ref")
             }
@@ -1026,6 +1179,9 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         if not configured:
             previous = last if exchanges else None
         response = None
+        progress(f"[Turn {attempt}/{research_budget}] 请求模型决策 | 执行 X={len(state['reference_ids']['X'])}, "
+                 f"证据 E={len(state['evidence'])}, "
+                 f"文献 L={len(state['reference_ids']['L'])}")
         try:
             if configured:
                 wire_context, wire_exchanges = public_references(state, context, exchanges)
@@ -1099,6 +1255,7 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
 
     def apply(state):
         state = {**state, "reference_ids": reference_lists(state)}
+        state["evidence"] = state["reference_ids"]["E"]
         literature_calls = sum(call["name"] in {"search_literature", "read_literature"} for call in state["actions"])
         passage_budget = literature_passage_budget(settings["output_chars"]) // max(1, literature_calls)
         update = {}
@@ -1107,6 +1264,11 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
         r_state_uncertain = False
         requires_stable_r = {"run_skill_sequence", "run_skill", "execute_r", "read_r_documentation", "finish", *runtime.operations}
         blocks = state["response_blocks"]
+        if progress_enabled:
+            assessment = next((block["text"] for block in blocks
+                               if block["type"] == "text" and block["text"].strip()), "")
+            if assessment:
+                progress(f"  [判断] {brief(assessment, 120)}")
         try:
             runtime.notebook.record_model_text(blocks)
             # Only the model's explicit citations establish a link to previous results.
@@ -1123,6 +1285,12 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                                  or r_state_uncertain and call["name"] in requires_stable_r):
                     reply = log_reply(call, "Skipped after an earlier error. Dependencies or R state are uncertain.", True)
                 else:
+                    if progress_enabled:
+                        intent = next((call["input"][key] for key in ("operation", "query", "paper_id", "purpose")
+                                       if call["input"].get(key)), "")
+                        progress(f"  [工具] {brief(call['name'], 80)} {brief(intent, 80)}".rstrip())
+                        before = reference_lists({**state, **update})
+                        started = monotonic()
                     try:
                         action_update = apply_one({**state, **update}, call, state, passage_budget=passage_budget)
                     except (Exception, KeyboardInterrupt) as error:
@@ -1139,6 +1307,14 @@ def compile_graph(manifest, root, model, runtime, skills, memory, saver):
                         if reply["result"]["is_error"]:
                             failed = True
                             r_state_uncertain |= failure in {"code_error", "output_restricted"}
+                    if progress_enabled:
+                        elapsed = round((monotonic() - started) * 1000)
+                        after = reference_lists({**state, **update})
+                        refs = [f"{prefix}{index:02d}" for prefix in ("E", "X", "L", "N")
+                                for index in range(len(before[prefix]) + 1, len(after[prefix]) + 1)]
+                        status = "ERR" if reply["result"]["is_error"] else "OK"
+                        progress(f"  [{status}] {brief(call['name'], 80)} {elapsed} ms"
+                                 + (f" | {', '.join(refs)}" if refs else ""))
                 replies.append(reply)
         except (Exception, KeyboardInterrupt) as error:
             status = "HUMAN_REQUIRED" if isinstance(error, KeyboardInterrupt) else "FAILED"

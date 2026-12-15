@@ -198,10 +198,15 @@ plot_pseudobulk_effects <- function(result, family = sc_font()) {
 pseudobulk_ranks <- function(result) {
   tab <- result$table
   if (!is.data.frame(tab) || !all(c("gene", "logFC", "F") %in% names(tab)) ||
-      !identical(tab$gene, result$tested_genes[match(tab$gene, result$tested_genes)]) ||
-      length(tab$gene) != length(result$tested_genes) || anyDuplicated(tab$gene) ||
-      !all(is.finite(tab$logFC)) || !all(is.finite(tab$F) & tab$F >= 0)) {
-    sc_input("Supply an edgeR result containing all tested genes and finite QL statistics.")
+      !is.numeric(tab$logFC) || !is.numeric(tab$F) || anyNA(tab$gene) ||
+      anyDuplicated(tab$gene) || length(tab$gene) != length(result$tested_genes) ||
+      !setequal(tab$gene, result$tested_genes)) {
+    sc_input("Supply an edgeR result containing all tested genes and numeric QL statistics.")
   }
+  keep <- is.finite(tab$logFC) & is.finite(tab$F) & tab$F >= 0
+  if (!any(keep)) sc_input("No genes have usable finite QL statistics.")
+  if (any(!keep)) warning(sum(!keep), " genes excluded from ranking due to non-finite or invalid QL statistics.",
+                         call. = FALSE)
+  tab <- tab[keep, , drop = FALSE]
   sort(stats::setNames(sign(tab$logFC) * sqrt(tab$F), tab$gene), decreasing = TRUE)
 }

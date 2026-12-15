@@ -50,7 +50,7 @@ class Memory:
         return self.read_memory(key)
 
     def search_memory(self, query="", kind=None, limit=20, *, key=None, version=None,
-                      tag=None, status=None, offset=0):
+                      tag=None, status=None, offset=0, creation_order=False):
         """Latest records by default. An ID selects its revision history."""
         if not 1 <= limit <= 100 or offset < 0 or (version is not None and key is None):
             raise ValueError("Invalid memory page or version")
@@ -70,10 +70,32 @@ class Memory:
                        AND json_extract(e.body, '$.content.execution_id')=r.id
                        AND instr(lower(json_extract(e.body, '$.content.facts')), lower(:query))>0
                  )))
-            ORDER BY rowid DESC LIMIT :limit OFFSET :offset""",
-            dict(key=key, version=version, kind=kind, status=status, tag=tag,
+            ORDER BY CASE WHEN :creation_order THEN
+                (SELECT original.rowid FROM records original WHERE original.id=r.id AND original.version=1)
+                ELSE -r.rowid END
+            LIMIT :limit OFFSET :offset""",
+            dict(creation_order=creation_order, key=key, version=version, kind=kind, status=status, tag=tag,
                  query=query, limit=limit, offset=offset))
         return [self.read_memory(row["id"], row["version"]) for row in rows]
+
+    def record_evidence(self, content, *, key=None, reason=""):
+        refs = [*content["execution_ids"], *content.get("related_ids", [])]
+        tags = ["verified", "selected", content["evidence_ref"]]
+        if key is None:
+            return self.save_memory("evidence", content, refs, tags), 1
+        row = self.update_memory(key, dict(content=content, refs=refs, tags=tags), reason)
+        return key, row["version"]
+
+    def numbered_records(self):
+        """Recover reference labels committed to SQLite before a graph checkpoint."""
+        rows = self.db.execute("""
+            SELECT r.id, tags.value AS label FROM records r, json_each(r.body, '$.tags') tags
+            WHERE r.version=(SELECT MAX(version) FROM records WHERE id=r.id)
+              AND ((r.kind='analysis' AND tags.value GLOB 'X[0-9]*')
+                OR (r.kind='evidence' AND tags.value GLOB 'E[0-9]*')
+                OR (r.kind='research_note' AND (tags.value GLOB 'N[0-9]*' OR tags.value GLOB 'L[0-9]*')))
+        """)
+        return [(row["label"], row["id"]) for row in rows]
 
     def identical_active_note(self, content):
         row = self.db.execute("""SELECT id, version FROM records r

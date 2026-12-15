@@ -117,10 +117,8 @@ class ResearchNotebook:
                     offset=offset, offset_unit="cells", total_cells=len(cells),
                     next_offset=end if end < len(cells) else None)
 
-    def record_result(self, cell, evidence_id):
+    def record_result(self, cell):
         record = cell.metadata
-        if evidence_id:
-            record["evidence_id"] = evidence_id
         for item in [*record.get("files", []), *record.get("partial_files", [])]:
             media = item["media_type"]
             if item.get("inline") or media not in {"image/png", "image/jpeg"}:
@@ -145,10 +143,13 @@ class ResearchNotebook:
             labels = {key: f"E{i:02d}" for i, key in enumerate(report["reference_ids"].get("E", []), 1)}
             evidence = ", ".join(labels.get(key, key) for key in conclusion["evidence"]) or "None."
             questions = "\n".join(f"- {item}" for item in conclusion["unresolved_questions"]) or "None recorded."
+            hypotheses = conclusion.get("hypotheses", [])
+            hypothesis_section = ("### Testable hypotheses\n\n" + "\n".join(f"- {item}" for item in hypotheses)
+                                  + "\n\n") if hypotheses else ""
             self.write_markdown(
                 f"## Research conclusion\n\n{conclusion['interpretation']}\n\n"
-                f"### Supporting evidence\n\n{evidence}\n\n"
-                f"### Limitations\n\n{conclusion['limitations']}\n\n### Unresolved questions\n\n{questions}",
+                f"{hypothesis_section}### Limitations\n\n{conclusion['limitations']}\n\n"
+                f"### Unresolved questions\n\n{questions}\n\n### Supporting evidence\n\n{evidence}",
                 conclusion["evidence"], kind="model_conclusion")
         if summary := report.get("summary"):
             metadata["finalization_status"] = summary["status"]

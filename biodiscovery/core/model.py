@@ -28,8 +28,9 @@ EXECUTE = schema(
     "Run R in the persistent session with obj and design. Errors can leave partial assignments. "
     "Returns bounded output and archive references. List files explicitly if needed.",
     dict(purpose=TEXT, code={"type":"string","minLength":1},
-         files={"type":"array","items":{"type":"string", "maxLength": 1024}, "uniqueItems":True, "maxItems": 64}),
-    optional=("files",),
+         files={"type":"array","items":{"type":"string", "maxLength": 1024}, "uniqueItems":True, "maxItems": 64},
+         result_object={**TEXT, "maxLength": 128, "description": "Optional name of a top-level R object to register for reuse by X reference."}),
+    optional=("files", "result_object"),
 )
 EXECUTE["input_schema"]["properties"]["intent"] = dict(
     enum=["exploration", "hypothesis_test", "environment", "documentation"],
@@ -45,9 +46,21 @@ DOCUMENTATION = schema(
 )
 READ = schema(
     "read_artifact",
-    "Read a bounded CSV/TSV or text page, or a PNG/JPEG. Pass the parent evidence ID and the file name or artifact ID.",
-    dict(evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
-                   limit={"type":"integer","minimum":1}, columns=REFS), optional=("offset", "limit", "columns"))
+    "Read a bounded archived file. Pass execution_id (X) and an A reference or filename. An evidence_id (E) can also identify a linked artifact.",
+    dict(execution_id=TEXT, evidence_id=TEXT, name=TEXT, offset={"type":"integer","minimum":0},
+         limit={"type":"integer","minimum":1}, columns=REFS),
+    optional=("execution_id", "evidence_id", "offset", "limit", "columns"))
+RECORD_EVIDENCE = schema(
+    "record_evidence",
+    "Promote successful archived X executions into a concise scientific finding, observation or countercheck. "
+    "Use measured effects or diagnostic facts in the claim. Reserve this for scientifically useful results. "
+    "Use note_id (E) and reason to revise an existing evidence node.",
+    dict(items=dict(type="array", minItems=1, maxItems=12, items=dict(
+        type="object", additionalProperties=False, required=["kind", "claim", "execution_ids"],
+        properties=dict(kind=dict(enum=["finding", "observation", "counterevidence", "methodology", "limitation"]),
+                        claim={**TEXT, "maxLength": 1200}, execution_ids={**REFS, "minItems": 1, "maxItems": 12},
+                        artifacts=REFS, related_ids=REFS, note_id=TEXT, reason=TEXT)))))
+
 SKILL = schema(
     "load_skill",
     "Read an indexed methodological guide and list its reference materials and standalone scripts.",
@@ -68,8 +81,9 @@ OUTPUT["input_schema"]["properties"]["limit"] = {"type": "integer", "minimum": 1
 OUTPUT["input_schema"]["properties"]["format"] = {"enum": ["text", "notebook_json"]}
 WRITE_MARKDOWN = schema(
     "write_markdown",
-    "Save your Markdown verbatim in the notebook and as a model-authored interpretation in memory. Optional evidence_ids link existing evidence in "
-    "both records. Use write_research_notes for other note types or revisions.",
+    "Save a distinct research narrative in the notebook and memory. Explain observation, question, test and "
+    "interpretation in that order. Put E, L and N references at the end of the supporting passage. "
+    "Use write_research_notes for short working notes or revisions.",
     dict(markdown=TEXT, evidence_ids=REFS))
 WRITE_MARKDOWN["input_schema"]["required"] = ["markdown"]
 READ_NOTEBOOK = schema(
@@ -81,13 +95,18 @@ READ_NOTEBOOK["input_schema"]["required"] = []
 FINISH = schema(
     "finish",
     "End the study with a conclusion, limitations and unresolved questions. Cite existing evidence UUIDs "
-    "or E references. A completed result requires evidence. Use an empty list if no questions remain.",
+    "or E references. A completed result requires at least one E from record_evidence. Use an empty list if no questions remain.",
     dict(status={"enum": ["COMPLETED", "PARTIAL", "INSUFFICIENT_DATA"]},
                      outcome={"enum": ["DESCRIPTIVE", "NO_OBSERVED_DIFFERENCE", "UNRESOLVED"]},
                      interpretation=TEXT, limitations=TEXT, evidence=REFS,
-                     unresolved_questions={"type": "array", "items": TEXT}), optional=("evidence",))
+                     unresolved_questions={"type": "array", "items": TEXT},
+                     hypotheses={"type": "array", "items": TEXT, "description": "Distinct testable hypotheses "
+                                 "and their predictions. Keep them separate from interpretation when supplied."}),
+    optional=("evidence", "hypotheses"))
 FINISH["input_schema"]["properties"]["interpretation"] = {
-    **TEXT, "description": "Model-authored scientific interpretation as Markdown.",
+    **TEXT, "description": "Tell the scientific story in Markdown. Start with the observation, explain the "
+    "question and tests, then give the interpretation. Put citations at the end of the passage and "
+    "use the separate fields for hypotheses, limitations and unresolved questions.",
 }
 NOTE_TYPES = ("question", "observation", "methodology", "hypothesis", "finding", "interpretation",
               "counterevidence", "limitation")
@@ -106,7 +125,7 @@ NOTES = dict(type="array", minItems=1, items=dict(
     properties=dict(kind={"enum": list(NOTE_TYPES)}, text=TEXT, evidence_ids=REFS, note_id=TEXT, reason=TEXT,
                     source_id=TEXT, basis=dict(enum=["reported", "inference"]), impact=TEXT)),
     description=(
-        "Write natural-language research notes. Cite E and L in evidence_ids. For new external knowledge supply source_id from a passage, basis and impact on decisions, without evidence_ids or note_id. "
+        "Write natural-language research notes. Cite E, L and earlier N in evidence_ids. For new external knowledge supply source_id from a passage, basis and impact on decisions, without evidence_ids or note_id. "
         "To revise a note, provide its note_id, replacement kind and text, and a revision reason."
     ),
 )
@@ -227,7 +246,7 @@ def exchange_messages(exchange):
 
 RESEARCH_STATE_KEYS = {"remaining_calls", "history", "research_notes", "evidence", "evidence_previews",
                        "guides", "objects", "request_feedback", "omitted_tool_exchanges", "omitted_records",
-                       "evidence_index_omitted", "runtime_environment"}
+                       "evidence_index_omitted", "runtime_environment", "evidence_review"}
 
 
 def append_state(message, state):

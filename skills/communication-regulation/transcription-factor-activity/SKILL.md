@@ -11,7 +11,7 @@ Use column names and group labels verified in the dataset and declared design.
 
 `tf_activities()` and `decoupler_tf_results()` return data frames. The first uses `regulator`, `sample`, `activity`. Native decoupleR uses `source`, `condition` (input profile ID), `statistic`, `score` and method-specific statistics.
 
-Use `summarize_tf_activity()` to compare profile-level scores by donor or condition and inspect the signed targets and their coverage.
+Use `summarize_tf_activity()` with a single regulator to inspect descriptive scores, signed targets and their coverage. Omit `regulator` for all scored regulators, or supply multiple IDs for a batch contrast. Provide `metadata`, `group_col`, `unit_col`, `reference` and `target` to compare biological-unit means with paired or Welch t-tests and BH FDR.
 
 [Inputs, return fields and result states](references/interfaces.md).
 

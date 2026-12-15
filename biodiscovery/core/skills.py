@@ -52,6 +52,9 @@ class Skills:
             signatures = declarations.get(name, {})
             core = sorted(signatures, key=lambda op: op.split("::", 1)[1].startswith(
                 ("plot_", "inspect_", "read_", "save_", "list_")))
+            if name == "dataset-profiling":
+                description += (' First call: {"obj":{"$ref":"obj"}}. Omit mapping to list metadata columns. '
+                                'Mapping keys: donor, sample, group, cell_type, batch, time.')
             index[name] = dict(description=description, operations={
                 op: signatures[op] for op in core[:3]})
         return index

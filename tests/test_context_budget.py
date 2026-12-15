@@ -134,8 +134,30 @@ class ResearchInputBudget(TestCase):
         self.assertGreater(omitted, 0)
         self.assertLessEqual(diagnostics["estimated_input_tokens"], 48_000)
 
+    def test_default_soft_target_is_audited_and_previews_old_execution(self):
+        first = exchange(1, [("execute_r", {}, dict(execution_id="X01",
+            cell_id="cell1", facts={"output": "long old R output " * 4500}))])
+        middle = exchange(2, [("execute_r", {}, dict(execution_id="X02",
+            cell_id="cell2", facts={"output": "recent R output"}))])
+        last = exchange(3, [("load_skill", {}, {"body": "x" * 85000})])
+        ctx = dict(phase="research", remaining_calls=3, history=[], evidence={"E01": dict(kind="finding", claim="Signal is higher in the target group.",
+                                        execution_ids=["X01"])}, research_notes=[])
+        diag = {}
+        with patch.dict(os.environ, {}, clear=True):
+            for hard, expected in ((131072, 48000), (90000, 36000)):
+                view, kept, _ = prepare_context(ctx, {"exchanges": [first, middle, last]},
+                    [{"name": "read_execution_output"}], 1_000_000, hard, 1024,
+                    configured=True, diagnostics=diag)
+                self.assertEqual(diag["soft_input_tokens"], expected)
+                self.assertTrue(diag["soft_input_target_hit"])
+                preview = json.loads(kept[0]["replies"][0]["result"]["content"])
+                self.assertEqual(preview["output_preview"]["execution_id"], "X01")
+                self.assertEqual(len(preview["facts"]["output"]), 240)
+                self.assertEqual(view["evidence"], ctx["evidence"])
+                self.assertNotIn("evidence_id", preview)
+
     def test_setting_defaults_to_a_ratio_and_accepts_override(self):
-        for value, expected in (("0", 36_000), ("32000", 32_000)):
+        for value, expected in (("0", 36_000), ("32000", 32_000), ("960000", 36_000)):
             with patch.dict(os.environ, {"BDA_RESEARCH_CONTEXT_SOFT_TOKENS": value,
                                         "BDA_MODEL_CONTEXT_TOKENS": "90000"}):
                 self.assertEqual(context_limits()["research_context_soft_tokens"], expected)
